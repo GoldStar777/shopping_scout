@@ -13,10 +13,10 @@
 - [x] Log every scraped price into `PriceHistory` to track true 90-day lows.
 - [x] Verify ingestion on 3 test sources (Gymshark Outlet, Castore Steal of the Day, and Uniqlo AIRism).
 
-## Milestone 3: Local Vision (`Marqo-FashionSigLIP`) & Dual-Axis Scorer
-- [ ] Implement `app/vision_engine.py` using `Marqo/marqo-fashionSigLIP` (`open_clip`) to embed anchor wardrobe images and scraped product images.
-- [ ] Implement `app/scoring_engine.py` calculating independent `Goodness (G)` and `Deal (D)` scores, applying `discounts.yaml` student promos, and attaching soft context badges (breathability, thigh-fit, off-season).
-- [ ] Implement Rocchio vector updates and logistic regression VfM learning from user feedback.
+## Milestone 3: Local Vision (`Marqo-FashionSigLIP`) & Dual-Axis Scorer ✅
+- [x] Implement `app/vision_engine.py` using `Marqo/marqo-fashionSigLIP` (`open_clip`) to embed anchor wardrobe images and scraped product images.
+- [x] Implement `app/scoring_engine.py` calculating independent `Goodness (G)` and `Deal (D)` scores, applying `discounts.yaml` student promos, and attaching soft context badges (breathability, thigh-fit, off-season).
+- [x] Implement Rocchio vector updates and logistic regression VfM learning from user feedback.
 
 ## Milestone 4: FastAPI + HTMX Web App (5 Tabs) & macOS `.plist`
 - [ ] Build FastAPI backend + Jinja2/HTMX/Tailwind UI with 5 tabs: `Daily Deals`, `My Wardrobe`, `My Wishlist`, `Scout & Dupes`, and `Profile & Rules`.
