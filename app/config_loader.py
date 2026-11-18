@@ -106,6 +106,7 @@ class BenchmarkGarment(_Strict):
     category: GarmentCategory
     size_label: str = Field(min_length=1)
     fit_feedback: FitFeedback = "ideal"
+    visual_anchor: bool = True
 
 
 class Palette(_Strict):

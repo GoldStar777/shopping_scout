@@ -50,7 +50,7 @@ from app.database import (
     init_db,
     utcnow,
 )
-from app.fit_engine import FitProfile, deduce_fit_profile
+from app.fit_engine import FitProfile, deduce_fit_profile, deduce_single_garment_measurements
 from app.ingestor import (
     USER_AGENT,
     RuleEngine,
@@ -153,6 +153,17 @@ def _ensure_initial_state(
     cfg = load_all_configs(config_dir)
     with Session(engine) as session:
         sync_benchmark_wardrobe(session, profile=cfg.profile, anchor_dir=anchor_dir)
+        embed_anchor_images(
+            session,
+            anchor_dir=anchor_dir,
+            profile=cfg.profile,
+            cache_path=cache_path,
+        )
+        update_rocchio_taste_vector(
+            session,
+            anchor_dir=anchor_dir,
+            cache_path=cache_path,
+        )
         unscored = session.scalars(
             select(Product).where(
                 (Product.goodness_score.is_(None)) | (Product.deal_score.is_(None))
@@ -468,11 +479,86 @@ def _score_single_card(
     return _build_deal_card(product, scored, fb_map.get(product.id, {}), low_90d, fp)
 
 
-def _anchor_image_url(image_path: Optional[str]) -> Optional[str]:
+def _anchor_image_url(
+    image_path: Optional[str],
+    anchor_dir: Path = DEFAULT_ANCHOR_DIR,
+) -> Optional[str]:
     if not image_path:
         return None
     name = Path(image_path).name
-    return f"/anchor-images/{name}" if name else None
+    if not name:
+        return None
+    candidate = Path(anchor_dir) / name
+    return f"/anchor-images/{name}" if candidate.is_file() else None
+
+
+def _unlink_anchor_file(image_path: Optional[str], anchor_dir: Path) -> bool:
+    if not image_path:
+        return False
+    base = anchor_dir.resolve()
+    candidate = (base / Path(image_path).name).resolve()
+    if candidate.parent == base and candidate.is_file():
+        candidate.unlink()
+        return True
+    return False
+
+
+def _update_profile_benchmark(
+    config_dir: Path,
+    name: str,
+    *,
+    remove: bool = False,
+    visual_anchor: Optional[bool] = None,
+) -> ProfileConfig:
+    path = config_dir / "profile.yaml"
+    cfg = load_all_configs(config_dir)
+    data = cfg.profile.model_dump(mode="json")
+    benchmarks = data.get("benchmark_garments", [])
+    idx = next(
+        (i for i, g in enumerate(benchmarks) if g.get("name", "").lower() == name.lower()),
+        None,
+    )
+    if idx is None:
+        return cfg.profile
+    if remove:
+        if len(benchmarks) <= 1:
+            raise ValueError("At least one benchmark garment must remain in profile.yaml")
+        benchmarks.pop(idx)
+    elif visual_anchor is not None:
+        benchmarks[idx]["visual_anchor"] = bool(visual_anchor)
+    validated = ProfileConfig.model_validate(data)
+    _write_yaml_text(path, validated.model_dump(mode="json"))
+    return validated
+
+
+def _recompute_wardrobe_taste(
+    session: Session,
+    *,
+    profile: ProfileConfig,
+    anchor_dir: Path,
+    cache_path: Path,
+) -> None:
+    vis = get_vision_engine()
+    embed_anchor_images(
+        session,
+        anchor_dir=anchor_dir,
+        profile=profile,
+        cache_path=cache_path,
+        engine=vis,
+    )
+    get_positive_taste_centroid(
+        session,
+        recompute=True,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+        engine=vis,
+    )
+    update_rocchio_taste_vector(
+        session,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+        vision_engine=vis,
+    )
 
 
 def _read_yaml_text(path: Path) -> str:
@@ -806,7 +892,7 @@ def _wardrobe_context(
     ).all()
     enriched_items = []
     for wi in items:
-        img_src = _anchor_image_url(wi.image_path)
+        img_src = _anchor_image_url(wi.image_path, anchor_dir=anchor_dir)
         if not img_src and wi.product_id:
             prod = session.get(Product, wi.product_id)
             img_src = prod.image_url if prod else None
@@ -814,7 +900,11 @@ def _wardrobe_context(
             {
                 "item": wi,
                 "image_src": img_src,
+                "has_photo": img_src is not None,
                 "has_embedding": wi.embedding is not None,
+                "use_as_visual_anchor": bool(
+                    wi.use_as_visual_anchor and (img_src is not None or wi.embedding is not None)
+                ),
                 "target": fp.targets.get(wi.category),
             }
         )
@@ -825,6 +915,7 @@ def _wardrobe_context(
         "wardrobe_items": enriched_items,
         "benchmark_count": sum(1 for wi in items if wi.is_benchmark),
         "owned_count": sum(1 for wi in items if not wi.is_benchmark),
+        "visual_anchor_count": sum(1 for e in enriched_items if e["use_as_visual_anchor"]),
         "categories": VALID_CATEGORIES,
         "fit_feedback_options": FIT_FEEDBACK_OPTIONS,
         "upload_message": upload_message,
@@ -842,62 +933,88 @@ def wardrobe_page(request: Request, session: Session = Depends(get_db)):
 
 
 @app.post("/api/wardrobe/upload", response_class=HTMLResponse)
+@app.post("/api/wardrobe/add", response_class=HTMLResponse)
 async def upload_wardrobe_photo(
     request: Request,
-    file: UploadFile = File(...),
+    file: Optional[UploadFile] = File(None),
     name: str = Form(""),
     brand: str = Form(""),
     category: str = Form("knitwear_top"),
     size_label: str = Form("M"),
     fit_feedback: str = Form("ideal"),
     notes: str = Form(""),
+    use_as_visual_anchor: Optional[str] = Form(None),
+    visual_anchor_submitted: Optional[str] = Form(None),
     session: Session = Depends(get_db),
 ):
     config_dir, anchor_dir, cache_path = _get_paths(request)
     cfg = load_all_configs(config_dir)
 
-    raw = await file.read()
-    if not raw:
-        raise HTTPException(status_code=400, detail="Empty file upload")
-    try:
-        with Image.open(BytesIO(raw)) as im:
-            rgb = im.convert("RGB")
-    except (OSError, UnidentifiedImageError) as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
+    raw = b""
+    has_filename = bool(file is not None and (file.filename or "").strip())
+    if file is not None:
+        raw = await file.read()
+        if has_filename and not raw:
+            raise HTTPException(status_code=400, detail="Empty file upload")
 
-    anchor_dir.mkdir(parents=True, exist_ok=True)
-    clean_name = name.strip() or Path(file.filename or "wardrobe_item").stem.replace("_", " ").title()
-    slug = _slugify(clean_name)
-    dest = anchor_dir / f"user_{slug}.png"
-    counter = 2
-    while dest.exists():
-        dest = anchor_dir / f"user_{slug}_{counter}.png"
-        counter += 1
-    rgb.save(dest, format="PNG")
+    if not raw and not name.strip():
+        raise HTTPException(status_code=400, detail="Please provide a garment name or photo")
 
-    try:
-        rel_path = str(dest.resolve().relative_to(PROJECT_ROOT.resolve()))
-    except ValueError:
-        rel_path = str(dest.resolve())
+    rel_path: Optional[str] = None
+    dest_name: Optional[str] = None
+    clean_name = name.strip() or Path((file.filename if file else None) or "wardrobe_item").stem.replace("_", " ").title()
+
+    if raw:
+        try:
+            with Image.open(BytesIO(raw)) as im:
+                rgb = im.convert("RGB")
+        except (OSError, UnidentifiedImageError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
+
+        anchor_dir.mkdir(parents=True, exist_ok=True)
+        slug = _slugify(clean_name)
+        dest = anchor_dir / f"user_{slug}.png"
+        counter = 2
+        while dest.exists():
+            dest = anchor_dir / f"user_{slug}_{counter}.png"
+            counter += 1
+        rgb.save(dest, format="PNG")
+        dest_name = dest.name
+        try:
+            rel_path = str(dest.resolve().relative_to(PROJECT_ROOT.resolve()))
+        except ValueError:
+            rel_path = str(dest.resolve())
+
+    if use_as_visual_anchor is not None:
+        want_visual_anchor = use_as_visual_anchor.strip().lower() in {"true", "1", "on", "yes"}
+    elif visual_anchor_submitted == "1":
+        want_visual_anchor = False
+    else:
+        want_visual_anchor = True
+
+    visual_anchor_flag = bool(rel_path is not None and want_visual_anchor)
 
     fp = deduce_fit_profile(cfg.profile)
-    cat_target = fp.targets.get(category)
-    meas = (
-        {
-            k: {"min": r.min, "max": r.max, "unit": r.unit, "hard_min": r.hard_min}
-            for k, r in cat_target.measurements.items()
-        }
-        if cat_target
-        else None
+    clean_cat = category.strip() or "other"
+    clean_size = size_label.strip() or None
+    clean_fb = fit_feedback.strip() or "ideal"
+    meas = deduce_single_garment_measurements(
+        clean_name,
+        clean_cat,
+        clean_size,
+        clean_fb,
+        cfg.profile,
+        fit_profile=fp,
     )
 
     wi = WardrobeItem(
         name=clean_name[:255],
         brand=brand.strip() or None,
-        category=category.strip() or "other",
-        size_label=size_label.strip() or None,
-        fit_feedback=fit_feedback.strip() or "ideal",
+        category=clean_cat,
+        size_label=clean_size,
+        fit_feedback=clean_fb,
         is_benchmark=False,
+        use_as_visual_anchor=visual_anchor_flag,
         image_path=rel_path,
         measurements=meas,
         notes=notes.strip() or None,
@@ -905,28 +1022,192 @@ async def upload_wardrobe_photo(
     session.add(wi)
     session.flush()
 
-    vis = get_vision_engine()
-    embed_anchor_images(
+    _recompute_wardrobe_taste(
         session,
-        anchor_dir=anchor_dir,
         profile=cfg.profile,
-        force=True,
-        cache_path=cache_path,
-        engine=vis,
-    )
-    update_rocchio_taste_vector(
-        session,
         anchor_dir=anchor_dir,
         cache_path=cache_path,
-        vision_engine=vis,
     )
     session.commit()
 
+    if rel_path and visual_anchor_flag:
+        msg = (
+            f"Saved '{clean_name}' to data/anchor_images/{dest_name}, "
+            "embedded locally, and updated your taste centroid."
+        )
+    elif rel_path:
+        msg = (
+            f"Saved '{clean_name}' with photo (visual anchor disabled) "
+            "and kept active for fit reference."
+        )
+    else:
+        msg = f"Added '{clean_name}' ({clean_cat}, size {clean_size or '—'}, {clean_fb}) to My Wardrobe."
+
+    ctx = _wardrobe_context(session, cfg, anchor_dir, upload_message=msg)
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/wardrobe_items.html",
+        context=ctx,
+    )
+
+
+@app.post("/api/wardrobe/{item_id}/delete", response_class=HTMLResponse)
+def delete_wardrobe_item(
+    request: Request,
+    item_id: int,
+    session: Session = Depends(get_db),
+):
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+
+    wi = session.get(WardrobeItem, item_id)
+    if wi is None:
+        raise HTTPException(status_code=404, detail=f"Wardrobe item {item_id} not found")
+
+    item_name = wi.name
+    updated_profile = cfg.profile
+    if wi.is_benchmark:
+        try:
+            updated_profile = _update_profile_benchmark(config_dir, wi.name, remove=True)
+        except ValueError as exc:
+            ctx = _wardrobe_context(session, cfg, anchor_dir, upload_error=str(exc))
+            return templates.TemplateResponse(
+                request=request,
+                name="partials/wardrobe_items.html",
+                context=ctx,
+                status_code=400,
+            )
+
+    _unlink_anchor_file(wi.image_path, anchor_dir)
+    session.delete(wi)
+    session.flush()
+
+    _recompute_wardrobe_taste(
+        session,
+        profile=updated_profile,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    session.commit()
+
+    refreshed_cfg = load_all_configs(config_dir)
     ctx = _wardrobe_context(
         session,
-        cfg,
+        refreshed_cfg,
         anchor_dir,
-        upload_message=f"Saved '{clean_name}' to data/anchor_images/{dest.name}, embedded locally, and updated your taste centroid.",
+        upload_message=f"Removed '{item_name}' from My Wardrobe and recomputed your taste centroid.",
+    )
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/wardrobe_items.html",
+        context=ctx,
+    )
+
+
+@app.post("/api/wardrobe/{item_id}/detach-image", response_class=HTMLResponse)
+def detach_wardrobe_image(
+    request: Request,
+    item_id: int,
+    session: Session = Depends(get_db),
+):
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+
+    wi = session.get(WardrobeItem, item_id)
+    if wi is None:
+        raise HTTPException(status_code=404, detail=f"Wardrobe item {item_id} not found")
+
+    _unlink_anchor_file(wi.image_path, anchor_dir)
+    wi.image_path = None
+    if wi.product_id is None:
+        wi.embedding = None
+    wi.use_as_visual_anchor = False
+
+    updated_profile = cfg.profile
+    if wi.is_benchmark:
+        updated_profile = _update_profile_benchmark(config_dir, wi.name, visual_anchor=False)
+    session.flush()
+
+    _recompute_wardrobe_taste(
+        session,
+        profile=updated_profile,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    session.commit()
+
+    refreshed_cfg = load_all_configs(config_dir)
+    ctx = _wardrobe_context(
+        session,
+        refreshed_cfg,
+        anchor_dir,
+        upload_message=f"Detached photo from '{wi.name}' (kept active for fit deduction) and updated taste centroid.",
+    )
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/wardrobe_items.html",
+        context=ctx,
+    )
+
+
+@app.post("/api/wardrobe/{item_id}/toggle-anchor", response_class=HTMLResponse)
+@app.post("/api/wardrobe/{item_id}/visual-anchor", response_class=HTMLResponse)
+def toggle_wardrobe_visual_anchor(
+    request: Request,
+    item_id: int,
+    use_as_visual_anchor: Optional[str] = Form(None),
+    session: Session = Depends(get_db),
+):
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+
+    wi = session.get(WardrobeItem, item_id)
+    if wi is None:
+        raise HTTPException(status_code=404, detail=f"Wardrobe item {item_id} not found")
+
+    if use_as_visual_anchor is not None:
+        target_state = use_as_visual_anchor.strip().lower() in {"true", "1", "on", "yes"}
+    else:
+        target_state = not bool(wi.use_as_visual_anchor)
+
+    has_image = _anchor_image_url(wi.image_path, anchor_dir=anchor_dir) is not None
+    has_product_vec = wi.product_id is not None and wi.embedding is not None
+    if target_state and not (has_image or has_product_vec):
+        wi.use_as_visual_anchor = False
+        session.commit()
+        ctx = _wardrobe_context(
+            session,
+            cfg,
+            anchor_dir,
+            upload_error=f"Cannot enable Visual Anchor on '{wi.name}' because it has no photo.",
+        )
+        return templates.TemplateResponse(
+            request=request,
+            name="partials/wardrobe_items.html",
+            context=ctx,
+        )
+
+    wi.use_as_visual_anchor = target_state
+    updated_profile = cfg.profile
+    if wi.is_benchmark:
+        updated_profile = _update_profile_benchmark(config_dir, wi.name, visual_anchor=target_state)
+    session.flush()
+
+    _recompute_wardrobe_taste(
+        session,
+        profile=updated_profile,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    session.commit()
+
+    refreshed_cfg = load_all_configs(config_dir)
+    state_label = "enabled" if target_state else "disabled"
+    ctx = _wardrobe_context(
+        session,
+        refreshed_cfg,
+        anchor_dir,
+        upload_message=f"Visual Anchor {state_label} for '{wi.name}' and recomputed taste centroid.",
     )
     return templates.TemplateResponse(
         request=request,

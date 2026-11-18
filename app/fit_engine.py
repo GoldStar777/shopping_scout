@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from app.config_loader import BenchmarkGarment, ProfileConfig
 
@@ -468,11 +468,70 @@ def _steps(lo: float, hi: float, step: float) -> list[float]:
     return out
 
 
+def _extrapolate_trousers_from_profile(
+    profile: ProfileConfig,
+    targets: dict[str, CategoryTarget],
+    flags: list[FitFlag],
+) -> None:
+    if TROUSER_CATEGORIES & targets.keys():
+        return
+    u = profile.user
+    pw, pi = u.waist_range, u.inseam_range
+    if "track_pants" in targets and "thigh" in targets["track_pants"].measurements:
+        tp = targets["track_pants"]
+        tp_thigh = tp.measurements["thigh"]
+        thigh_lo, thigh_hi = tp_thigh.min, tp_thigh.max
+        donor_name = "track_pants"
+        conf = round(tp.confidence * 0.6, 2)
+    else:
+        avg_w = (pw[0] + pw[1]) / 2.0
+        thigh_lo, thigh_hi = _shift(THIGH_AT_W32["athletic"], (avg_w - 32.0) * THIGH_PER_WAIST_INCH)
+        donor_name = "user_profile"
+        conf = 0.45
+
+    hard_min = 25.0 if "thigh" in u.build_notes.lower() else None
+    rec_sizes = [
+        f"{int(a) if a == int(a) else a}x{int(b) if b == int(b) else b}"
+        for a in _steps(pw[0], pw[1], 1.0)
+        for b in _steps(pi[0], pi[1], 1.0)
+    ]
+    targets["smart_trousers"] = CategoryTarget(
+        category="smart_trousers",
+        measurements={
+            "waist": MeasurementRange("waist", pw[0], pw[1], "in"),
+            "inseam": MeasurementRange("inseam", pi[0], pi[1], "in"),
+            "thigh": MeasurementRange("thigh", thigh_lo, thigh_hi, "in", hard_min),
+        },
+        recommended_sizes=rec_sizes,
+        confidence=conf,
+        extrapolated_from=donor_name,
+    )
+    flags.append(
+        FitFlag(
+            "info",
+            "smart_trousers",
+            f"No trouser benchmark — extrapolated from {donor_name} + profile stats "
+            f"(confidence {conf:.0%}). Add an owned trouser to refine.",
+        )
+    )
+
+
 def _extrapolate(targets: dict[str, CategoryTarget], flags: list[FitFlag]) -> None:
     for cat, donors in EXTRAPOLATE_FROM.items():
         if cat in targets:
             continue
-        donor = next((d for d in donors if d in targets and not targets[d].extrapolated_from), None)
+        donor = next(
+            (
+                d
+                for d in donors
+                if d in targets
+                and (
+                    not targets[d].extrapolated_from
+                    or (cat in TROUSER_CATEGORIES and d == "smart_trousers")
+                )
+            ),
+            None,
+        )
         if donor is None:
             continue
         src = targets[donor]
@@ -566,9 +625,81 @@ def deduce_fit_profile(profile: ProfileConfig) -> FitProfile:
         targets[cat] = _merge(cat, items, flags)
 
     _widen_with_profile(profile, targets, flags)
+    _extrapolate_trousers_from_profile(profile, targets, flags)
     _extrapolate(targets, flags)
     _body_checks(profile, targets, profile.benchmark_garments, flags)
     return FitProfile(targets=targets, flags=flags)
+
+
+_SINGLE_CATEGORY_FALLBACK: dict[str, str] = {
+    "polo": "tshirt",
+    "sweatshirt_hoodie": "knitwear_top",
+    "base_layer": "tshirt",
+    "tracksuit": "track_pants",
+}
+
+
+def deduce_single_garment_measurements(
+    name: str,
+    category: str,
+    size_label: Optional[str],
+    fit_feedback: Optional[str],
+    profile: ProfileConfig,
+    fit_profile: Optional[FitProfile] = None,
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Deduce JSON-serializable measurement ranges for a single owned wardrobe item."""
+    cat = (category or "").strip().lower()
+    mapped_cat = _SINGLE_CATEGORY_FALLBACK.get(cat, cat)
+    fb = (fit_feedback or "ideal").strip().lower()
+    valid_fbs = {
+        "ideal",
+        "ideal_thigh_room",
+        "slightly_tight",
+        "slightly_loose",
+        "too_tight",
+        "too_loose",
+        "tight_thigh",
+        "loose_waist",
+        "too_short",
+        "too_long",
+    }
+    if fb not in valid_fbs:
+        fb = "ideal"
+
+    deduced: Optional[_Deduced] = None
+    if size_label and size_label.strip() and mapped_cat in (
+        TOP_CATEGORIES | TROUSER_CATEGORIES | {"track_pants", "footwear"}
+    ):
+        try:
+            bm = BenchmarkGarment(
+                name=name.strip() or "Wardrobe Item",
+                category=mapped_cat,  # type: ignore[arg-type]
+                size_label=size_label.strip(),
+                fit_feedback=fb,  # type: ignore[arg-type]
+            )
+            deduced = _deduce_one(bm, profile, [])
+        except Exception:
+            deduced = None
+
+    if deduced is not None:
+        return {
+            k: {
+                "min": rng[0],
+                "max": rng[1],
+                "unit": "UK" if k == "uk_size" else "EU" if k == "eu_size" else "in",
+                "hard_min": deduced.hard_mins.get(k),
+            }
+            for k, rng in deduced.measurements.items()
+        }
+
+    fp = fit_profile or deduce_fit_profile(profile)
+    cat_target = fp.targets.get(mapped_cat)
+    if cat_target is None:
+        return None
+    return {
+        k: {"min": r.min, "max": r.max, "unit": r.unit, "hard_min": r.hard_min}
+        for k, r in cat_target.measurements.items()
+    }
 
 
 def format_fit_report(fp: FitProfile) -> str:

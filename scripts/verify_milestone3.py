@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw  # noqa: E402
 from sqlalchemy import func, select  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
-from app.config_loader import load_all_configs  # noqa: E402
+from app.config_loader import ProfileConfig, load_all_configs, load_profile  # noqa: E402
 from app.database import (  # noqa: E402
     DEFAULT_DB_PATH,
     FeedbackAction,
@@ -48,11 +48,13 @@ from app.vision_engine import (  # noqa: E402
     DEFAULT_CACHE_PATH,
     EMBEDDING_DIM,
     EmbeddingCache,
+    _slugify,
     bytes_to_embedding,
     compute_visual_similarity,
     cosine_similarity,
     embed_anchor_images,
     embed_image_url,
+    ensure_anchor_images,
     find_visual_dupes,
     get_positive_taste_centroid,
     get_vision_engine,
@@ -77,6 +79,72 @@ def _make_synthetic_garment(path: Path, bg: tuple[int, int, int], stripe: tuple[
     draw.rectangle((56, 110, 200, 134), fill=stripe)
     img.save(path, format="PNG")
     return path
+
+
+def _draw_garment_placeholder(path: Path, name: str, category: str) -> None:
+    """Test-only helper to create synthetic garment anchor PNGs in temporary directories."""
+    img = Image.new("RGB", (384, 384), (244, 245, 247))
+    draw = ImageDraw.Draw(img)
+    low = name.lower()
+
+    if "navy" in low or "crew" in low or "stadium" in low:
+        primary = (26, 43, 76)
+    elif "adidas" in low or "black" in low:
+        primary = (30, 32, 36)
+    elif "trouser" in low or "uniqlo" in low:
+        primary = (56, 60, 68)
+    elif "asics" in low or category == "footwear":
+        primary = (232, 236, 242)
+    else:
+        primary = (44, 54, 72)
+
+    accent = (242, 240, 234) if primary != (232, 236, 242) else (24, 58, 114)
+
+    if category in {"knitwear_top", "tshirt", "shirt", "outerwear"}:
+        draw.polygon(
+            [(116, 86), (268, 86), (328, 146), (294, 182), (262, 152), (262, 316), (122, 316), (122, 152), (90, 182), (56, 146)],
+            fill=primary,
+        )
+        draw.rectangle((164, 74, 220, 102), fill=primary)
+        if "half-zip" in low or "zip" in low:
+            draw.line([(192, 82), (192, 146)], fill=(210, 214, 220), width=4)
+        if "striped" in low:
+            for y in (160, 194, 228):
+                draw.rectangle((122, y, 262, y + 10), fill=accent)
+    elif category in {"smart_trousers", "chinos", "jeans", "track_pants"}:
+        draw.rectangle((124, 72, 260, 96), fill=primary)
+        draw.polygon([(124, 96), (190, 96), (182, 326), (118, 326)], fill=primary)
+        draw.polygon([(194, 96), (260, 96), (266, 326), (202, 326)], fill=primary)
+        if "stadium" in low or "adidas" in low:
+            draw.line([(123, 98), (118, 324)], fill=(215, 218, 224), width=4)
+            draw.line([(261, 98), (266, 324)], fill=(215, 218, 224), width=4)
+    elif category == "footwear":
+        draw.polygon([(70, 236), (140, 166), (208, 174), (288, 212), (316, 236), (70, 236)], fill=primary)
+        draw.rectangle((68, 236, 318, 258), fill=(250, 250, 252), outline=(190, 196, 206), width=2)
+        draw.line([(132, 198), (222, 226)], fill=accent, width=6)
+        draw.line([(146, 186), (236, 214)], fill=(198, 162, 64), width=4)
+    else:
+        draw.rectangle((100, 90, 284, 294), fill=primary)
+
+    img.save(path, format="PNG")
+
+
+def _seed_test_anchor_images(
+    anchor_dir: Path,
+    profile: ProfileConfig | None = None,
+) -> list[Path]:
+    """Seed synthetic anchor PNGs strictly for isolated test verification."""
+    anchor_dir.mkdir(parents=True, exist_ok=True)
+    prof = profile or load_profile()
+    created: list[Path] = []
+    for idx, bm in enumerate(prof.benchmark_garments, start=1):
+        if not getattr(bm, "visual_anchor", True):
+            continue
+        fname = f"anchor_{idx:02d}_{_slugify(bm.name)}.png"
+        out_path = anchor_dir / fname
+        _draw_garment_placeholder(out_path, bm.name, bm.category)
+        created.append(out_path)
+    return created
 
 
 # ------------------------------------------------------------------ Check 1
@@ -135,13 +203,28 @@ def _():
         vis = get_vision_engine()
 
         with Session(engine) as s:
-            anchors = embed_anchor_images(s, anchor_dir=anchor_dir, cache_path=cache_path, engine=vis)
-            assert len(anchors) == 5, f"expected 5 benchmark anchors, got {len(anchors)}"
+            # Ensure ensure_anchor_images() never auto-generates fake PNGs in an empty folder
+            assert ensure_anchor_images(anchor_dir) == []
+            assert list(anchor_dir.iterdir()) == []
 
-            # Second run must reuse WardrobeItem / EmbeddingCache without re-encoding
+            seeded = _seed_test_anchor_images(anchor_dir)
+            assert len(seeded) == 3, f"expected 3 visual anchor test images, got {len(seeded)}"
+
+            anchors = embed_anchor_images(s, anchor_dir=anchor_dir, cache_path=cache_path, engine=vis)
+            assert len(anchors) == 3, f"expected 3 visual benchmark anchors, got {len(anchors)}"
+
+            adidas_row = s.execute(
+                select(WardrobeItem).where(WardrobeItem.name == "Adidas Woven Mesh-Lined Tracksuit Bottoms")
+            ).scalar_one_or_none()
+            assert adidas_row is not None
+            assert adidas_row.is_benchmark is True
+            assert adidas_row.image_path is None
+            assert adidas_row.use_as_visual_anchor is False
+
+            # Second run must reuse EmbeddingCache without re-encoding
             calls_before = vis.encode_calls
             anchors_2 = embed_anchor_images(s, anchor_dir=anchor_dir, cache_path=cache_path, engine=vis)
-            assert len(anchors_2) == 5
+            assert len(anchors_2) == 3
             assert vis.encode_calls == calls_before, "Anchor embeddings were unnecessarily re-encoded"
 
             centroid = get_positive_taste_centroid(s, anchor_dir=anchor_dir, cache_path=cache_path, engine=vis)
@@ -227,7 +310,7 @@ def _():
             assert compute_visual_similarity(target_p, centroid) is not None
         engine.dispose()
 
-    return "5 anchor images embedded & cached; find_visual_dupes ranked cheaper whitelisted lookalike #1"
+    return "No fake placeholders generated; 3 anchor images embedded & cached; find_visual_dupes ranked #1"
 
 
 # ------------------------------------------------------------------ Check 3

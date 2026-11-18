@@ -780,8 +780,11 @@ def _compute_anchor_centroid(
         session, anchor_dir=anchor_dir, cache_path=cache_path, engine=vision_engine
     )
     vecs = [l2_normalize(v) for v in anchor_vecs.values()]
-    for wi in session.scalars(select(WardrobeItem).where(WardrobeItem.is_benchmark.is_(True))).all():
-        if wi.name not in anchor_vecs and wi.embedding:
+    seen_names = set(anchor_vecs)
+    for wi in session.scalars(
+        select(WardrobeItem).where(WardrobeItem.use_as_visual_anchor.is_(True))
+    ).all():
+        if wi.name not in seen_names and wi.embedding:
             v = bytes_to_embedding(wi.embedding)
             if v is not None:
                 vecs.append(l2_normalize(v))
@@ -812,7 +815,7 @@ def update_rocchio_taste_vector(
     anchor_centroid = _compute_anchor_centroid(
         session, anchor_dir=anchor_dir, cache_path=cache_path, vision_engine=vision_engine
     )
-    base_vec = anchor_centroid if anchor_centroid is not None else bytes_to_embedding(lw.taste_embedding)
+    base_vec = anchor_centroid
 
     rows = session.execute(
         select(UserFeedback, Product).join(Product, UserFeedback.product_id == Product.id)
@@ -837,7 +840,13 @@ def update_rocchio_taste_vector(
             neg_vecs.append(vec * weight)
 
     if base_vec is None and not pos_vecs:
-        return None
+        return get_positive_taste_centroid(
+            session,
+            recompute=True,
+            anchor_dir=anchor_dir,
+            cache_path=cache_path,
+            engine=vision_engine,
+        )
 
     dim = base_vec.size if base_vec is not None else pos_vecs[0].size
     updated = np.zeros(dim, dtype=np.float32)

@@ -14,7 +14,7 @@
     <div>
       <h2 class="text-base font-semibold text-slate-900">Owned &amp; Benchmark Garments</h2>
       <p class="text-xs text-slate-500">
-        {{ benchmark_count }} benchmark anchors · {{ owned_count }} owned/uploaded items in local SQLite
+        {{ benchmark_count }} benchmark anchors · {{ owned_count }} owned items · {{ visual_anchor_count }} visual anchors active in local SQLite
       </p>
     </div>
   </div>
@@ -27,16 +27,27 @@
         {% if entry.image_src %}
         <img src="{{ entry.image_src }}" alt="{{ wi.name }}" class="w-full h-full object-cover" />
         {% else %}
-        <div class="w-full h-full flex items-center justify-center text-xs text-slate-400">No anchor image</div>
+        <div class="w-full h-full flex flex-col items-center justify-center gap-2 px-4 text-center bg-slate-50 border-b border-slate-100">
+          <svg class="w-7 h-7 text-slate-300" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25H12" />
+          </svg>
+          <span class="px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-200/80 text-slate-700 border border-slate-300">
+            Fit Benchmark Only (No Photo)
+          </span>
+        </div>
         {% endif %}
-        <div class="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+        <div class="absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
           {% if wi.is_benchmark %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-900 text-white">Benchmark Anchor</span>
           {% else %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white">Owned Item</span>
           {% endif %}
-          {% if entry.has_embedding %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Embedded</span>
+          {% if entry.use_as_visual_anchor and entry.has_embedding %}
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Visual Anchor · Embedded</span>
+          {% elif entry.use_as_visual_anchor %}
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Visual Anchor</span>
+          {% elif entry.has_photo %}
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">Fit Only (Anchor Off)</span>
           {% endif %}
         </div>
       </div>
@@ -69,6 +80,43 @@
         {% if wi.notes %}
         <p class="text-[11px] text-slate-500 italic">{{ wi.notes }}</p>
         {% endif %}
+      </div>
+
+      <div class="px-4 py-2.5 bg-slate-50/80 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          hx-post="/api/wardrobe/{{ wi.id }}/toggle-anchor"
+          hx-target="#wardrobe-items-section"
+          hx-swap="innerHTML"
+          {% if not entry.has_photo and not wi.product_id %}disabled title="Attach a photo first to enable visual similarity scoring"{% endif %}
+          class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition {% if entry.use_as_visual_anchor %}bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100 cursor-pointer{% elif entry.has_photo or wi.product_id %}bg-white border-slate-200 text-slate-700 hover:bg-slate-100 cursor-pointer{% else %}bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed{% endif %}"
+        >
+          <span class="w-2 h-2 rounded-full {% if entry.use_as_visual_anchor %}bg-emerald-500{% else %}bg-slate-300{% endif %}"></span>
+          <span>Use as Visual Anchor: {{ 'ON' if entry.use_as_visual_anchor else 'OFF' }}</span>
+        </button>
+
+        <div class="flex items-center gap-1.5">
+          {% if entry.has_photo %}
+          <button
+            type="button"
+            hx-post="/api/wardrobe/{{ wi.id }}/detach-image"
+            hx-target="#wardrobe-items-section"
+            hx-swap="innerHTML"
+            class="px-2.5 py-1 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-medium cursor-pointer transition"
+          >
+            Detach Photo
+          </button>
+          {% endif %}
+          <button
+            type="button"
+            hx-post="/api/wardrobe/{{ wi.id }}/delete"
+            hx-target="#wardrobe-items-section"
+            hx-swap="innerHTML"
+            class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-medium cursor-pointer transition"
+          >
+            Remove
+          </button>
+        </div>
       </div>
     </div>
     {% endfor %}

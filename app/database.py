@@ -24,6 +24,8 @@ from sqlalchemy import (
     Text,
     create_engine,
     event,
+    inspect,
+    text,
 )
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import (
@@ -70,6 +72,7 @@ class WardrobeItem(Base):
     fit_feedback: Mapped[Optional[str]] = mapped_column(String(50))
     colour: Mapped[Optional[str]] = mapped_column(String(50))
     is_benchmark: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    use_as_visual_anchor: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     image_path: Mapped[Optional[str]] = mapped_column(String(500))  # under data/anchor_images/
     embedding: Mapped[Optional[bytes]] = mapped_column(LargeBinary)  # float32 vector bytes
     measurements: Mapped[Optional[dict]] = mapped_column(JSON)  # deduced/measured inches
@@ -201,10 +204,23 @@ def get_engine(db_path: Path | str | None = None, echo: bool = False) -> Engine:
     return create_engine(f"sqlite:///{path}", echo=echo, future=True)
 
 
+def _ensure_wardrobe_columns(engine: Engine) -> None:
+    cols = {c["name"] for c in inspect(engine).get_columns("wardrobe_items")}
+    if "use_as_visual_anchor" not in cols:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE wardrobe_items "
+                    "ADD COLUMN use_as_visual_anchor BOOLEAN NOT NULL DEFAULT 1"
+                )
+            )
+
+
 def init_db(db_path: Path | str | None = None) -> Engine:
     """Create all tables (idempotent) and seed a default LearnedWeights row."""
     engine = get_engine(db_path)
     Base.metadata.create_all(engine)
+    _ensure_wardrobe_columns(engine)
     with Session(engine) as s:
         if s.query(LearnedWeights).filter_by(name="default").first() is None:
             s.add(LearnedWeights(name="default"))

@@ -421,88 +421,25 @@ def get_vision_engine() -> FashionSigLIPEngine:
 # ---------------------------------------------------------------------------
 # Anchor garment visual seeding & embedding
 # ---------------------------------------------------------------------------
-def _draw_garment_placeholder(path: Path, name: str, category: str) -> None:
-    """Create a clean, deterministic garment anchor image for benchmark items."""
-    img = Image.new("RGB", (384, 384), (244, 245, 247))
-    draw = ImageDraw.Draw(img)
-    low = name.lower()
-
-    if "navy" in low or "crew" in low or "stadium" in low:
-        primary = (26, 43, 76)
-    elif "adidas" in low or "black" in low:
-        primary = (30, 32, 36)
-    elif "trouser" in low or "uniqlo" in low:
-        primary = (56, 60, 68)
-    elif "asics" in low or category == "footwear":
-        primary = (232, 236, 242)
-    else:
-        primary = (44, 54, 72)
-
-    accent = (242, 240, 234) if primary != (232, 236, 242) else (24, 58, 114)
-
-    if category in {"knitwear_top", "tshirt", "shirt", "outerwear"}:
-        # Torso + sleeves
-        draw.polygon(
-            [(116, 86), (268, 86), (328, 146), (294, 182), (262, 152), (262, 316), (122, 316), (122, 152), (90, 182), (56, 146)],
-            fill=primary,
-        )
-        # Collar / half-zip detail
-        draw.rectangle((164, 74, 220, 102), fill=primary)
-        if "half-zip" in low or "zip" in low:
-            draw.line([(192, 82), (192, 146)], fill=(210, 214, 220), width=4)
-        if "striped" in low:
-            for y in (160, 194, 228):
-                draw.rectangle((122, y, 262, y + 10), fill=accent)
-    elif category in {"smart_trousers", "chinos", "jeans", "track_pants"}:
-        # Waistband + two trouser legs
-        draw.rectangle((124, 72, 260, 96), fill=primary)
-        draw.polygon([(124, 96), (190, 96), (182, 326), (118, 326)], fill=primary)
-        draw.polygon([(194, 96), (260, 96), (266, 326), (202, 326)], fill=primary)
-        if "pleated" in low:
-            draw.line([(152, 98), (152, 156)], fill=(36, 38, 44), width=3)
-            draw.line([(232, 98), (232, 156)], fill=(36, 38, 44), width=3)
-        if "stadium" in low or "adidas" in low:
-            draw.line([(123, 98), (118, 324)], fill=(215, 218, 224), width=4)
-            draw.line([(261, 98), (266, 324)], fill=(215, 218, 224), width=4)
-    elif category == "footwear":
-        # Court sneaker profile
-        draw.polygon([(70, 236), (140, 166), (208, 174), (288, 212), (316, 236), (70, 236)], fill=primary)
-        draw.rectangle((68, 236, 318, 258), fill=(250, 250, 252), outline=(190, 196, 206), width=2)
-        draw.line([(132, 198), (222, 226)], fill=accent, width=6)
-        draw.line([(146, 186), (236, 214)], fill=(198, 162, 64), width=4)
-    else:
-        draw.rectangle((100, 90, 284, 294), fill=primary)
-
-    img.save(path, format="PNG")
-
-
 def ensure_anchor_images(
     anchor_dir: Path = DEFAULT_ANCHOR_DIR,
     profile: Optional[ProfileConfig] = None,
 ) -> list[Path]:
-    """Ensure ``anchor_dir`` has benchmark garment anchor images and return sorted paths."""
+    """Return sorted existing image paths in ``anchor_dir`` without synthesizing fakes."""
+    del profile
     anchor_dir = Path(anchor_dir)
     anchor_dir.mkdir(parents=True, exist_ok=True)
-    existing = sorted(
+    return sorted(
         p for p in anchor_dir.iterdir()
         if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
     )
-    if existing:
-        return existing
-
-    prof = profile or load_profile()
-    created: list[Path] = []
-    for idx, bm in enumerate(prof.benchmark_garments, start=1):
-        fname = f"anchor_{idx:02d}_{_slugify(bm.name)}.png"
-        out_path = anchor_dir / fname
-        _draw_garment_placeholder(out_path, bm.name, bm.category)
-        created.append(out_path)
-    return created
 
 
-def _resolve_anchor_path(image_path: str) -> Path:
+def _resolve_anchor_path(image_path: str, anchor_dir: Path = DEFAULT_ANCHOR_DIR) -> Path:
     p = Path(image_path)
-    return p if p.is_absolute() else PROJECT_ROOT / p
+    if p.is_absolute():
+        return p
+    return Path(anchor_dir) / p.name
 
 
 def _rel_anchor_path(path: Path) -> str:
@@ -539,7 +476,29 @@ def sync_benchmark_wardrobe(
     prof = profile or load_profile()
     fit_profile = deduce_fit_profile(prof)
     files = ensure_anchor_images(anchor_dir, prof)
+    benchmark_names = {bm.name for bm in prof.benchmark_garments}
+
+    # Remove stale benchmark rows that were removed from profile.yaml.
+    for existing_bm in session.scalars(
+        select(WardrobeItem).where(WardrobeItem.is_benchmark.is_(True))
+    ).all():
+        if existing_bm.name not in benchmark_names:
+            session.delete(existing_bm)
+    session.flush()
+
     used_files: set[Path] = set()
+    # Gracefully clear missing image_path references across all existing wardrobe rows.
+    for existing_row in session.scalars(select(WardrobeItem)).all():
+        if existing_row.image_path:
+            resolved = _resolve_anchor_path(existing_row.image_path, anchor_dir)
+            if resolved.is_file():
+                used_files.add(resolved.resolve())
+            else:
+                existing_row.image_path = None
+                if existing_row.product_id is None:
+                    existing_row.embedding = None
+                existing_row.use_as_visual_anchor = False
+
     items: list[WardrobeItem] = []
 
     for bm in prof.benchmark_garments:
@@ -549,6 +508,12 @@ def sync_benchmark_wardrobe(
         matched_img = _match_anchor_image(bm.name, files)
         if matched_img is not None:
             used_files.add(matched_img.resolve())
+        allow_visual = bool(getattr(bm, "visual_anchor", True))
+        attach_img = (
+            matched_img
+            if (matched_img is not None and matched_img.is_file() and allow_visual)
+            else None
+        )
         cat_target = fit_profile.targets.get(bm.category)
         meas_dict = (
             {
@@ -559,13 +524,15 @@ def sync_benchmark_wardrobe(
             else None
         )
         if row is None:
+            img_rel = _rel_anchor_path(attach_img) if attach_img is not None else None
             row = WardrobeItem(
                 name=bm.name,
                 category=bm.category,
                 size_label=bm.size_label,
                 fit_feedback=bm.fit_feedback,
                 is_benchmark=True,
-                image_path=_rel_anchor_path(matched_img) if matched_img else None,
+                use_as_visual_anchor=bool(allow_visual and img_rel is not None),
+                image_path=img_rel,
                 measurements=meas_dict,
             )
             session.add(row)
@@ -574,13 +541,19 @@ def sync_benchmark_wardrobe(
             row.size_label = bm.size_label
             row.fit_feedback = bm.fit_feedback
             row.is_benchmark = True
-            if matched_img and not row.image_path:
-                row.image_path = _rel_anchor_path(matched_img)
+            if not allow_visual:
+                row.use_as_visual_anchor = False
+            elif attach_img is not None and not row.image_path:
+                row.image_path = _rel_anchor_path(attach_img)
+                row.use_as_visual_anchor = True
+            if row.image_path is None and row.product_id is None:
+                row.use_as_visual_anchor = False
+                row.embedding = None
             if meas_dict:
                 row.measurements = meas_dict
         items.append(row)
 
-    # Register any user-supplied images in anchor_images/ not tied to a named benchmark.
+    # Register any user-supplied images in anchor_images/ not tied to an existing item.
     for f in files:
         if f.resolve() in used_files:
             continue
@@ -593,6 +566,7 @@ def sync_benchmark_wardrobe(
                 name=f.stem.replace("_", " ").title(),
                 category="other",
                 is_benchmark=False,
+                use_as_visual_anchor=True,
                 image_path=rel,
             )
             session.add(existing)
@@ -611,26 +585,25 @@ def embed_anchor_images(
     cache_path: Path = DEFAULT_CACHE_PATH,
     engine: Optional[FashionSigLIPEngine] = None,
 ) -> dict[str, np.ndarray]:
-    """Embed all anchor wardrobe images, caching locally in SQLite and ``WardrobeItem``."""
+    """Embed all visual-anchor wardrobe images, caching locally in SQLite and ``WardrobeItem``."""
     cache = EmbeddingCache(cache_path)
     vis = engine or get_vision_engine()
-    items = sync_benchmark_wardrobe(session, profile=profile, anchor_dir=anchor_dir)
+    sync_benchmark_wardrobe(session, profile=profile, anchor_dir=anchor_dir)
+    all_items = session.scalars(select(WardrobeItem).order_by(WardrobeItem.id)).all()
 
     out: dict[str, np.ndarray] = {}
     to_encode: list[tuple[WardrobeItem, Path, str, Image.Image]] = []
 
-    for item in items:
-        if not item.image_path:
+    for item in all_items:
+        if not item.use_as_visual_anchor or not item.image_path:
             continue
-        img_path = _resolve_anchor_path(item.image_path)
+        img_path = _resolve_anchor_path(item.image_path, anchor_dir)
         if not img_path.is_file():
+            item.image_path = None
+            if item.product_id is None:
+                item.embedding = None
+            item.use_as_visual_anchor = False
             continue
-
-        if not force and item.embedding:
-            vec = bytes_to_embedding(item.embedding)
-            if vec is not None:
-                out[item.name] = vec
-                continue
 
         fkey = _file_cache_key(img_path)
         if not force:
@@ -910,11 +883,17 @@ def get_positive_taste_centroid(
     )
     vectors: list[tuple[np.ndarray, float]] = [(v, 1.0) for v in anchor_vecs.values()]
 
-    # Include any non-anchor wardrobe items that already have embeddings
-    wardrobe_rows = session.scalars(select(WardrobeItem)).all()
+    # Include any visual-anchor wardrobe items not already embedded from files
+    wardrobe_rows = session.scalars(
+        select(WardrobeItem).where(WardrobeItem.use_as_visual_anchor.is_(True))
+    ).all()
     seen_names = set(anchor_vecs)
     for wi in wardrobe_rows:
-        if wi.name not in seen_names and wi.embedding:
+        if wi.name in seen_names:
+            continue
+        if wi.image_path and not _resolve_anchor_path(wi.image_path, anchor_dir).is_file():
+            continue
+        if wi.embedding:
             vec = bytes_to_embedding(wi.embedding)
             if vec is not None:
                 vectors.append((vec, 1.0))

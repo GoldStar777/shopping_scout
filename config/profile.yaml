@@ -1,44 +1,84 @@
 user:
-  name: "Owner"
-  height_cm: 170
-  weight_kg: 70
-  waist_inches: [32, 33]
-  inseam_inches: [29, 30]
-  shoe_size_uk: [8, 8.5, 9]
-  shoe_size_eu: [42, 42.5, 43]
-  build_notes: "Medium athletic build; thick muscular thighs (standard slim trousers bind on thighs and gape at waist); runs warm and sweats easily."
-
-# Used by fit_engine.py to deduce real garment tolerances without manual tape measurements
+  name: Owner
+  height_cm: 170.0
+  weight_kg: 70.0
+  waist_inches:
+  - 32.0
+  - 33.0
+  inseam_inches:
+  - 29.0
+  - 30.0
+  shoe_size_uk:
+  - 8.0
+  - 8.5
+  - 9.0
+  shoe_size_eu:
+  - 42.0
+  - 42.5
+  - 43.0
+  build_notes: Medium athletic build; thick muscular thighs (standard slim trousers
+    bind on thighs and gape at waist); runs warm and sweats easily.
 benchmark_garments:
-  - name: "Crew Clothing Striped Half-Zip"
-    category: "knitwear_top"
-    size_label: "M"
-    fit_feedback: "ideal"
-  - name: "Uniqlo Pleated Wide-Tapered Trousers"
-    category: "smart_trousers"
-    size_label: "32x30"
-    fit_feedback: "ideal_thigh_room"
-  - name: "Canterbury Stadium Track Pants"
-    category: "track_pants"
-    size_label: "M"
-    fit_feedback: "ideal"
-  - name: "Adidas Woven Mesh-Lined Tracksuit Bottoms"
-    category: "track_pants"
-    size_label: "M"
-    fit_feedback: "ideal"
-  - name: "Asics Gel-Resolution X"
-    category: "footwear"
-    size_label: "UK 8.5 / EU 42.5"
-    fit_feedback: "ideal"
-
+- name: Crew Clothing Striped Half-Zip
+  category: knitwear_top
+  size_label: M
+  fit_feedback: ideal
+  visual_anchor: true
+- name: Canterbury Stadium Track Pants
+  category: track_pants
+  size_label: M
+  fit_feedback: ideal
+  visual_anchor: true
+- name: Asics Gel-Resolution X
+  category: footwear
+  size_label: UK 8.5 / EU 42.5
+  fit_feedback: ideal
+  visual_anchor: true
 style_preferences:
   archetypes:
-    - "structured smart-casual"
-    - "quiet luxury high street"
-    - "technical & heritage sportswear"
+  - structured smart-casual
+  - quiet luxury high street
+  - technical & heritage sportswear
   palette:
-    core: ["navy", "black", "white", "cream", "ecru", "charcoal", "grey"]
-    accent: ["deep burgundy", "gold", "slate blue", "olive", "espresso"]
-  preferred_details: ["half-zip", "quarter-zip", "funnel neck", "Harrington collar", "button placket", "overshirt", "straight-leg", "pleated"]
-  soft_boost_keywords: ["merino", "interlock", "ponte", "airism", "dry-ex", "4-way stretch", "perforated", "pleated", "athletic taper", "straight fit", "woven"]
-  soft_flag_keywords: ["brushback fleece", "heavy fleece", "skinny fit", "super slim", "large graphic", "100% acrylic"]
+    core:
+    - navy
+    - black
+    - white
+    - cream
+    - ecru
+    - charcoal
+    - grey
+    accent:
+    - deep burgundy
+    - gold
+    - slate blue
+    - olive
+    - espresso
+  preferred_details:
+  - half-zip
+  - quarter-zip
+  - funnel neck
+  - Harrington collar
+  - button placket
+  - overshirt
+  - straight-leg
+  - pleated
+  soft_boost_keywords:
+  - merino
+  - interlock
+  - ponte
+  - airism
+  - dry-ex
+  - 4-way stretch
+  - perforated
+  - pleated
+  - athletic taper
+  - straight fit
+  - woven
+  soft_flag_keywords:
+  - brushback fleece
+  - heavy fleece
+  - skinny fit
+  - super slim
+  - large graphic
+  - 100% acrylic

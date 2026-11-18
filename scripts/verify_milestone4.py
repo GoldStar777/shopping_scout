@@ -39,7 +39,12 @@ from app.database import (  # noqa: E402
     utcnow,
 )
 from app.main import app  # noqa: E402
-from app.vision_engine import DEFAULT_ANCHOR_DIR, DEFAULT_CACHE_PATH  # noqa: E402
+from app.vision_engine import (  # noqa: E402
+    DEFAULT_ANCHOR_DIR,
+    DEFAULT_CACHE_PATH,
+    bytes_to_embedding,
+    cosine_similarity,
+)
 
 CHECKS: list[tuple[str, object]] = []
 results: list[tuple[str, bool, str]] = []
@@ -424,6 +429,198 @@ def _():
         assert token in readme, f"README.md missing {token!r}"
 
     return "plistlib + plutil -lint OK; README.md covers setup, YAML configs & launchd"
+
+
+# ------------------------------------------------------------------ Check 6
+@check("Wardrobe CRUD, missing-image cleanup, detach, anchor toggle & delete")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        paths = _copy_workspace_to_temp(Path(td))
+        with _ScopedAppWorkspace(paths):
+            with TestClient(app) as client:
+                eng = app.state.engine
+
+                # 1) Uniqlo removed; Adidas has no photo & renders Fit Benchmark Only badge
+                w_resp = client.get("/wardrobe")
+                assert w_resp.status_code == 200
+                assert "Uniqlo Pleated Wide-Tapered Trousers" not in w_resp.text
+                assert "Adidas Woven Mesh-Lined Tracksuit Bottoms" in w_resp.text
+                assert "Fit Benchmark Only (No Photo)" in w_resp.text
+                assert "anchor_04_" not in w_resp.text
+                assert "anchor_02_" not in w_resp.text
+
+                with Session(eng) as s:
+                    uniqlo_row = s.execute(
+                        select(WardrobeItem).where(WardrobeItem.name == "Uniqlo Pleated Wide-Tapered Trousers")
+                    ).scalar_one_or_none()
+                    assert uniqlo_row is None, "Uniqlo benchmark should be removed"
+
+                    adidas_row = s.execute(
+                        select(WardrobeItem).where(WardrobeItem.name == "Adidas Woven Mesh-Lined Tracksuit Bottoms")
+                    ).scalar_one_or_none()
+                    assert adidas_row is not None
+                    assert adidas_row.image_path is None
+                    assert adidas_row.use_as_visual_anchor is False
+
+                # 2) Missing image file on disk is cleared gracefully without regenerating placeholders
+                canterbury_files = list(paths["anchor_dir"].glob("*canterbury*"))
+                assert canterbury_files, "Expected copied Canterbury anchor file in temp dir"
+                for f in canterbury_files:
+                    f.unlink()
+
+                w_missing = client.get("/wardrobe")
+                assert w_missing.status_code == 200
+                assert not list(paths["anchor_dir"].glob("*canterbury*")), "Placeholder should not regenerate"
+                with Session(eng) as s:
+                    cant_row = s.execute(
+                        select(WardrobeItem).where(WardrobeItem.name == "Canterbury Stadium Track Pants")
+                    ).scalar_one()
+                    assert cant_row.image_path is None
+                    assert cant_row.embedding is None
+                    assert cant_row.use_as_visual_anchor is False
+
+                # 3) Add owned item WITHOUT photo (optional photo + fit_feedback)
+                add_no_photo = client.post(
+                    "/api/wardrobe/upload",
+                    data={
+                        "name": "Charcoal Pleated Chinos",
+                        "brand": "COS",
+                        "category": "chinos",
+                        "size_label": "32x30",
+                        "fit_feedback": "ideal_thigh_room",
+                        "notes": "Comfortable thigh room",
+                    },
+                )
+                assert add_no_photo.status_code == 200
+                assert "Charcoal Pleated Chinos" in add_no_photo.text
+                assert "Fit Benchmark Only (No Photo)" in add_no_photo.text
+
+                with Session(eng) as s:
+                    chinos = s.execute(
+                        select(WardrobeItem).where(WardrobeItem.name == "Charcoal Pleated Chinos")
+                    ).scalar_one()
+                    assert chinos.image_path is None
+                    assert chinos.use_as_visual_anchor is False
+                    assert chinos.measurements is not None
+                    assert chinos.measurements["thigh"]["hard_min"] == 24.0
+                    assert chinos.measurements["thigh"]["max"] == 27.0
+                    chinos_id = chinos.id
+
+                    lw_before = s.execute(
+                        select(LearnedWeights).where(LearnedWeights.name == "default")
+                    ).scalar_one()
+                    vec_before = bytes_to_embedding(lw_before.taste_embedding)
+                    assert vec_before is not None
+
+                # 4) Add owned item WITH distinct photo -> shifts taste centroid
+                olive_bytes = _png_bytes((72, 92, 58), (235, 220, 140))
+                add_photo = client.post(
+                    "/api/wardrobe/upload",
+                    data={
+                        "name": "Olive Merino Jumper",
+                        "brand": "Reiss",
+                        "category": "knitwear_top",
+                        "size_label": "L",
+                        "fit_feedback": "slightly_loose",
+                        "use_as_visual_anchor": "true",
+                        "visual_anchor_submitted": "1",
+                    },
+                    files={"file": ("olive_jumper.png", olive_bytes, "image/png")},
+                )
+                assert add_photo.status_code == 200
+                assert "Olive Merino Jumper" in add_photo.text
+                olive_file = paths["anchor_dir"] / "user_olive_merino_jumper.png"
+                assert olive_file.is_file()
+
+                with Session(eng) as s:
+                    olive_wi = s.execute(
+                        select(WardrobeItem).where(WardrobeItem.name == "Olive Merino Jumper")
+                    ).scalar_one()
+                    assert olive_wi.use_as_visual_anchor is True
+                    assert olive_wi.embedding is not None
+                    olive_id = olive_wi.id
+                    lw_with = s.execute(
+                        select(LearnedWeights).where(LearnedWeights.name == "default")
+                    ).scalar_one()
+                    vec_with = bytes_to_embedding(lw_with.taste_embedding)
+                    assert vec_with is not None
+                    assert cosine_similarity(vec_before, vec_with) < 0.9999
+
+                # 5) Toggle Use as Visual Anchor OFF -> taste centroid excludes it; toggle back ON
+                tog_off = client.post(f"/api/wardrobe/{olive_id}/toggle-anchor")
+                assert tog_off.status_code == 200
+                assert "Visual Anchor disabled" in tog_off.text
+                with Session(eng) as s:
+                    olive_wi = s.get(WardrobeItem, olive_id)
+                    assert olive_wi is not None and olive_wi.use_as_visual_anchor is False
+                    lw_off = s.execute(
+                        select(LearnedWeights).where(LearnedWeights.name == "default")
+                    ).scalar_one()
+                    vec_off = bytes_to_embedding(lw_off.taste_embedding)
+                    assert vec_off is not None
+                    assert cosine_similarity(vec_before, vec_off) > 0.9999
+
+                tog_on = client.post(f"/api/wardrobe/{olive_id}/toggle-anchor")
+                assert tog_on.status_code == 200
+                assert "Visual Anchor enabled" in tog_on.text
+                with Session(eng) as s:
+                    olive_wi = s.get(WardrobeItem, olive_id)
+                    assert olive_wi is not None and olive_wi.use_as_visual_anchor is True
+
+                # 6) Detach Photo -> deletes file, clears image_path/embedding, keeps item, recomputes centroid
+                det_resp = client.post(f"/api/wardrobe/{olive_id}/detach-image")
+                assert det_resp.status_code == 200
+                assert "Detached photo" in det_resp.text
+                assert not olive_file.exists()
+                with Session(eng) as s:
+                    olive_wi = s.get(WardrobeItem, olive_id)
+                    assert olive_wi is not None
+                    assert olive_wi.image_path is None
+                    assert olive_wi.embedding is None
+                    assert olive_wi.use_as_visual_anchor is False
+                    lw_det = s.execute(
+                        select(LearnedWeights).where(LearnedWeights.name == "default")
+                    ).scalar_one()
+                    vec_det = bytes_to_embedding(lw_det.taste_embedding)
+                    assert vec_det is not None
+                    assert cosine_similarity(vec_before, vec_det) > 0.9999
+
+                # 7) Add another photo item and test Delete (removes DB row + disk file + recomputes centroid)
+                burgundy_bytes = _png_bytes((112, 28, 42), (242, 236, 224))
+                add_del = client.post(
+                    "/api/wardrobe/upload",
+                    data={
+                        "name": "Burgundy Cotton Polo",
+                        "brand": "Sunspel",
+                        "category": "polo",
+                        "size_label": "M",
+                        "fit_feedback": "slightly_tight",
+                    },
+                    files={"file": ("burgundy_polo.png", burgundy_bytes, "image/png")},
+                )
+                assert add_del.status_code == 200
+                burgundy_file = paths["anchor_dir"] / "user_burgundy_cotton_polo.png"
+                assert burgundy_file.is_file()
+                with Session(eng) as s:
+                    burg_wi = s.execute(
+                        select(WardrobeItem).where(WardrobeItem.name == "Burgundy Cotton Polo")
+                    ).scalar_one()
+                    burg_id = burg_wi.id
+
+                del_resp = client.post(f"/api/wardrobe/{burg_id}/delete")
+                assert del_resp.status_code == 200
+                assert "Removed &#39;Burgundy Cotton Polo&#39;" in del_resp.text
+                assert f"/api/wardrobe/{burg_id}/delete" not in del_resp.text
+                assert not burgundy_file.exists()
+                with Session(eng) as s:
+                    assert s.get(WardrobeItem, burg_id) is None
+
+                del_chinos = client.post(f"/api/wardrobe/{chinos_id}/delete")
+                assert del_chinos.status_code == 200
+                with Session(eng) as s:
+                    assert s.get(WardrobeItem, chinos_id) is None
+
+    return "Wardrobe CRUD (optional photo, detach, anchor toggle, delete, missing-image cleanup) OK"
 
 
 if __name__ == "__main__":

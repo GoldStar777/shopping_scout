@@ -66,7 +66,7 @@ def _():
     cfg = load_all_configs()
     p, s, d = cfg.profile, cfg.sources, cfg.discounts
     assert p.user.waist_range == (32, 33)
-    assert len(p.benchmark_garments) == 5
+    assert len(p.benchmark_garments) == 4
     assert "half-zip" in p.style_preferences.preferred_details
     assert len(s.whitelisted_sources) == 11
     assert s.cross_gender_rules.allows("footwear", "EU 42.5")
@@ -169,17 +169,32 @@ def _():
     global fp
     fp = deduce_fit_profile(cfg.profile)
     t = fp.targets
-    for cat in ("knitwear_top", "smart_trousers", "track_pants", "footwear"):
+    for cat in ("knitwear_top", "track_pants", "footwear"):
         assert cat in t and not t[cat].extrapolated_from, cat
     assert t["knitwear_top"].measurements["chest"].min == 40.5
+    assert t["smart_trousers"].extrapolated_from == "track_pants"
     st = t["smart_trousers"].measurements
     assert (st["waist"].min, st["waist"].max) == (32, 33)
     assert (st["inseam"].min, st["inseam"].max) == (29, 30)
-    assert st["thigh"].hard_min == 26.0  # wide-tapered + ideal_thigh_room
+    assert st["thigh"].hard_min == 25.0
     assert t["track_pants"].confidence > t["knitwear_top"].confidence  # 2 agreeing benchmarks
     assert t["outerwear"].extrapolated_from == "knitwear_top"
     assert t["outerwear"].measurements["chest"].min == 43.5
     assert not fp.conflicts, [str(c) for c in fp.conflicts]
+
+    # Explicit trouser benchmark with ideal_thigh_room retains 26.0in thigh hard_min
+    data = cfg.profile.model_dump()
+    data["benchmark_garments"].append(
+        {
+            "name": "Wide-Tapered Wool Trousers",
+            "category": "smart_trousers",
+            "size_label": "32x30",
+            "fit_feedback": "ideal_thigh_room",
+        }
+    )
+    fp_trouser = deduce_fit_profile(ProfileConfig.model_validate(data))
+    assert not fp_trouser.targets["smart_trousers"].extrapolated_from
+    assert fp_trouser.targets["smart_trousers"].measurements["thigh"].hard_min == 26.0
     return f"{len(t)} category targets, {len(fp.flags)} flags, 0 conflicts"
 
 
