@@ -9,10 +9,11 @@ SQLAlchemy>=2.0,<3
 # ---------------------------------------------------------------------------
 # Later milestones (listed per ARCHITECTURE.md; install when those milestones begin)
 # ---------------------------------------------------------------------------
-# Milestone 2 — ingestion
-# httpx>=0.27
-# crawl4ai>=0.4
-# playwright>=1.44
+# Milestone 2 (installed) — ingestion
+httpx>=0.27
+crawl4ai>=0.4
+playwright>=1.44
+beautifulsoup4>=4.12
 
 # Milestone 3 — local vision & scoring
 # torch>=2.2

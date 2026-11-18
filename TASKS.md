@@ -7,11 +7,11 @@
 - [x] Implement `app/fit_engine.py` to deduce garment measurement ranges from `benchmark_garments` and detect conflicts.
 - [x] Write and run a verification script confirming YAML loading, DB creation, and fit deduction work cleanly.
 
-## Milestone 2: Ingestion & Price-History Tracker
-- [ ] Implement `app/ingestor.py` supporting native Shopify `/products.json` feeds and async `Crawl4AI` extraction.
-- [ ] Enforce cross-gender rules from `sources.yaml` (e.g., Women's footwear/outerwear in EU 42–43 only).
-- [ ] Log every scraped price into `PriceHistory` to track true 90-day lows.
-- [ ] Verify ingestion on 3 test sources (Gymshark Outlet, Castore Steal of the Day, and Uniqlo AIRism).
+## Milestone 2: Ingestion & Price-History Tracker ✅
+- [x] Implement `app/ingestor.py` supporting native Shopify `/products.json` feeds and async `Crawl4AI` extraction.
+- [x] Enforce cross-gender rules from `sources.yaml` (e.g., Women's footwear/outerwear in EU 42–43 only).
+- [x] Log every scraped price into `PriceHistory` to track true 90-day lows.
+- [x] Verify ingestion on 3 test sources (Gymshark Outlet, Castore Steal of the Day, and Uniqlo AIRism).
 
 ## Milestone 3: Local Vision (`Marqo-FashionSigLIP`) & Dual-Axis Scorer
 - [ ] Implement `app/vision_engine.py` using `Marqo/marqo-fashionSigLIP` (`open_clip`) to embed anchor wardrobe images and scraped product images.
