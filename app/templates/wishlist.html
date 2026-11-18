@@ -1,0 +1,213 @@
+{% extends "base.html" %}
+{% block title %}My Wishlist · Wardrobe Scout{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+  <section class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <h1 class="text-lg font-semibold text-slate-900">My Wishlist &amp; Price Alerts</h1>
+      <p class="text-xs text-slate-500">
+        Saved items with local <code>PriceHistory</code> sparklines, 90-day historical low comparisons, target alerts, and stock availability.
+      </p>
+    </div>
+    <span class="px-3 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200 text-xs font-medium tabular-nums">
+      {{ items|length }} saved item{{ '' if items|length == 1 else 's' }}
+    </span>
+  </section>
+
+  {% if items %}
+  <div class="space-y-4">
+    {% for entry in items %}
+    {% set p = entry.product %}
+    {% set pb = entry.pb %}
+    {% set sp = entry.sparkline %}
+    <article
+      id="wishlist-card-{{ p.id }}"
+      class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-xs grid grid-cols-1 lg:grid-cols-12 gap-5 items-center"
+    >
+      <!-- Thumbnail & Details -->
+      <div class="lg:col-span-4 flex gap-4 items-start">
+        <div class="w-24 h-24 rounded-xl bg-slate-100 overflow-hidden shrink-0">
+          {% if p.image_url %}
+          <img src="{{ p.image_url }}" alt="{{ p.title }}" class="w-full h-full object-cover" />
+          {% else %}
+          <div class="w-full h-full flex items-center justify-center text-[11px] text-slate-400">No img</div>
+          {% endif %}
+        </div>
+        <div class="min-w-0 space-y-1">
+          <div class="flex items-center gap-2 text-[11px] text-slate-500">
+            <span class="font-semibold uppercase tracking-wider">{{ p.brand or p.source_name }}</span>
+            <span>·</span>
+            <span>G {{ "%.0f"|format(entry.scored.goodness_score) }} / D {{ "%.0f"|format(entry.scored.deal_score) }}</span>
+          </div>
+          <h2 class="text-sm font-semibold text-slate-900 leading-snug">
+            <a href="{{ p.url }}" target="_blank" rel="noopener noreferrer" class="hover:underline">
+              {{ p.title }}
+            </a>
+          </h2>
+          <div class="flex flex-wrap items-baseline gap-2 pt-0.5 tabular-nums">
+            <span class="text-base font-bold text-emerald-700">£{{ "%.2f"|format(pb.effective_price) }}</span>
+            {% if pb.student_code_applied %}
+            <span class="text-xs text-slate-500">Sticker £{{ "%.2f"|format(pb.sticker_price) }}</span>
+            {% endif %}
+            {% if pb.rrp > pb.sticker_price %}
+            <span class="text-xs text-slate-400 line-through">£{{ "%.2f"|format(pb.rrp) }}</span>
+            {% endif %}
+          </div>
+          <!-- Stock & Size Availability -->
+          <div class="flex flex-wrap items-center gap-1 pt-1">
+            {% if p.in_stock %}
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">In Stock</span>
+            {% else %}
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">Out of Stock</span>
+            {% endif %}
+            {% for sz in entry.size_pills[:7] %}
+            <span class="px-1.5 py-0.5 rounded text-[10px] border tabular-nums {% if sz.matches_fit %}bg-indigo-50 text-indigo-700 border-indigo-200 font-semibold{% else %}bg-slate-50 text-slate-600 border-slate-200{% endif %}">
+              {{ sz.label }}
+            </span>
+            {% endfor %}
+          </div>
+        </div>
+      </div>
+
+      <!-- Inline SVG Price-History Sparkline + 90-Day Low Comparison -->
+      <div class="lg:col-span-4 bg-slate-50 rounded-xl border border-slate-200 p-3 space-y-2">
+        <div class="flex items-center justify-between text-[11px] text-slate-600 tabular-nums">
+          <span class="font-medium">Price History ({{ sp.point_count }} obs.)</span>
+          {% if entry.low_90d is not none %}
+          <span>
+            90d Low: <strong class="text-slate-900">£{{ "%.2f"|format(entry.low_90d) }}</strong>
+            {% if entry.vs_low_diff is not none %}
+              {% if entry.vs_low_diff <= 0.01 %}
+              <span class="text-emerald-700 font-semibold">(At 90d Low)</span>
+              {% else %}
+              <span class="text-amber-700">(+£{{ "%.2f"|format(entry.vs_low_diff) }} / +{{ "%.1f"|format(entry.vs_low_pct) }}%)</span>
+              {% endif %}
+            {% endif %}
+          </span>
+          {% endif %}
+        </div>
+
+        <svg
+          viewBox="0 0 {{ sp.width }} {{ sp.height }}"
+          class="w-full h-16 overflow-visible"
+          role="img"
+          aria-label="90-day price history sparkline for {{ p.title }}"
+        >
+          <defs>
+            <linearGradient id="spark-fill-{{ p.id }}" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#0f172a" stop-opacity="0.16" />
+              <stop offset="100%" stop-color="#0f172a" stop-opacity="0.0" />
+            </linearGradient>
+          </defs>
+          {% if sp.low_y is not none %}
+          <line
+            x1="8"
+            y1="{{ sp.low_y }}"
+            x2="{{ sp.width - 8 }}"
+            y2="{{ sp.low_y }}"
+            stroke="#10b981"
+            stroke-width="1"
+            stroke-dasharray="3 3"
+          />
+          {% endif %}
+          {% if sp.target_y is not none %}
+          <line
+            x1="8"
+            y1="{{ sp.target_y }}"
+            x2="{{ sp.width - 8 }}"
+            y2="{{ sp.target_y }}"
+            stroke="#6366f1"
+            stroke-width="1"
+            stroke-dasharray="2 2"
+          />
+          {% endif %}
+          <polygon points="{{ sp.area_points }}" fill="url(#spark-fill-{{ p.id }})" />
+          <polyline
+            fill="none"
+            stroke="#0f172a"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            points="{{ sp.points }}"
+          />
+          <circle cx="{{ sp.last_x }}" cy="{{ sp.last_y }}" r="3" fill="#0f172a" />
+        </svg>
+
+        <div class="flex justify-between text-[10px] text-slate-400 tabular-nums">
+          <span>Min £{{ "%.2f"|format(sp.min_price) }}</span>
+          <span>Max £{{ "%.2f"|format(sp.max_price) }}</span>
+        </div>
+      </div>
+
+      <!-- Target Price Alert Input + Actions -->
+      <div class="lg:col-span-4 space-y-2.5">
+        <form
+          hx-post="/api/wishlist/{{ p.id }}/target"
+          hx-target="#target-status-{{ p.id }}"
+          hx-swap="innerHTML"
+          class="flex items-center gap-2"
+        >
+          <div class="flex-1">
+            <label for="target-input-{{ p.id }}" class="block text-[11px] font-medium text-slate-600 mb-0.5">
+              Target Price Alert (£)
+            </label>
+            <input
+              id="target-input-{{ p.id }}"
+              type="number"
+              step="0.01"
+              min="1"
+              name="target_price"
+              value="{{ '%.2f'|format(entry.target_price) if entry.target_price is not none else '%.2f'|format(pb.effective_price * 0.85) }}"
+              class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs tabular-nums focus:outline-none focus:ring-2 focus:ring-slate-900"
+            />
+          </div>
+          <button
+            type="submit"
+            class="mt-4 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium cursor-pointer"
+          >
+            Set Alert
+          </button>
+        </form>
+
+        <div id="target-status-{{ p.id }}">
+          {% set target_price = entry.target_price %}
+          {% set target_hit = entry.target_hit %}
+          {% set product = p %}
+          {% include "partials/wishlist_target_status.html" %}
+        </div>
+
+        <div class="flex items-center gap-2 pt-1">
+          <button
+            type="button"
+            hx-get="/api/dupes/{{ p.id }}"
+            hx-target="#dupe-modal-root"
+            hx-swap="innerHTML"
+            class="flex-1 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            🔍 Find Cheaper Dupe
+          </button>
+          <button
+            type="button"
+            hx-post="/api/wishlist/{{ p.id }}/remove"
+            hx-target="#wishlist-card-{{ p.id }}"
+            hx-swap="outerHTML"
+            class="px-3 py-1.5 rounded-lg border border-rose-200 text-xs font-medium text-rose-700 hover:bg-rose-50 cursor-pointer"
+          >
+            Remove
+          </button>
+        </div>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="bg-white rounded-2xl border border-dashed border-slate-300 p-12 text-center space-y-2">
+    <div class="text-sm font-semibold text-slate-800">Your Wishlist is empty</div>
+    <p class="text-xs text-slate-500">
+      Click <strong>❤️ Save</strong> on any product card in <a href="/deals" class="underline font-medium text-slate-800">Daily Deals</a> to track its 90-day price history and set target alerts.
+    </p>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full bg-slate-50 antialiased">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}Wardrobe Scout{% endblock %}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/htmx.org@2.0.3"></script>
+  <style>
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .htmx-indicator { display: none; }
+    .htmx-request .htmx-indicator,
+    .htmx-request.htmx-indicator { display: inline-flex; }
+    .tooltip-wrap:hover .tooltip-panel,
+    .tooltip-wrap:focus-within .tooltip-panel {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body class="min-h-full text-slate-900 flex flex-col">
+  <!-- Top Bar -->
+  <header class="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+      <div class="flex flex-wrap items-center justify-between gap-3 py-3">
+        <!-- Brand -->
+        <a href="/deals" class="flex items-center gap-2.5 group">
+          <div class="w-9 h-9 rounded-lg bg-slate-900 text-white flex items-center justify-center font-semibold text-sm tracking-tight shadow-sm group-hover:bg-slate-800 transition">
+            WS
+          </div>
+          <div>
+            <div class="text-sm font-semibold text-slate-900 leading-tight">Wardrobe Scout</div>
+            <div class="text-[11px] text-slate-500 leading-tight">100% Local Price &amp; Fit Engine</div>
+          </div>
+        </a>
+
+        <!-- 5 Navigation Tabs -->
+        <nav class="flex items-center gap-1 overflow-x-auto py-1" aria-label="Main navigation">
+          {% set tabs = [
+            ('deals', '/deals', 'Daily Deals'),
+            ('wardrobe', '/wardrobe', 'My Wardrobe'),
+            ('wishlist', '/wishlist', 'My Wishlist'),
+            ('scout', '/scout', 'Scout & Dupes'),
+            ('profile', '/profile', 'Profile & Rules')
+          ] %}
+          {% for key, href, label in tabs %}
+          <a
+            href="{{ href }}"
+            class="px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap transition {% if active_tab == key %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:text-slate-900 hover:bg-slate-100{% endif %}"
+          >
+            {{ label }}
+          </a>
+          {% endfor %}
+        </nav>
+
+        <!-- VfM Pill + Sync & Rescore -->
+        <div class="flex items-center gap-2.5">
+          <div
+            id="nav-vfm-weights"
+            class="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-xs text-slate-700 tabular-nums"
+            title="Learned Value-for-Money weights (Goodness vs Deal)"
+          >
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+            <span>VfM:</span>
+            <strong class="font-semibold">G {{ "%.0f"|format(weights.w_goodness * 100) }}%</strong>
+            <span class="text-slate-400">/</span>
+            <strong class="font-semibold">D {{ "%.0f"|format(weights.w_deal * 100) }}%</strong>
+            <span class="text-slate-400">({{ weights.n_updates }})</span>
+          </div>
+
+          <form
+            hx-post="/api/sync"
+            hx-target="#sync-banner"
+            hx-swap="innerHTML"
+            hx-indicator="#sync-spinner"
+            class="flex items-center gap-1.5"
+          >
+            <label class="hidden lg:inline-flex items-center gap-1 text-xs text-slate-500 cursor-pointer select-none mr-1" title="Also fetch fresh listings from whitelisted stores">
+              <input type="checkbox" name="scrape" value="true" class="rounded border-slate-300 text-slate-900 focus:ring-slate-900" />
+              <span>Scrape</span>
+            </label>
+            <button
+              type="submit"
+              class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium shadow-sm transition cursor-pointer"
+            >
+              <svg id="sync-spinner" class="htmx-indicator animate-spin h-3.5 w-3.5 text-white" viewBox="0 0 24 24" fill="none">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+              </svg>
+              <span>Sync &amp; Rescore</span>
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Sync Notification Banner -->
+  <div class="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 mt-3">
+    <div id="sync-banner"></div>
+  </div>
+
+  <!-- Main Content -->
+  <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5">
+    {% block content %}{% endblock %}
+  </main>
+
+  <!-- Global Dupe Drawer / Modal Root -->
+  <div id="dupe-modal-root"></div>
+
+  <footer class="border-t border-slate-200 bg-white mt-12 py-4">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+      <span>Wardrobe Scout · 100% Local SQLite + Marqo-FashionSigLIP · Port 8420</span>
+      <span>Privacy mode active: profile &amp; wardrobe data stays on this Mac</span>
+    </div>
+  </footer>
+
+  <script>
+    function closeDupeModal() {
+      const root = document.getElementById("dupe-modal-root");
+      if (root) root.innerHTML = "";
+    }
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") closeDupeModal();
+    });
+    // Allow 422 validation feedback HTML fragments to swap cleanly
+    document.body.addEventListener("htmx:beforeSwap", function (evt) {
+      if (evt.detail.xhr.status === 422 || evt.detail.xhr.status === 400) {
+        evt.detail.shouldSwap = true;
+        evt.detail.isError = false;
+      }
+    });
+  </script>
+</body>
+</html>

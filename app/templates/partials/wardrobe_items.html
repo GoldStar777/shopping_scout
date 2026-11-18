@@ -1,0 +1,76 @@
+<div class="space-y-4">
+  {% if upload_message %}
+  <div class="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+    {{ upload_message }}
+  </div>
+  {% endif %}
+  {% if upload_error %}
+  <div class="px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900">
+    {{ upload_error }}
+  </div>
+  {% endif %}
+
+  <div class="flex items-center justify-between">
+    <div>
+      <h2 class="text-base font-semibold text-slate-900">Owned &amp; Benchmark Garments</h2>
+      <p class="text-xs text-slate-500">
+        {{ benchmark_count }} benchmark anchors · {{ owned_count }} owned/uploaded items in local SQLite
+      </p>
+    </div>
+  </div>
+
+  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+    {% for entry in wardrobe_items %}
+    {% set wi = entry.item %}
+    <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs flex flex-col">
+      <div class="relative aspect-[4/3] bg-slate-100">
+        {% if entry.image_src %}
+        <img src="{{ entry.image_src }}" alt="{{ wi.name }}" class="w-full h-full object-cover" />
+        {% else %}
+        <div class="w-full h-full flex items-center justify-center text-xs text-slate-400">No anchor image</div>
+        {% endif %}
+        <div class="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+          {% if wi.is_benchmark %}
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-900 text-white">Benchmark Anchor</span>
+          {% else %}
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white">Owned Item</span>
+          {% endif %}
+          {% if entry.has_embedding %}
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Embedded</span>
+          {% endif %}
+        </div>
+      </div>
+
+      <div class="p-4 space-y-2 flex-1">
+        <div class="flex items-center justify-between text-[11px] text-slate-500">
+          <span class="font-semibold uppercase tracking-wider">{{ wi.category.replace('_', ' ') }}</span>
+          {% if wi.size_label %}
+          <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">Size {{ wi.size_label }}</span>
+          {% endif %}
+        </div>
+        <h3 class="text-sm font-semibold text-slate-900">{{ wi.name }}</h3>
+        {% if wi.brand or wi.fit_feedback %}
+        <div class="text-xs text-slate-600 flex flex-wrap items-center gap-2">
+          {% if wi.brand %}<span>{{ wi.brand }}</span>{% endif %}
+          {% if wi.fit_feedback %}
+          <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px]">Fit: {{ wi.fit_feedback.replace('_', ' ') }}</span>
+          {% endif %}
+        </div>
+        {% endif %}
+        {% if wi.measurements %}
+        <div class="flex flex-wrap gap-1 pt-1">
+          {% for m_name, m_val in wi.measurements.items() %}
+          <span class="px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-[10px] text-slate-600 tabular-nums">
+            {{ m_name }}: {{ "%g"|format(m_val.min) }}–{{ "%g"|format(m_val.max) }}{{ m_val.unit }}
+          </span>
+          {% endfor %}
+        </div>
+        {% endif %}
+        {% if wi.notes %}
+        <p class="text-[11px] text-slate-500 italic">{{ wi.notes }}</p>
+        {% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</div>

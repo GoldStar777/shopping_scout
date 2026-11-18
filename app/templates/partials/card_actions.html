@@ -1,0 +1,87 @@
+{% set p = card.product %}
+<div id="card-actions-{{ p.id }}" class="pt-3 border-t border-slate-100 space-y-2">
+  {% if card.last_action %}
+  <div class="flex items-center justify-between text-[11px] px-2 py-1 rounded-lg {% if card.last_action == 'pass' %}bg-slate-100 text-slate-600{% elif card.last_action == 'owned' %}bg-indigo-50 text-indigo-700{% else %}bg-rose-50 text-rose-700{% endif %}">
+    <span>
+      {% if card.last_action == 'save' %}❤️ Saved to Wishlist
+      {% elif card.last_action == 'owned' %}👕 Marked Owned in Wardrobe
+      {% elif card.last_action == 'pass' %}👎 Passed ({{ card.pass_reason or 'other' }})
+      {% endif %}
+    </span>
+    <span class="tabular-nums font-medium">VfM {{ "%.1f"|format(card.vfm_utility) }}</span>
+  </div>
+  {% endif %}
+
+  <div class="grid grid-cols-3 gap-1.5">
+    <!-- Save to Wishlist -->
+    <button
+      type="button"
+      hx-post="/api/feedback/{{ p.id }}"
+      hx-vals='{"action": "save"}'
+      hx-target="#card-actions-{{ p.id }}"
+      hx-swap="outerHTML"
+      class="px-2 py-1.5 rounded-lg text-[11px] font-medium border transition cursor-pointer flex items-center justify-center gap-1 {% if card.is_saved %}bg-rose-50 border-rose-200 text-rose-700{% else %}bg-white border-slate-200 text-slate-700 hover:bg-rose-50 hover:border-rose-200{% endif %}"
+      title="Save to Wishlist"
+    >
+      <span>❤️</span><span>Save</span>
+    </button>
+
+    <!-- Mark Owned -->
+    <button
+      type="button"
+      hx-post="/api/feedback/{{ p.id }}"
+      hx-vals='{"action": "owned"}'
+      hx-target="#card-actions-{{ p.id }}"
+      hx-swap="outerHTML"
+      class="px-2 py-1.5 rounded-lg text-[11px] font-medium border transition cursor-pointer flex items-center justify-center gap-1 {% if card.is_owned %}bg-indigo-50 border-indigo-200 text-indigo-700{% else %}bg-white border-slate-200 text-slate-700 hover:bg-indigo-50 hover:border-indigo-200{% endif %}"
+      title="Mark Owned"
+    >
+      <span>👕</span><span>Owned</span>
+    </button>
+
+    <!-- Find Cheaper Dupe -->
+    <button
+      type="button"
+      hx-get="/api/dupes/{{ p.id }}"
+      hx-target="#dupe-modal-root"
+      hx-swap="innerHTML"
+      class="px-2 py-1.5 rounded-lg text-[11px] font-medium border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition cursor-pointer flex items-center justify-center gap-1"
+      title="Find Cheaper Visual Dupe"
+    >
+      <span>🔍</span><span>Dupe</span>
+    </button>
+  </div>
+
+  <!-- Pass + Quick Reason Tags -->
+  <div class="flex flex-wrap items-center gap-1 pt-0.5">
+    <span class="text-[10px] text-slate-400 mr-0.5">👎 Pass:</span>
+    {% for r_code, r_label in pass_reasons %}
+    <button
+      type="button"
+      hx-post="/api/feedback/{{ p.id }}"
+      hx-vals='{"action": "pass", "reason": "{{ r_code }}"}'
+      hx-target="#card-actions-{{ p.id }}"
+      hx-swap="outerHTML"
+      class="px-1.5 py-0.5 rounded text-[10px] border transition cursor-pointer {% if card.pass_reason == r_code %}bg-slate-800 text-white border-slate-800{% else %}bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-200{% endif %}"
+    >
+      {{ r_code }}
+    </button>
+    {% endfor %}
+  </div>
+</div>
+
+{% if oob_weights is defined and oob_weights %}
+<div
+  id="nav-vfm-weights"
+  hx-swap-oob="true"
+  class="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-xs text-slate-700 tabular-nums"
+  title="Learned Value-for-Money weights (Goodness vs Deal)"
+>
+  <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+  <span>VfM:</span>
+  <strong class="font-semibold">G {{ "%.0f"|format(weights.w_goodness * 100) }}%</strong>
+  <span class="text-slate-400">/</span>
+  <strong class="font-semibold">D {{ "%.0f"|format(weights.w_deal * 100) }}%</strong>
+  <span class="text-slate-400">({{ weights.n_updates }})</span>
+</div>
+{% endif %}

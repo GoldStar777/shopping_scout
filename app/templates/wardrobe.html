@@ -1,0 +1,179 @@
+{% extends "base.html" %}
+{% block title %}My Wardrobe · Wardrobe Scout{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+  <!-- Header & Upload Anchor Photo Form -->
+  <section class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+    <div class="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 class="text-lg font-semibold text-slate-900">Deduced Fit Tolerances (<code>fit_engine.py</code>)</h1>
+          <p class="text-xs text-slate-500">
+            Automatically inferred from your <code>benchmark_garments</code> in <code>config/profile.yaml</code> without needing a tape measure.
+          </p>
+        </div>
+        <span class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-medium tabular-nums">
+          {{ fit_profile.targets|length }} categories · {{ fit_profile.conflicts|length }} conflicts
+        </span>
+      </div>
+
+      <!-- Category Targets Grid -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        {% for cat, tgt in fit_profile.targets.items()|sort %}
+        <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-semibold text-slate-900 uppercase tracking-wide">{{ cat.replace('_', ' ') }}</span>
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-medium tabular-nums {% if tgt.extrapolated_from %}bg-amber-50 text-amber-700 border border-amber-200{% else %}bg-emerald-50 text-emerald-700 border border-emerald-200{% endif %}">
+              {{ "%.0f"|format(tgt.confidence * 100) }}% conf{% if tgt.extrapolated_from %} · from {{ tgt.extrapolated_from }}{% endif %}
+            </span>
+          </div>
+          <div class="text-[11px] text-slate-600">
+            <span class="font-medium text-slate-700">Sizes:</span>
+            {{ tgt.recommended_sizes|join(', ') if tgt.recommended_sizes else '—' }}
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            {% for m_name, rng in tgt.measurements.items() %}
+            <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] text-slate-700 tabular-nums">
+              {{ m_name.replace('_', ' ') }}:
+              <strong>{{ "%g"|format(rng.min) }}–{{ "%g"|format(rng.max) }} {{ rng.unit }}</strong>
+              {% if rng.hard_min is not none %}
+              <span class="text-amber-700 font-medium">(min {{ "%g"|format(rng.hard_min) }})</span>
+              {% endif %}
+            </span>
+            {% endfor %}
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+
+      <!-- Fit Flags -->
+      {% if fit_profile.flags %}
+      <div class="pt-2 border-t border-slate-100 space-y-1.5">
+        <div class="text-xs font-semibold text-slate-700">Fit Notes &amp; Flags</div>
+        <div class="space-y-1">
+          {% for flag in fit_profile.flags %}
+          <div class="px-3 py-1.5 rounded-lg text-xs border {% if flag.severity == 'conflict' %}bg-rose-50 border-rose-200 text-rose-800{% elif flag.severity == 'warning' %}bg-amber-50 border-amber-200 text-amber-800{% else %}bg-slate-50 border-slate-200 text-slate-600{% endif %}">
+            <span class="font-semibold uppercase text-[10px] mr-1">{{ flag.severity }}</span>
+            <span class="font-medium">{{ flag.category }}:</span> {{ flag.message }}
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+    </div>
+
+    <!-- Upload Favourite Garment Photo to data/anchor_images/ -->
+    <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+      <div>
+        <h2 class="text-base font-semibold text-slate-900">Upload Anchor Photo</h2>
+        <p class="text-xs text-slate-500 mt-0.5">
+          Add real photos of your favourite owned garments to <code>data/anchor_images/</code>. Images are embedded locally with Marqo-FashionSigLIP to update your taste centroid.
+        </p>
+      </div>
+
+      <form
+        hx-post="/api/wardrobe/upload"
+        hx-encoding="multipart/form-data"
+        hx-target="#wardrobe-items-section"
+        hx-swap="innerHTML"
+        hx-indicator="#wardrobe-upload-spinner"
+        class="space-y-3"
+      >
+        <div>
+          <label class="block text-xs font-medium text-slate-700 mb-1">Garment Photo (PNG / JPG / WEBP)</label>
+          <input
+            type="file"
+            name="file"
+            accept="image/*"
+            required
+            class="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-medium file:bg-slate-900 file:text-white hover:file:bg-slate-800 cursor-pointer"
+          />
+        </div>
+
+        <div>
+          <label class="block text-xs font-medium text-slate-700 mb-1">Garment Name</label>
+          <input
+            type="text"
+            name="name"
+            placeholder="e.g. Navy Merino Quarter-Zip"
+            class="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
+          />
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Brand</label>
+            <input
+              type="text"
+              name="brand"
+              placeholder="e.g. Reiss"
+              class="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
+            />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Size Label</label>
+            <input
+              type="text"
+              name="size_label"
+              value="M"
+              class="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
+            />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Category</label>
+            <select
+              name="category"
+              class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
+            >
+              {% for cat in categories %}
+              <option value="{{ cat }}">{{ cat.replace('_', ' ').title() }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Fit Feedback</label>
+            <select
+              name="fit_feedback"
+              class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
+            >
+              {% for fb in fit_feedback_options %}
+              <option value="{{ fb }}">{{ fb.replace('_', ' ') }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-xs font-medium text-slate-700 mb-1">Notes (optional)</label>
+          <input
+            type="text"
+            name="notes"
+            placeholder="Collar holds shape well, breathable weave..."
+            class="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
+          />
+        </div>
+
+        <button
+          type="submit"
+          class="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium shadow-xs cursor-pointer transition"
+        >
+          <svg id="wardrobe-upload-spinner" class="htmx-indicator animate-spin h-3.5 w-3.5 text-white" viewBox="0 0 24 24" fill="none">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+          </svg>
+          <span>Upload &amp; Re-Embed Taste Centroid</span>
+        </button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Wardrobe Items Grid -->
+  <section id="wardrobe-items-section">
+    {% include "partials/wardrobe_items.html" %}
+  </section>
+</div>
+{% endblock %}

@@ -1,0 +1,14 @@
+{% if cards %}
+<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+  {% for card in cards %}
+    {% include "partials/deal_card.html" %}
+  {% endfor %}
+</div>
+{% else %}
+<div class="bg-white rounded-2xl border border-dashed border-slate-300 p-10 text-center space-y-2">
+  <div class="text-sm font-medium text-slate-800">No deals match your current filter</div>
+  <p class="text-xs text-slate-500">
+    Try switching back to <strong>All</strong>, clearing your search query, or clicking <strong>Sync &amp; Rescore</strong>.
+  </p>
+</div>
+{% endif %}

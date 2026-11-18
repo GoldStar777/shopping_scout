@@ -1,0 +1,1839 @@
+"""FastAPI + HTMX + Tailwind CSS web application for Wardrobe Scout (Milestone 4).
+
+Run locally on http://127.0.0.1:8420:
+    .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8420
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from contextlib import asynccontextmanager
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Optional, Sequence
+from urllib.parse import urlparse
+
+import httpx
+import numpy as np
+import yaml
+from bs4 import BeautifulSoup
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.templating import Jinja2Templates
+from PIL import Image, UnidentifiedImageError
+from pydantic import ValidationError
+from sqlalchemy import delete, func, select
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, selectinload
+
+from app.config_loader import (
+    CONFIG_DIR,
+    AppConfig,
+    BrandDiscount,
+    ConfigError,
+    DiscountsConfig,
+    ProfileConfig,
+    Source,
+    SourcesConfig,
+    StudentPortal,
+    load_all_configs,
+)
+from app.database import (
+    DEFAULT_DB_PATH,
+    FeedbackAction,
+    LearnedWeights,
+    PriceHistory,
+    Product,
+    UserFeedback,
+    WardrobeItem,
+    init_db,
+    utcnow,
+)
+from app.fit_engine import FitProfile, deduce_fit_profile
+from app.ingestor import (
+    USER_AGENT,
+    RuleEngine,
+    ScrapedProduct,
+    canonical_url,
+    classify_category,
+    default_brand,
+    detect_gender,
+    domain_of,
+    extract_fabric,
+    extract_products_from_html,
+    get_90_day_low,
+    get_90_day_lows,
+    is_blocked_domain,
+    run_ingestion,
+    save_products,
+)
+from app.scoring_engine import (
+    _FIT_CATEGORY_FALLBACK,
+    ScoredProduct,
+    calculate_effective_price,
+    predict_vfm_utility,
+    record_feedback,
+    score_all_products,
+    score_product,
+    update_rocchio_taste_vector,
+)
+from app.vision_engine import (
+    DEFAULT_ANCHOR_DIR,
+    DEFAULT_CACHE_PATH,
+    VisualDupe,
+    bytes_to_embedding,
+    compute_visual_similarity,
+    cosine_similarity,
+    embed_anchor_images,
+    embed_product,
+    find_visual_dupes,
+    get_positive_taste_centroid,
+    get_vision_engine,
+    sync_benchmark_wardrobe,
+)
+
+log = logging.getLogger(__name__)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+PASS_REASONS: list[tuple[str, str]] = [
+    ("fleece", "Fleece / Too Warm"),
+    ("too_slim", "Too Slim"),
+    ("too_loud", "Too Loud"),
+    ("overpriced", "Overpriced"),
+    ("other", "Other"),
+]
+
+VALID_CATEGORIES: list[str] = [
+    "knitwear_top",
+    "tshirt",
+    "shirt",
+    "polo",
+    "outerwear",
+    "sweatshirt_hoodie",
+    "smart_trousers",
+    "chinos",
+    "jeans",
+    "track_pants",
+    "shorts",
+    "footwear",
+    "base_layer",
+    "tracksuit",
+]
+
+FIT_FEEDBACK_OPTIONS: list[str] = [
+    "ideal",
+    "ideal_thigh_room",
+    "slightly_tight",
+    "slightly_loose",
+    "too_tight",
+    "too_loose",
+    "tight_thigh",
+    "loose_waist",
+    "too_short",
+    "too_long",
+]
+
+
+# ---------------------------------------------------------------------------
+# App lifecycle & state helpers
+# ---------------------------------------------------------------------------
+def _ensure_initial_state(
+    engine: Engine,
+    *,
+    config_dir: Path,
+    anchor_dir: Path,
+    cache_path: Path,
+) -> None:
+    """Ensure benchmark wardrobe items and initial scores exist without blocking startup."""
+    cfg = load_all_configs(config_dir)
+    with Session(engine) as session:
+        sync_benchmark_wardrobe(session, profile=cfg.profile, anchor_dir=anchor_dir)
+        unscored = session.scalars(
+            select(Product).where(
+                (Product.goodness_score.is_(None)) | (Product.deal_score.is_(None))
+            )
+        ).all()
+        if unscored:
+            fp = deduce_fit_profile(cfg.profile)
+            lw = session.execute(
+                select(LearnedWeights).where(LearnedWeights.name == "default")
+            ).scalar_one_or_none()
+            centroid = bytes_to_embedding(lw.taste_embedding) if lw and lw.taste_embedding else None
+            lows = get_90_day_lows(session)
+            for prod in unscored:
+                score_product(
+                    prod,
+                    session=session,
+                    profile=cfg.profile,
+                    discounts_cfg=cfg.discounts,
+                    sources_cfg=cfg.sources,
+                    fit_profile=fp,
+                    taste_centroid=centroid,
+                    low_90d=lows.get(prod.id),
+                    weights=lw,
+                    persist=True,
+                )
+        session.commit()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db_path = Path(getattr(app.state, "db_path", DEFAULT_DB_PATH))
+    config_dir = Path(getattr(app.state, "config_dir", CONFIG_DIR))
+    anchor_dir = Path(getattr(app.state, "anchor_dir", DEFAULT_ANCHOR_DIR))
+    cache_path = Path(getattr(app.state, "cache_path", DEFAULT_CACHE_PATH))
+
+    engine = getattr(app.state, "engine", None) or init_db(db_path)
+    app.state.engine = engine
+    app.state.db_path = db_path
+    app.state.config_dir = config_dir
+    app.state.anchor_dir = anchor_dir
+    app.state.cache_path = cache_path
+
+    _ensure_initial_state(
+        engine,
+        config_dir=config_dir,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    yield
+    engine.dispose()
+
+
+app = FastAPI(
+    title="Wardrobe Scout",
+    description="100% local personal shopping & price-intelligence workbench",
+    version="0.4.0",
+    lifespan=lifespan,
+)
+app.state.db_path = DEFAULT_DB_PATH
+app.state.config_dir = CONFIG_DIR
+app.state.anchor_dir = DEFAULT_ANCHOR_DIR
+app.state.cache_path = DEFAULT_CACHE_PATH
+app.state.engine = None
+
+
+def _get_engine(request: Request) -> Engine:
+    engine = getattr(request.app.state, "engine", None)
+    if engine is None:
+        db_path = Path(getattr(request.app.state, "db_path", DEFAULT_DB_PATH))
+        engine = init_db(db_path)
+        request.app.state.engine = engine
+    return engine
+
+
+def _get_paths(request: Request) -> tuple[Path, Path, Path]:
+    config_dir = Path(getattr(request.app.state, "config_dir", CONFIG_DIR))
+    anchor_dir = Path(getattr(request.app.state, "anchor_dir", DEFAULT_ANCHOR_DIR))
+    cache_path = Path(getattr(request.app.state, "cache_path", DEFAULT_CACHE_PATH))
+    return config_dir, anchor_dir, cache_path
+
+
+def get_db(request: Request):
+    engine = _get_engine(request)
+    session = Session(engine, expire_on_commit=False)
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+# ---------------------------------------------------------------------------
+# Domain & formatting helpers
+# ---------------------------------------------------------------------------
+def _slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_") or "item"
+
+
+def _get_weights(session: Session) -> LearnedWeights:
+    lw = session.execute(
+        select(LearnedWeights).where(LearnedWeights.name == "default")
+    ).scalar_one_or_none()
+    if lw is None:
+        lw = LearnedWeights(name="default")
+        session.add(lw)
+        session.flush()
+    return lw
+
+
+def _parse_target_price(reason: Optional[str]) -> Optional[float]:
+    if not reason:
+        return None
+    m = re.match(r"^target_price:(\d+(?:\.\d+)?)$", reason.strip())
+    return round(float(m.group(1)), 2) if m else None
+
+
+def _feedback_state_map(session: Session) -> dict[int, dict[str, Any]]:
+    rows = session.scalars(
+        select(UserFeedback).order_by(UserFeedback.created_at, UserFeedback.id)
+    ).all()
+    owned_pids = {
+        pid
+        for pid in session.scalars(
+            select(WardrobeItem.product_id).where(WardrobeItem.product_id.is_not(None))
+        ).all()
+        if pid is not None
+    }
+    state: dict[int, dict[str, Any]] = {}
+    for fb in rows:
+        entry = state.setdefault(
+            fb.product_id,
+            {
+                "is_saved": False,
+                "is_owned": fb.product_id in owned_pids,
+                "target_price": None,
+                "last_action": None,
+                "pass_reason": None,
+            },
+        )
+        if fb.action == FeedbackAction.SAVE:
+            entry["is_saved"] = True
+            entry["last_action"] = "save"
+            entry["pass_reason"] = None
+            tp = _parse_target_price(fb.reason)
+            if tp is not None:
+                entry["target_price"] = tp
+        elif fb.action == FeedbackAction.OWNED:
+            entry["is_owned"] = True
+            entry["last_action"] = "owned"
+            entry["pass_reason"] = None
+        elif fb.action == FeedbackAction.PASS:
+            entry["last_action"] = "pass"
+            entry["pass_reason"] = fb.reason or "other"
+
+    for pid in owned_pids:
+        if pid not in state:
+            state[pid] = {
+                "is_saved": False,
+                "is_owned": True,
+                "target_price": None,
+                "last_action": "owned",
+                "pass_reason": None,
+            }
+    return state
+
+
+def _matching_sizes_for_product(product: Product, fit_profile: FitProfile) -> list[str]:
+    if not product.sizes_available:
+        return []
+    cat = (product.category or "other").lower()
+    fit_cat = _FIT_CATEGORY_FALLBACK.get(cat, cat)
+    target = fit_profile.targets.get(fit_cat)
+    if not target or not target.recommended_sizes:
+        return []
+    rec_norm = {re.sub(r"\s+", "", s).upper() for s in target.recommended_sizes}
+    matches: list[str] = []
+    for raw in product.sizes_available:
+        tok = re.sub(r"\s+", "", str(raw)).upper()
+        if tok in rec_norm or any(r in tok for r in rec_norm if len(r) >= 2):
+            matches.append(str(raw))
+    return matches
+
+
+def _build_deal_card(
+    product: Product,
+    scored: ScoredProduct,
+    fb_state: dict[str, Any],
+    low_90d: Optional[float],
+    fit_profile: FitProfile,
+) -> dict[str, Any]:
+    cat = (product.category or "").lower()
+    is_off_season = (
+        "Off-Season Steal" in scored.badges
+        or "Warm / Loungewear Only" in scored.badges
+        or cat in {"outerwear", "knitwear_top"}
+    )
+    return {
+        "product": product,
+        "scored": scored,
+        "pb": scored.price_breakdown,
+        "badges": scored.badges,
+        "subscores": scored.subscores,
+        "bucket": scored.bucket,
+        "vfm_utility": scored.vfm_utility,
+        "low_90d": low_90d,
+        "is_saved": bool(fb_state.get("is_saved")),
+        "is_owned": bool(fb_state.get("is_owned")),
+        "last_action": fb_state.get("last_action"),
+        "pass_reason": fb_state.get("pass_reason"),
+        "target_price": fb_state.get("target_price"),
+        "matching_sizes": _matching_sizes_for_product(product, fit_profile),
+        "is_off_season": is_off_season,
+    }
+
+
+def _build_sparkline_svg(
+    history: Sequence[PriceHistory],
+    low_90d: Optional[float],
+    target_price: Optional[float],
+    current_price: Optional[float],
+) -> dict[str, Any]:
+    width = 240.0
+    height = 64.0
+    pad_x = 10.0
+    pad_y = 8.0
+
+    prices = [float(h.price) for h in sorted(history, key=lambda r: r.scraped_at) if h.price is not None]
+    if not prices and current_price is not None:
+        prices = [float(current_price)]
+    if not prices:
+        prices = [0.0]
+
+    ref_vals = list(prices)
+    if low_90d is not None:
+        ref_vals.append(float(low_90d))
+    if target_price is not None:
+        ref_vals.append(float(target_price))
+
+    min_v = min(ref_vals)
+    max_v = max(ref_vals)
+    if abs(max_v - min_v) < 1e-6:
+        min_v = max(0.0, min_v - 2.0)
+        max_v = max_v + 2.0
+
+    def to_y(val: float) -> float:
+        norm = (val - min_v) / (max_v - min_v)
+        return round(height - pad_y - norm * (height - 2.0 * pad_y), 1)
+
+    if len(prices) == 1:
+        y = to_y(prices[0])
+        coords = [(pad_x, y), (width - pad_x, y)]
+    else:
+        span = width - 2.0 * pad_x
+        coords = [
+            (round(pad_x + (idx / (len(prices) - 1)) * span, 1), to_y(val))
+            for idx, val in enumerate(prices)
+        ]
+
+    points_str = " ".join(f"{x},{y}" for x, y in coords)
+    base_y = round(height - pad_y, 1)
+    area_str = f"{coords[0][0]},{base_y} {points_str} {coords[-1][0]},{base_y}"
+
+    return {
+        "width": int(width),
+        "height": int(height),
+        "points": points_str,
+        "area_points": area_str,
+        "last_x": coords[-1][0],
+        "last_y": coords[-1][1],
+        "low_y": to_y(low_90d) if low_90d is not None else None,
+        "target_y": to_y(target_price) if target_price is not None else None,
+        "min_price": round(min(prices), 2),
+        "max_price": round(max(prices), 2),
+        "point_count": len(history),
+    }
+
+
+def _nav_context(
+    active_tab: str,
+    weights: LearnedWeights,
+    cfg: AppConfig,
+) -> dict[str, Any]:
+    return {
+        "active_tab": active_tab,
+        "weights": weights,
+        "user_name": cfg.profile.user.name,
+        "pass_reasons": PASS_REASONS,
+    }
+
+
+def _score_single_card(
+    session: Session,
+    product: Product,
+    cfg: AppConfig,
+    weights: LearnedWeights,
+    fit_profile: Optional[FitProfile] = None,
+) -> dict[str, Any]:
+    fp = fit_profile or deduce_fit_profile(cfg.profile)
+    centroid = bytes_to_embedding(weights.taste_embedding)
+    low_90d = get_90_day_low(session, product.id)
+    scored = score_product(
+        product,
+        session=session,
+        profile=cfg.profile,
+        discounts_cfg=cfg.discounts,
+        sources_cfg=cfg.sources,
+        fit_profile=fp,
+        taste_centroid=centroid,
+        low_90d=low_90d,
+        weights=weights,
+        persist=True,
+    )
+    fb_map = _feedback_state_map(session)
+    return _build_deal_card(product, scored, fb_map.get(product.id, {}), low_90d, fp)
+
+
+def _anchor_image_url(image_path: Optional[str]) -> Optional[str]:
+    if not image_path:
+        return None
+    name = Path(image_path).name
+    return f"/anchor-images/{name}" if name else None
+
+
+def _read_yaml_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def _write_yaml_text(path: Path, data: dict[str, Any]) -> str:
+    dumped = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+    path.write_text(dumped, encoding="utf-8")
+    return dumped
+
+
+def _split_csv(raw: str) -> list[str]:
+    return [part.strip() for part in re.split(r"[,\n]+", raw or "") if part.strip()]
+
+
+# ---------------------------------------------------------------------------
+# Tab 1: Daily Deals & Sync
+# ---------------------------------------------------------------------------
+@app.get("/", response_class=HTMLResponse)
+@app.get("/deals", response_class=HTMLResponse)
+def deals_page(
+    request: Request,
+    bucket: str = Query("all"),
+    sort: str = Query("vfm"),
+    q: str = Query(""),
+    category: str = Query(""),
+    partial: str = Query(""),
+    session: Session = Depends(get_db),
+):
+    config_dir, _, _ = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    fp = deduce_fit_profile(cfg.profile)
+    weights = _get_weights(session)
+    centroid = bytes_to_embedding(weights.taste_embedding)
+    lows = get_90_day_lows(session)
+    fb_map = _feedback_state_map(session)
+
+    products = session.scalars(select(Product).order_by(Product.id)).all()
+    all_cards: list[dict[str, Any]] = []
+    available_categories: set[str] = set()
+
+    for prod in products:
+        if prod.category:
+            available_categories.add(prod.category)
+        scored = score_product(
+            prod,
+            session=session,
+            profile=cfg.profile,
+            discounts_cfg=cfg.discounts,
+            sources_cfg=cfg.sources,
+            fit_profile=fp,
+            taste_centroid=centroid,
+            low_90d=lows.get(prod.id),
+            weights=weights,
+            persist=False,
+        )
+        all_cards.append(
+            _build_deal_card(prod, scored, fb_map.get(prod.id, {}), lows.get(prod.id), fp)
+        )
+
+    counts = {
+        "all": len(all_cards),
+        "unicorns": sum(1 for c in all_cards if c["bucket"] == "Unicorn"),
+        "grails": sum(1 for c in all_cards if c["bucket"] == "Grail"),
+        "steals": sum(1 for c in all_cards if c["bucket"] == "Steal"),
+        "off_season": sum(1 for c in all_cards if c["is_off_season"]),
+    }
+
+    bucket_norm = bucket.strip().lower().replace("-", "_")
+    if bucket_norm in {"unicorn", "unicorns"}:
+        bucket_norm = "unicorns"
+        filtered = [c for c in all_cards if c["bucket"] == "Unicorn"]
+    elif bucket_norm in {"grail", "grails"}:
+        bucket_norm = "grails"
+        filtered = [c for c in all_cards if c["bucket"] == "Grail"]
+    elif bucket_norm in {"steal", "steals"}:
+        bucket_norm = "steals"
+        filtered = [c for c in all_cards if c["bucket"] == "Steal"]
+    elif bucket_norm in {"off_season", "offseason"}:
+        bucket_norm = "off_season"
+        filtered = [c for c in all_cards if c["is_off_season"]]
+    else:
+        bucket_norm = "all"
+        filtered = list(all_cards)
+
+    q_norm = q.strip().lower()
+    if q_norm:
+        filtered = [
+            c
+            for c in filtered
+            if q_norm in (c["product"].title or "").lower()
+            or q_norm in (c["product"].brand or "").lower()
+            or q_norm in (c["product"].fabric or "").lower()
+            or q_norm in (c["product"].source_name or "").lower()
+            or q_norm in (c["product"].category or "").lower()
+        ]
+
+    cat_norm = category.strip().lower()
+    if cat_norm:
+        filtered = [
+            c for c in filtered if (c["product"].category or "").lower() == cat_norm
+        ]
+
+    sort_norm = sort.strip().lower()
+    if sort_norm == "goodness":
+        filtered.sort(key=lambda c: (-c["scored"].goodness_score, -c["scored"].deal_score))
+    elif sort_norm == "deal":
+        filtered.sort(key=lambda c: (-c["scored"].deal_score, -c["scored"].goodness_score))
+    elif sort_norm == "price_asc":
+        filtered.sort(key=lambda c: (c["pb"].effective_price, -c["vfm_utility"]))
+    else:
+        sort_norm = "vfm"
+        filtered.sort(
+            key=lambda c: (
+                -c["vfm_utility"],
+                -c["scored"].goodness_score,
+                -c["scored"].deal_score,
+            )
+        )
+
+    ctx = {
+        **_nav_context("deals", weights, cfg),
+        "cards": filtered,
+        "counts": counts,
+        "bucket": bucket_norm,
+        "sort": sort_norm,
+        "q": q,
+        "category": cat_norm,
+        "categories": sorted(available_categories),
+    }
+    if partial == "grid" or (request.headers.get("HX-Request") == "true" and partial == "grid"):
+        return templates.TemplateResponse(
+            request=request,
+            name="partials/deals_grid.html",
+            context=ctx,
+        )
+    return templates.TemplateResponse(request=request, name="deals.html", context=ctx)
+
+
+@app.post("/api/sync", response_class=HTMLResponse)
+async def sync_and_rescore(
+    request: Request,
+    scrape: bool = Form(False),
+    session: Session = Depends(get_db),
+):
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    engine = _get_engine(request)
+
+    ingest_summary = None
+    if scrape:
+        results = await run_ingestion(
+            sources_cfg=cfg.sources,
+            engine=engine,
+            max_shopify_pages=1,
+            max_products_per_source=60,
+        )
+        ok_count = sum(1 for r in results if r.status == "ok")
+        saved_count = sum(r.saved for r in results)
+        ingest_summary = f"Scraped {ok_count}/{len(results)} sources (+{saved_count} observations)."
+
+    sync_benchmark_wardrobe(session, profile=cfg.profile, anchor_dir=anchor_dir)
+    embed_anchor_images(
+        session,
+        anchor_dir=anchor_dir,
+        profile=cfg.profile,
+        cache_path=cache_path,
+    )
+    update_rocchio_taste_vector(
+        session,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    scored = score_all_products(
+        session,
+        embed_missing=bool(scrape),
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    session.commit()
+
+    weights = _get_weights(session)
+    bucket_counts = {
+        "unicorns": sum(1 for sp in scored if sp.bucket == "Unicorn"),
+        "grails": sum(1 for sp in scored if sp.bucket == "Grail"),
+        "steals": sum(1 for sp in scored if sp.bucket == "Steal"),
+    }
+    resp = templates.TemplateResponse(
+        request=request,
+        name="partials/sync_banner.html",
+        context={
+            "total_scored": len(scored),
+            "bucket_counts": bucket_counts,
+            "weights": weights,
+            "ingest_summary": ingest_summary,
+            "oob_weights": True,
+        },
+    )
+    resp.headers["HX-Trigger"] = "dealsUpdated"
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# HTMX Card Feedback & Visual Dupe Modal
+# ---------------------------------------------------------------------------
+@app.post("/api/feedback/{product_id}", response_class=HTMLResponse)
+def post_feedback(
+    request: Request,
+    product_id: int,
+    action: str = Form(...),
+    reason: Optional[str] = Form(None),
+    session: Session = Depends(get_db),
+):
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    product = session.get(Product, product_id)
+    if product is None:
+        raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
+
+    try:
+        fb_action = FeedbackAction(action.strip().lower())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid action: {action}") from exc
+
+    weights = record_feedback(
+        session,
+        product_id=product_id,
+        action=fb_action,
+        reason=reason,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    session.commit()
+
+    cfg = load_all_configs(config_dir)
+    card = _score_single_card(session, product, cfg, weights)
+    session.commit()
+
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/card_actions.html",
+        context={
+            "card": card,
+            "weights": weights,
+            "pass_reasons": PASS_REASONS,
+            "oob_weights": True,
+        },
+    )
+
+
+@app.get("/api/dupes/{product_id}", response_class=HTMLResponse)
+def get_visual_dupes(
+    request: Request,
+    product_id: int,
+    max_price: Optional[float] = Query(None),
+    session: Session = Depends(get_db),
+):
+    config_dir, _, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    target = session.get(Product, product_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
+
+    pb = calculate_effective_price(
+        sticker_price=float(target.current_price or 0.0),
+        rrp=target.rrp,
+        brand=target.brand,
+        source_name=target.source_name,
+        discounts_cfg=cfg.discounts,
+    )
+
+    session.add(
+        UserFeedback(
+            product_id=target.id,
+            action=FeedbackAction.FIND_DUPE,
+            goodness_at_time=target.goodness_score,
+            deal_at_time=target.deal_score,
+            price_at_time=pb.effective_price,
+        )
+    )
+    dupes = find_visual_dupes(
+        target_product_id=product_id,
+        max_price=max_price,
+        top_k=6,
+        session=session,
+        sources_cfg=cfg.sources,
+        discounts_cfg=cfg.discounts,
+        cache_path=cache_path,
+    )
+    session.commit()
+
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/dupe_modal.html",
+        context={
+            "target": target,
+            "target_pb": pb,
+            "dupes": dupes,
+            "max_price": max_price if max_price is not None else pb.effective_price,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tab 2: My Wardrobe
+# ---------------------------------------------------------------------------
+@app.get("/anchor-images/{filename}")
+def serve_anchor_image(request: Request, filename: str):
+    _, anchor_dir, _ = _get_paths(request)
+    base = anchor_dir.resolve()
+    candidate = (base / filename).resolve()
+    if candidate.parent != base or not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Anchor image not found")
+    return FileResponse(candidate)
+
+
+def _wardrobe_context(
+    session: Session,
+    cfg: AppConfig,
+    anchor_dir: Path,
+    *,
+    upload_message: Optional[str] = None,
+    upload_error: Optional[str] = None,
+) -> dict[str, Any]:
+    sync_benchmark_wardrobe(session, profile=cfg.profile, anchor_dir=anchor_dir)
+    fp = deduce_fit_profile(cfg.profile)
+    weights = _get_weights(session)
+
+    items = session.scalars(
+        select(WardrobeItem).order_by(WardrobeItem.is_benchmark.desc(), WardrobeItem.id.asc())
+    ).all()
+    enriched_items = []
+    for wi in items:
+        img_src = _anchor_image_url(wi.image_path)
+        if not img_src and wi.product_id:
+            prod = session.get(Product, wi.product_id)
+            img_src = prod.image_url if prod else None
+        enriched_items.append(
+            {
+                "item": wi,
+                "image_src": img_src,
+                "has_embedding": wi.embedding is not None,
+                "target": fp.targets.get(wi.category),
+            }
+        )
+
+    return {
+        **_nav_context("wardrobe", weights, cfg),
+        "fit_profile": fp,
+        "wardrobe_items": enriched_items,
+        "benchmark_count": sum(1 for wi in items if wi.is_benchmark),
+        "owned_count": sum(1 for wi in items if not wi.is_benchmark),
+        "categories": VALID_CATEGORIES,
+        "fit_feedback_options": FIT_FEEDBACK_OPTIONS,
+        "upload_message": upload_message,
+        "upload_error": upload_error,
+    }
+
+
+@app.get("/wardrobe", response_class=HTMLResponse)
+def wardrobe_page(request: Request, session: Session = Depends(get_db)):
+    config_dir, anchor_dir, _ = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    ctx = _wardrobe_context(session, cfg, anchor_dir)
+    session.commit()
+    return templates.TemplateResponse(request=request, name="wardrobe.html", context=ctx)
+
+
+@app.post("/api/wardrobe/upload", response_class=HTMLResponse)
+async def upload_wardrobe_photo(
+    request: Request,
+    file: UploadFile = File(...),
+    name: str = Form(""),
+    brand: str = Form(""),
+    category: str = Form("knitwear_top"),
+    size_label: str = Form("M"),
+    fit_feedback: str = Form("ideal"),
+    notes: str = Form(""),
+    session: Session = Depends(get_db),
+):
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty file upload")
+    try:
+        with Image.open(BytesIO(raw)) as im:
+            rgb = im.convert("RGB")
+    except (OSError, UnidentifiedImageError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
+
+    anchor_dir.mkdir(parents=True, exist_ok=True)
+    clean_name = name.strip() or Path(file.filename or "wardrobe_item").stem.replace("_", " ").title()
+    slug = _slugify(clean_name)
+    dest = anchor_dir / f"user_{slug}.png"
+    counter = 2
+    while dest.exists():
+        dest = anchor_dir / f"user_{slug}_{counter}.png"
+        counter += 1
+    rgb.save(dest, format="PNG")
+
+    try:
+        rel_path = str(dest.resolve().relative_to(PROJECT_ROOT.resolve()))
+    except ValueError:
+        rel_path = str(dest.resolve())
+
+    fp = deduce_fit_profile(cfg.profile)
+    cat_target = fp.targets.get(category)
+    meas = (
+        {
+            k: {"min": r.min, "max": r.max, "unit": r.unit, "hard_min": r.hard_min}
+            for k, r in cat_target.measurements.items()
+        }
+        if cat_target
+        else None
+    )
+
+    wi = WardrobeItem(
+        name=clean_name[:255],
+        brand=brand.strip() or None,
+        category=category.strip() or "other",
+        size_label=size_label.strip() or None,
+        fit_feedback=fit_feedback.strip() or "ideal",
+        is_benchmark=False,
+        image_path=rel_path,
+        measurements=meas,
+        notes=notes.strip() or None,
+    )
+    session.add(wi)
+    session.flush()
+
+    vis = get_vision_engine()
+    embed_anchor_images(
+        session,
+        anchor_dir=anchor_dir,
+        profile=cfg.profile,
+        force=True,
+        cache_path=cache_path,
+        engine=vis,
+    )
+    update_rocchio_taste_vector(
+        session,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+        vision_engine=vis,
+    )
+    session.commit()
+
+    ctx = _wardrobe_context(
+        session,
+        cfg,
+        anchor_dir,
+        upload_message=f"Saved '{clean_name}' to data/anchor_images/{dest.name}, embedded locally, and updated your taste centroid.",
+    )
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/wardrobe_items.html",
+        context=ctx,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tab 3: My Wishlist
+# ---------------------------------------------------------------------------
+def _wishlist_items(
+    session: Session,
+    cfg: AppConfig,
+    weights: LearnedWeights,
+) -> list[dict[str, Any]]:
+    fp = deduce_fit_profile(cfg.profile)
+    centroid = bytes_to_embedding(weights.taste_embedding)
+    saved_rows = session.scalars(
+        select(UserFeedback)
+        .where(UserFeedback.action == FeedbackAction.SAVE)
+        .order_by(UserFeedback.created_at.desc(), UserFeedback.id.desc())
+    ).all()
+
+    seen: dict[int, Optional[float]] = {}
+    ordered_pids: list[int] = []
+    for row in saved_rows:
+        tp = _parse_target_price(row.reason)
+        if row.product_id not in seen:
+            seen[row.product_id] = tp
+            ordered_pids.append(row.product_id)
+        elif seen[row.product_id] is None and tp is not None:
+            seen[row.product_id] = tp
+
+    if not ordered_pids:
+        return []
+
+    products = session.scalars(
+        select(Product)
+        .options(selectinload(Product.price_history))
+        .where(Product.id.in_(ordered_pids))
+    ).all()
+    by_id = {p.id: p for p in products}
+    lows = get_90_day_lows(session)
+
+    items: list[dict[str, Any]] = []
+    for pid in ordered_pids:
+        prod = by_id.get(pid)
+        if prod is None:
+            continue
+        low_90d = lows.get(prod.id)
+        scored = score_product(
+            prod,
+            session=session,
+            profile=cfg.profile,
+            discounts_cfg=cfg.discounts,
+            sources_cfg=cfg.sources,
+            fit_profile=fp,
+            taste_centroid=centroid,
+            low_90d=low_90d,
+            weights=weights,
+            persist=False,
+        )
+        pb = scored.price_breakdown
+        target_price = seen[pid]
+        spark = _build_sparkline_svg(
+            prod.price_history,
+            low_90d=low_90d,
+            target_price=target_price,
+            current_price=prod.current_price,
+        )
+        best_now = pb.effective_price if pb.effective_price > 0 else pb.sticker_price
+        vs_low_diff = round(best_now - low_90d, 2) if low_90d is not None else None
+        vs_low_pct = round(((best_now - low_90d) / low_90d) * 100.0, 1) if low_90d and low_90d > 0 else None
+        target_hit = target_price is not None and best_now > 0 and best_now <= target_price + 1e-6
+
+        matching_sizes = set(_matching_sizes_for_product(prod, fp))
+        size_pills = [
+            {"label": str(s), "matches_fit": str(s) in matching_sizes}
+            for s in (prod.sizes_available or [])
+        ]
+        items.append(
+            {
+                "product": prod,
+                "scored": scored,
+                "pb": pb,
+                "low_90d": low_90d,
+                "vs_low_diff": vs_low_diff,
+                "vs_low_pct": vs_low_pct,
+                "target_price": target_price,
+                "target_hit": target_hit,
+                "sparkline": spark,
+                "size_pills": size_pills,
+                "matching_sizes": sorted(matching_sizes),
+            }
+        )
+    return items
+
+
+@app.get("/wishlist", response_class=HTMLResponse)
+def wishlist_page(request: Request, session: Session = Depends(get_db)):
+    config_dir, _, _ = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    weights = _get_weights(session)
+    items = _wishlist_items(session, cfg, weights)
+    return templates.TemplateResponse(
+        request=request,
+        name="wishlist.html",
+        context={
+            **_nav_context("wishlist", weights, cfg),
+            "items": items,
+        },
+    )
+
+
+@app.post("/api/wishlist/{product_id}/target", response_class=HTMLResponse)
+def set_wishlist_target_price(
+    request: Request,
+    product_id: int,
+    target_price: float = Form(...),
+    session: Session = Depends(get_db),
+):
+    if target_price <= 0:
+        raise HTTPException(status_code=400, detail="target_price must be positive")
+    prod = session.get(Product, product_id)
+    if prod is None:
+        raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
+
+    latest_save = session.scalars(
+        select(UserFeedback)
+        .where(
+            UserFeedback.product_id == product_id,
+            UserFeedback.action == FeedbackAction.SAVE,
+        )
+        .order_by(UserFeedback.created_at.desc(), UserFeedback.id.desc())
+    ).first()
+
+    reason = f"target_price:{target_price:.2f}"
+    if latest_save is None:
+        session.add(
+            UserFeedback(
+                product_id=product_id,
+                action=FeedbackAction.SAVE,
+                reason=reason,
+                goodness_at_time=prod.goodness_score,
+                deal_at_time=prod.deal_score,
+                price_at_time=prod.current_price,
+            )
+        )
+    else:
+        latest_save.reason = reason
+    session.commit()
+
+    config_dir, _, _ = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    pb = calculate_effective_price(
+        sticker_price=float(prod.current_price or 0.0),
+        rrp=prod.rrp,
+        brand=prod.brand,
+        source_name=prod.source_name,
+        discounts_cfg=cfg.discounts,
+    )
+    best_now = pb.effective_price if pb.effective_price > 0 else pb.sticker_price
+    target_hit = best_now > 0 and best_now <= target_price + 1e-6
+
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/wishlist_target_status.html",
+        context={
+            "product": prod,
+            "pb": pb,
+            "target_price": round(target_price, 2),
+            "target_hit": target_hit,
+        },
+    )
+
+
+@app.post("/api/wishlist/{product_id}/remove", response_class=HTMLResponse)
+def remove_from_wishlist(
+    product_id: int,
+    session: Session = Depends(get_db),
+):
+    session.execute(
+        delete(UserFeedback).where(
+            UserFeedback.product_id == product_id,
+            UserFeedback.action == FeedbackAction.SAVE,
+        )
+    )
+    session.commit()
+    return HTMLResponse("")
+
+
+# ---------------------------------------------------------------------------
+# Tab 4: Scout & Dupes
+# ---------------------------------------------------------------------------
+def _inspect_url_trust(url: str, sources_cfg: SourcesConfig) -> dict[str, Any]:
+    dom = domain_of(url)
+    blocked = is_blocked_domain(url, sources_cfg.blocked_domains)
+    matched_source = next(
+        (
+            s
+            for s in sources_cfg.whitelisted_sources
+            if s.domain == dom or dom.endswith("." + s.domain) or s.domain.endswith("." + dom)
+        ),
+        None,
+    )
+    return {
+        "domain": dom,
+        "is_blocked": blocked,
+        "is_whitelisted": matched_source is not None and not blocked,
+        "matched_source": matched_source,
+    }
+
+
+def _try_fetch_product_page(url: str, source: Source) -> Optional[ScrapedProduct]:
+    """Quick, polite single-page GET for on-demand URL inspection; fails gracefully."""
+    try:
+        with httpx.Client(
+            headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/json"},
+            timeout=4.0,
+            follow_redirects=True,
+        ) as client:
+            resp = client.get(url)
+        if resp.status_code >= 400 or not resp.text:
+            return None
+        extracted = extract_products_from_html(resp.text, source, url)
+        if extracted:
+            target_canon = canonical_url(url)
+            exact = next((p for p in extracted if p.url == target_canon), None)
+            return exact or extracted[0]
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        title_el = soup.find("meta", property="og:title") or soup.find("title")
+        raw_title = (
+            title_el.get("content") if title_el and title_el.name == "meta"
+            else (title_el.get_text(" ", strip=True) if title_el else "")
+        )
+        if not raw_title:
+            return None
+        img_el = soup.find("meta", property="og:image")
+        img_url = img_el.get("content") if img_el else None
+        text = soup.get_text(" ")
+        prices = [float(m.group(1).replace(",", "")) for m in re.finditer(r"£\s*(\d{1,5}(?:\.\d{1,2})?)", text)]
+        return ScrapedProduct(
+            title=raw_title.strip()[:250],
+            url=canonical_url(url),
+            source_name=source.name,
+            brand=default_brand(source),
+            image_url=img_url,
+            current_price=min(prices) if prices else None,
+            rrp=max(prices) if prices else None,
+            fabric=extract_fabric(text[:5000]),
+            category=classify_category(raw_title),
+            gender=detect_gender(None, raw_title, url),
+        )
+    except Exception:
+        return None
+
+
+def _rank_dupes_by_vector(
+    session: Session,
+    target_vec: Optional[np.ndarray],
+    *,
+    budget: float,
+    category_hint: Optional[str],
+    sources_cfg: SourcesConfig,
+    discounts_cfg: DiscountsConfig,
+    exclude_product_id: Optional[int] = None,
+    top_k: int = 6,
+) -> list[VisualDupe]:
+    whitelisted_names = {s.name.lower() for s in sources_cfg.whitelisted_sources}
+    candidates = session.scalars(
+        select(Product).where(
+            Product.in_stock.is_(True),
+            Product.current_price.is_not(None),
+        )
+    ).all()
+
+    scored_dupes: list[VisualDupe] = []
+    for cand in candidates:
+        if exclude_product_id is not None and cand.id == exclude_product_id:
+            continue
+        if is_blocked_domain(cand.url, sources_cfg.blocked_domains):
+            continue
+        if whitelisted_names and cand.source_name.lower() not in whitelisted_names:
+            continue
+        sticker = float(cand.current_price or 0.0)
+        if sticker <= 0:
+            continue
+        pb = calculate_effective_price(
+            sticker_price=sticker,
+            rrp=cand.rrp,
+            brand=cand.brand,
+            source_name=cand.source_name,
+            discounts_cfg=discounts_cfg,
+        )
+        if budget > 0 and pb.effective_price > budget + 1e-9 and sticker > budget + 1e-9:
+            continue
+
+        cvec = bytes_to_embedding(cand.embedding)
+        if target_vec is not None and cvec is not None:
+            sim = cosine_similarity(target_vec, cvec)
+        else:
+            sim = 0.72 if (category_hint and cand.category == category_hint) else 0.35
+        scored_dupes.append(
+            VisualDupe(
+                product_id=cand.id,
+                title=cand.title,
+                brand=cand.brand,
+                source_name=cand.source_name,
+                url=cand.url,
+                image_url=cand.image_url,
+                category=cand.category,
+                sticker_price=round(sticker, 2),
+                effective_price=round(pb.effective_price, 2),
+                similarity=round(sim, 4),
+                similarity_pct=round(max(0.0, sim) * 100.0, 1),
+                savings_vs_target=round(max(0.0, budget - pb.effective_price), 2) if budget > 0 else 0.0,
+                product=cand,
+            )
+        )
+    scored_dupes.sort(key=lambda d: (-d.similarity, d.effective_price, d.product_id))
+    return scored_dupes[:top_k]
+
+
+@app.get("/scout", response_class=HTMLResponse)
+def scout_page(request: Request, session: Session = Depends(get_db)):
+    config_dir, _, _ = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    weights = _get_weights(session)
+    return templates.TemplateResponse(
+        request=request,
+        name="scout.html",
+        context={
+            **_nav_context("scout", weights, cfg),
+            "sources": cfg.sources.whitelisted_sources,
+            "blocked_domains": cfg.sources.blocked_domains,
+            "categories": VALID_CATEGORIES,
+        },
+    )
+
+
+@app.post("/api/scout/url", response_class=HTMLResponse)
+def scout_inspect_url(
+    request: Request,
+    url: str = Form(...),
+    title: str = Form(""),
+    brand: str = Form(""),
+    price: Optional[float] = Form(None),
+    rrp: Optional[float] = Form(None),
+    fabric: str = Form(""),
+    category: str = Form(""),
+    image_url: str = Form(""),
+    sizes: str = Form(""),
+    save_to_db: bool = Form(True),
+    session: Session = Depends(get_db),
+):
+    raw_url = url.strip()
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="Please enter a valid http/https product URL")
+
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    fp = deduce_fit_profile(cfg.profile)
+    weights = _get_weights(session)
+    centroid = bytes_to_embedding(weights.taste_embedding)
+    if centroid is None:
+        centroid = get_positive_taste_centroid(
+            session, anchor_dir=anchor_dir, cache_path=cache_path
+        )
+
+    canon = canonical_url(raw_url)
+    trust = _inspect_url_trust(canon, cfg.sources)
+    matched_src = trust["matched_source"] or Source(
+        name=trust["domain"] or "External URL",
+        url=f"https://{trust['domain'] or 'example.com'}",
+        type="crawl4ai",
+        tier="high_street",
+    )
+
+    existing = session.execute(select(Product).where(Product.url == canon)).scalar_one_or_none()
+    scraped: Optional[ScrapedProduct] = None
+    if existing is None and not (title.strip() and price is not None) and not trust["is_blocked"]:
+        scraped = _try_fetch_product_page(raw_url, matched_src)
+
+    slug_title = (
+        Path(parsed.path.rstrip("/")).name.replace("-", " ").replace("_", " ").title()
+        or f"Product from {trust['domain']}"
+    )
+    resolved_title = (
+        title.strip()
+        or (scraped.title if scraped else None)
+        or (existing.title if existing else slug_title)
+    )
+    resolved_brand = (
+        brand.strip()
+        or (scraped.brand if scraped else None)
+        or (existing.brand if existing else default_brand(matched_src))
+    )
+    resolved_price = (
+        float(price)
+        if price is not None
+        else (
+            scraped.current_price
+            if scraped and scraped.current_price is not None
+            else (existing.current_price if existing else 50.0)
+        )
+    )
+    resolved_rrp = (
+        float(rrp)
+        if rrp is not None
+        else (
+            scraped.rrp
+            if scraped and scraped.rrp is not None
+            else (existing.rrp if existing else resolved_price)
+        )
+    )
+    resolved_fabric = (
+        fabric.strip()
+        or (scraped.fabric if scraped else None)
+        or (existing.fabric if existing else None)
+    )
+    resolved_cat = (
+        category.strip()
+        or (scraped.category if scraped else None)
+        or (existing.category if existing else classify_category(resolved_title))
+    )
+    resolved_image = (
+        image_url.strip()
+        or (scraped.image_url if scraped else None)
+        or (existing.image_url if existing else None)
+    )
+    resolved_sizes = (
+        _split_csv(sizes)
+        if sizes.strip()
+        else (
+            scraped.sizes_available
+            if scraped and scraped.sizes_available
+            else (existing.sizes_available if existing else [])
+        )
+    )
+    resolved_gender = (
+        scraped.gender
+        if scraped
+        else (existing.gender if existing else detect_gender(None, resolved_title, raw_url))
+    )
+
+    rule_engine = RuleEngine(cfg.sources)
+    candidate_scraped = ScrapedProduct(
+        title=resolved_title,
+        url=canon,
+        source_name=matched_src.name,
+        brand=resolved_brand,
+        image_url=resolved_image,
+        current_price=resolved_price,
+        rrp=resolved_rrp,
+        sizes_available=resolved_sizes,
+        fabric=resolved_fabric,
+        category=resolved_cat,
+        gender=resolved_gender,
+    )
+    rule_rejection = rule_engine.evaluate(candidate_scraped)
+
+    target_product: Product
+    persisted = False
+    if existing is not None:
+        target_product = existing
+        if title.strip():
+            target_product.title = resolved_title
+        if brand.strip():
+            target_product.brand = resolved_brand
+        if price is not None:
+            target_product.current_price = resolved_price
+        if rrp is not None:
+            target_product.rrp = resolved_rrp
+        if fabric.strip():
+            target_product.fabric = resolved_fabric
+        if category.strip():
+            target_product.category = resolved_cat
+        if image_url.strip():
+            target_product.image_url = resolved_image
+        if sizes.strip():
+            target_product.sizes_available = resolved_sizes
+        persisted = True
+    elif save_to_db and not trust["is_blocked"] and rule_rejection is None:
+        save_products(session, [candidate_scraped])
+        target_product = session.execute(
+            select(Product).where(Product.url == canon)
+        ).scalar_one()
+        persisted = True
+    else:
+        target_product = Product(
+            url=canon,
+            source_name=matched_src.name,
+            brand=resolved_brand,
+            title=resolved_title,
+            category=resolved_cat,
+            gender=resolved_gender,
+            fabric=resolved_fabric,
+            image_url=resolved_image,
+            sizes_available=resolved_sizes,
+            current_price=resolved_price,
+            rrp=resolved_rrp,
+            in_stock=True,
+        )
+
+    target_vec = (
+        embed_product(target_product, session=session if persisted else None, cache_path=cache_path)
+        if target_product.image_url or target_product.embedding
+        else None
+    )
+    scored = score_product(
+        target_product,
+        session=session if persisted else None,
+        profile=cfg.profile,
+        discounts_cfg=cfg.discounts,
+        sources_cfg=cfg.sources,
+        fit_profile=fp,
+        taste_centroid=centroid,
+        weights=weights,
+        persist=persisted,
+    )
+
+    budget = scored.price_breakdown.effective_price or float(resolved_price or 0.0)
+    if persisted and target_vec is not None:
+        dupes = find_visual_dupes(
+            target_product.id,
+            max_price=budget,
+            top_k=6,
+            session=session,
+            sources_cfg=cfg.sources,
+            discounts_cfg=cfg.discounts,
+            cache_path=cache_path,
+        )
+    else:
+        dupes = _rank_dupes_by_vector(
+            session,
+            target_vec,
+            budget=budget,
+            category_hint=resolved_cat,
+            sources_cfg=cfg.sources,
+            discounts_cfg=cfg.discounts,
+            exclude_product_id=target_product.id if persisted else None,
+            top_k=6,
+        )
+
+    if persisted:
+        session.commit()
+
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/scout_result.html",
+        context={
+            "mode": "url",
+            "product": target_product,
+            "scored": scored,
+            "pb": scored.price_breakdown,
+            "trust": trust,
+            "rule_rejection": rule_rejection,
+            "persisted": persisted,
+            "dupes": dupes,
+            "uploaded_preview": None,
+        },
+    )
+
+
+@app.post("/api/scout/photo", response_class=HTMLResponse)
+async def scout_inspect_photo(
+    request: Request,
+    file: UploadFile = File(...),
+    title: str = Form("Uploaded Garment"),
+    brand: str = Form(""),
+    category: str = Form("knitwear_top"),
+    fabric: str = Form(""),
+    price: float = Form(80.0),
+    max_price: Optional[float] = Form(None),
+    session: Session = Depends(get_db),
+):
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty image upload")
+    try:
+        with Image.open(BytesIO(raw)) as im:
+            rgb = im.convert("RGB")
+    except (OSError, UnidentifiedImageError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
+
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    fp = deduce_fit_profile(cfg.profile)
+    weights = _get_weights(session)
+    vis = get_vision_engine()
+
+    vec = vis.encode_pil_image(rgb)
+    centroid = bytes_to_embedding(weights.taste_embedding)
+    if centroid is None:
+        centroid = get_positive_taste_centroid(
+            session, anchor_dir=anchor_dir, cache_path=cache_path, engine=vis
+        )
+
+    clean_title = title.strip() or Path(file.filename or "Uploaded Garment").stem.replace("_", " ").title()
+    clean_brand = brand.strip() or None
+    temp_prod = Product(
+        url="https://local.wardrobescout/uploaded-photo",
+        source_name="Local Photo Upload",
+        brand=clean_brand,
+        title=clean_title,
+        category=category.strip() or "knitwear_top",
+        fabric=fabric.strip() or None,
+        current_price=max(0.01, float(price)),
+        rrp=max(0.01, float(price)),
+        embedding=vec.tobytes(),
+        in_stock=True,
+    )
+    scored = score_product(
+        temp_prod,
+        profile=cfg.profile,
+        discounts_cfg=cfg.discounts,
+        sources_cfg=cfg.sources,
+        fit_profile=fp,
+        taste_centroid=centroid,
+        weights=weights,
+        persist=False,
+    )
+    budget = float(max_price) if max_price is not None else scored.price_breakdown.effective_price
+    dupes = _rank_dupes_by_vector(
+        session,
+        vec,
+        budget=budget,
+        category_hint=temp_prod.category,
+        sources_cfg=cfg.sources,
+        discounts_cfg=cfg.discounts,
+        top_k=6,
+    )
+
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/scout_result.html",
+        context={
+            "mode": "photo",
+            "product": temp_prod,
+            "scored": scored,
+            "pb": scored.price_breakdown,
+            "trust": None,
+            "rule_rejection": None,
+            "persisted": False,
+            "dupes": dupes,
+            "visual_sim_pct": round(max(0.0, compute_visual_similarity(vec, centroid) or 0.0) * 100.0, 1),
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tab 5: Profile & Rules
+# ---------------------------------------------------------------------------
+def _profile_context(
+    session: Session,
+    config_dir: Path,
+    *,
+    status_section: Optional[str] = None,
+    status_ok: bool = True,
+    status_message: Optional[str] = None,
+) -> dict[str, Any]:
+    cfg = load_all_configs(config_dir)
+    weights = _get_weights(session)
+    fb_counts = {
+        action.value: session.scalar(
+            select(func.count()).select_from(UserFeedback).where(UserFeedback.action == action)
+        )
+        or 0
+        for action in FeedbackAction
+    }
+    return {
+        **_nav_context("profile", weights, cfg),
+        "cfg": cfg,
+        "profile_yaml": _read_yaml_text(config_dir / "profile.yaml"),
+        "sources_yaml": _read_yaml_text(config_dir / "sources.yaml"),
+        "discounts_yaml": _read_yaml_text(config_dir / "discounts.yaml"),
+        "fb_counts": fb_counts,
+        "status_section": status_section,
+        "status_ok": status_ok,
+        "status_message": status_message,
+    }
+
+
+@app.get("/profile", response_class=HTMLResponse)
+def profile_page(request: Request, session: Session = Depends(get_db)):
+    config_dir, _, _ = _get_paths(request)
+    ctx = _profile_context(session, config_dir)
+    return templates.TemplateResponse(request=request, name="profile.html", context=ctx)
+
+
+def _render_config_status(
+    request: Request,
+    section: str,
+    ok: bool,
+    message: str,
+    *,
+    status_code: int = 200,
+    yaml_text: Optional[str] = None,
+) -> HTMLResponse:
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/config_status.html",
+        context={
+            "section": section,
+            "ok": ok,
+            "message": message,
+            "yaml_text": yaml_text,
+        },
+        status_code=status_code,
+    )
+
+
+@app.post("/api/config/profile", response_class=HTMLResponse)
+def update_profile_config(
+    request: Request,
+    yaml_text: Optional[str] = Form(None),
+    name: Optional[str] = Form(None),
+    height_cm: Optional[float] = Form(None),
+    weight_kg: Optional[float] = Form(None),
+    build_notes: Optional[str] = Form(None),
+    soft_boost_keywords: Optional[str] = Form(None),
+    soft_flag_keywords: Optional[str] = Form(None),
+    session: Session = Depends(get_db),
+):
+    config_dir, anchor_dir, _ = _get_paths(request)
+    path = config_dir / "profile.yaml"
+
+    try:
+        if yaml_text is not None:
+            raw = yaml.safe_load(yaml_text)
+            if not isinstance(raw, dict):
+                raise ValueError("profile.yaml must be a top-level YAML mapping")
+            validated = ProfileConfig.model_validate(raw)
+            written = _write_yaml_text(path, validated.model_dump(mode="json"))
+        else:
+            current = load_all_configs(config_dir).profile.model_dump(mode="json")
+            if name is not None:
+                current["user"]["name"] = name.strip() or current["user"]["name"]
+            if height_cm is not None:
+                current["user"]["height_cm"] = float(height_cm)
+            if weight_kg is not None:
+                current["user"]["weight_kg"] = float(weight_kg)
+            if build_notes is not None:
+                current["user"]["build_notes"] = build_notes.strip()
+            if soft_boost_keywords is not None:
+                current["style_preferences"]["soft_boost_keywords"] = _split_csv(soft_boost_keywords)
+            if soft_flag_keywords is not None:
+                current["style_preferences"]["soft_flag_keywords"] = _split_csv(soft_flag_keywords)
+            validated = ProfileConfig.model_validate(current)
+            written = _write_yaml_text(path, validated.model_dump(mode="json"))
+    except (yaml.YAMLError, ValidationError, ValueError, ConfigError) as exc:
+        return _render_config_status(
+            request, "profile", False, f"Validation failed: {exc}", status_code=422
+        )
+
+    sync_benchmark_wardrobe(session, profile=validated, anchor_dir=anchor_dir)
+    session.commit()
+    return _render_config_status(
+        request,
+        "profile",
+        True,
+        "Saved config/profile.yaml and refreshed benchmark fit targets.",
+        yaml_text=written,
+    )
+
+
+@app.post("/api/config/sources", response_class=HTMLResponse)
+def update_sources_config(
+    request: Request,
+    yaml_text: Optional[str] = Form(None),
+    cross_gender_enabled: Optional[str] = Form(None),
+    allowed_womens_categories: Optional[str] = Form(None),
+    allowed_womens_sizes: Optional[str] = Form(None),
+    blocked_domains: Optional[str] = Form(None),
+    add_source_name: Optional[str] = Form(None),
+    add_source_url: Optional[str] = Form(None),
+    add_source_type: Optional[str] = Form("crawl4ai"),
+    add_source_tier: Optional[str] = Form("high_street"),
+    toggle_source_name: Optional[str] = Form(None),
+):
+    config_dir, _, _ = _get_paths(request)
+    path = config_dir / "sources.yaml"
+
+    try:
+        if yaml_text is not None:
+            raw = yaml.safe_load(yaml_text)
+            if not isinstance(raw, dict):
+                raise ValueError("sources.yaml must be a top-level YAML mapping")
+            validated = SourcesConfig.model_validate(raw)
+            written = _write_yaml_text(path, validated.model_dump(mode="json"))
+        else:
+            current = load_all_configs(config_dir).sources.model_dump(mode="json")
+            if cross_gender_enabled is not None:
+                current["cross_gender_rules"]["enabled"] = cross_gender_enabled.lower() in {
+                    "true",
+                    "1",
+                    "on",
+                    "yes",
+                }
+            if allowed_womens_categories is not None:
+                current["cross_gender_rules"]["allowed_womens_categories"] = _split_csv(
+                    allowed_womens_categories
+                )
+            if allowed_womens_sizes is not None:
+                current["cross_gender_rules"]["allowed_womens_sizes"] = _split_csv(
+                    allowed_womens_sizes
+                )
+            if blocked_domains is not None:
+                current["blocked_domains"] = _split_csv(blocked_domains)
+            if add_source_name and add_source_url:
+                current["whitelisted_sources"].append(
+                    {
+                        "name": add_source_name.strip(),
+                        "url": add_source_url.strip(),
+                        "type": (add_source_type or "crawl4ai").strip(),
+                        "tier": (add_source_tier or "high_street").strip(),
+                        "enabled": True,
+                    }
+                )
+            if toggle_source_name:
+                target_name = toggle_source_name.strip().lower()
+                for src in current["whitelisted_sources"]:
+                    if src["name"].lower() == target_name:
+                        src["enabled"] = not bool(src.get("enabled", True))
+            validated = SourcesConfig.model_validate(current)
+            written = _write_yaml_text(path, validated.model_dump(mode="json"))
+    except (yaml.YAMLError, ValidationError, ValueError, ConfigError) as exc:
+        return _render_config_status(
+            request, "sources", False, f"Validation failed: {exc}", status_code=422
+        )
+
+    return _render_config_status(
+        request,
+        "sources",
+        True,
+        f"Saved config/sources.yaml ({len(validated.active_sources)}/{len(validated.whitelisted_sources)} sources active).",
+        yaml_text=written,
+    )
+
+
+@app.post("/api/config/discounts", response_class=HTMLResponse)
+def update_discounts_config(
+    request: Request,
+    yaml_text: Optional[str] = Form(None),
+    toggle_portal: Optional[str] = Form(None),
+    add_brand: Optional[str] = Form(None),
+    add_discount_pct: Optional[float] = Form(None),
+    add_portal: Optional[str] = Form(None),
+    add_applies_to_sale: Optional[str] = Form(None),
+):
+    config_dir, _, _ = _get_paths(request)
+    path = config_dir / "discounts.yaml"
+
+    try:
+        if yaml_text is not None:
+            raw = yaml.safe_load(yaml_text)
+            if not isinstance(raw, dict):
+                raise ValueError("discounts.yaml must be a top-level YAML mapping")
+            validated = DiscountsConfig.model_validate(raw)
+            written = _write_yaml_text(path, validated.model_dump(mode="json"))
+        else:
+            current = load_all_configs(config_dir).discounts.model_dump(mode="json")
+            if toggle_portal:
+                p_low = toggle_portal.strip().lower()
+                for sp in current["student_portals"]:
+                    if sp["provider"].lower() == p_low:
+                        sp["active"] = not bool(sp.get("active", True))
+            if add_brand and add_discount_pct is not None and add_portal:
+                b_low = add_brand.strip().lower()
+                applies_sale = (add_applies_to_sale or "").lower() in {"true", "1", "on", "yes"}
+                updated_existing = False
+                for rule in current["brand_discounts"]:
+                    if rule["brand"].lower() == b_low:
+                        rule["discount_pct"] = float(add_discount_pct)
+                        rule["portal"] = add_portal.strip()
+                        rule["applies_to_sale"] = applies_sale
+                        updated_existing = True
+                        break
+                if not updated_existing:
+                    current["brand_discounts"].append(
+                        BrandDiscount(
+                            brand=add_brand.strip(),
+                            discount_pct=float(add_discount_pct),
+                            portal=add_portal.strip(),
+                            applies_to_sale=applies_sale,
+                        ).model_dump(mode="json")
+                    )
+            validated = DiscountsConfig.model_validate(current)
+            written = _write_yaml_text(path, validated.model_dump(mode="json"))
+    except (yaml.YAMLError, ValidationError, ValueError, ConfigError) as exc:
+        return _render_config_status(
+            request, "discounts", False, f"Validation failed: {exc}", status_code=422
+        )
+
+    return _render_config_status(
+        request,
+        "discounts",
+        True,
+        f"Saved config/discounts.yaml ({len(validated.brand_discounts)} brand rules).",
+        yaml_text=written,
+    )
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import uvicorn
+
+    uvicorn.run("app.main:app", host="127.0.0.1", port=8420, reload=False)

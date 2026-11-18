@@ -18,7 +18,7 @@
 - [x] Implement `app/scoring_engine.py` calculating independent `Goodness (G)` and `Deal (D)` scores, applying `discounts.yaml` student promos, and attaching soft context badges (breathability, thigh-fit, off-season).
 - [x] Implement Rocchio vector updates and logistic regression VfM learning from user feedback.
 
-## Milestone 4: FastAPI + HTMX Web App (5 Tabs) & macOS `.plist`
-- [ ] Build FastAPI backend + Jinja2/HTMX/Tailwind UI with 5 tabs: `Daily Deals`, `My Wardrobe`, `My Wishlist`, `Scout & Dupes`, and `Profile & Rules`.
-- [ ] Add interactive feedback buttons (`Save`, `Mark Owned`, `Find Cheaper Dupe`, `Pass + Reason`) and price-history sparklines.
-- [ ] Generate macOS `launchd` `.plist` template and setup instructions for GitHub open-source release.
+## Milestone 4: FastAPI + HTMX Web App (5 Tabs) & macOS `.plist` ✅
+- [x] Build FastAPI backend + Jinja2/HTMX/Tailwind UI with 5 tabs: `Daily Deals`, `My Wardrobe`, `My Wishlist`, `Scout & Dupes`, and `Profile & Rules`.
+- [x] Add interactive feedback buttons (`Save`, `Mark Owned`, `Find Cheaper Dupe`, `Pass + Reason`) and price-history sparklines.
+- [x] Generate macOS `launchd` `.plist` template and setup instructions for GitHub open-source release.

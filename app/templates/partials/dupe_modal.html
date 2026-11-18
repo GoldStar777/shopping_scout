@@ -1,0 +1,102 @@
+<div
+  id="dupe-modal-overlay"
+  class="fixed inset-0 z-50 flex items-center justify-end bg-slate-900/50 backdrop-blur-xs"
+  onclick="if (event.target === this) closeDupeModal();"
+>
+  <div class="w-full max-w-lg h-full bg-white shadow-2xl border-l border-slate-200 flex flex-col overflow-hidden">
+    <!-- Header -->
+    <div class="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
+      <div>
+        <div class="text-xs font-semibold uppercase tracking-wider text-indigo-600">Marqo-FashionSigLIP Visual Dupes</div>
+        <h3 class="text-base font-semibold text-slate-900 mt-0.5">{{ target.title }}</h3>
+        <div class="text-xs text-slate-500 mt-0.5 tabular-nums">
+          Target effective price:
+          <strong class="text-slate-800">£{{ "%.2f"|format(target_pb.effective_price) }}</strong>
+          {% if target_pb.student_code_applied %}
+          (after -{{ "%.0f"|format(target_pb.student_discount_pct) }}% student code)
+          {% endif %}
+          · Budget cap ≤ £{{ "%.2f"|format(max_price) }}
+        </div>
+      </div>
+      <button
+        type="button"
+        onclick="closeDupeModal()"
+        class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+        aria-label="Close modal"
+      >
+        ✕
+      </button>
+    </div>
+
+    <!-- Custom Max Price Filter -->
+    <form
+      hx-get="/api/dupes/{{ target.id }}"
+      hx-target="#dupe-modal-root"
+      hx-swap="innerHTML"
+      class="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center gap-2"
+    >
+      <label class="text-xs text-slate-600 whitespace-nowrap">Max price (£):</label>
+      <input
+        type="number"
+        step="0.01"
+        min="1"
+        name="max_price"
+        value="{{ '%.2f'|format(max_price) }}"
+        class="w-28 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs tabular-nums"
+      />
+      <button
+        type="submit"
+        class="px-3 py-1 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 cursor-pointer"
+      >
+        Re-search
+      </button>
+    </form>
+
+    <!-- Results List -->
+    <div class="flex-1 overflow-y-auto p-5 space-y-3">
+      {% if dupes %}
+        {% for d in dupes %}
+        <div class="flex gap-3 p-3 rounded-xl border border-slate-200 hover:border-slate-300 bg-white transition">
+          <div class="w-20 h-20 rounded-lg bg-slate-100 overflow-hidden shrink-0">
+            {% if d.image_url %}
+            <img src="{{ d.image_url }}" alt="{{ d.title }}" class="w-full h-full object-cover" />
+            {% else %}
+            <div class="w-full h-full flex items-center justify-center text-[10px] text-slate-400">No img</div>
+            {% endif %}
+          </div>
+          <div class="flex-1 min-w-0 space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 truncate">{{ d.brand or d.source_name }}</span>
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 tabular-nums">
+                {{ "%.1f"|format(d.similarity_pct) }}% visual match
+              </span>
+            </div>
+            <a href="{{ d.url }}" target="_blank" rel="noopener noreferrer" class="block text-xs font-semibold text-slate-900 hover:underline truncate">
+              {{ d.title }}
+            </a>
+            <div class="flex flex-wrap items-center gap-2 text-xs tabular-nums pt-0.5">
+              <span class="font-bold text-emerald-700">£{{ "%.2f"|format(d.effective_price) }}</span>
+              {% if d.sticker_price > d.effective_price %}
+              <span class="text-slate-400 line-through">£{{ "%.2f"|format(d.sticker_price) }}</span>
+              {% endif %}
+              {% if d.savings_vs_target > 0 %}
+              <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold">
+                Save £{{ "%.2f"|format(d.savings_vs_target) }}
+              </span>
+              {% endif %}
+              <span class="text-[10px] text-slate-400 ml-auto">{{ d.source_name }}</span>
+            </div>
+          </div>
+        </div>
+        {% endfor %}
+      {% else %}
+        <div class="p-8 rounded-xl border border-dashed border-slate-300 text-center space-y-1.5">
+          <div class="text-sm font-medium text-slate-700">No cheaper visual dupes found under £{{ "%.2f"|format(max_price) }}</div>
+          <p class="text-xs text-slate-500">
+            Try raising the max price cap above or clicking <strong>Sync &amp; Rescore</strong> to pull more whitelisted store inventory.
+          </p>
+        </div>
+      {% endif %}
+    </div>
+  </div>
+</div>

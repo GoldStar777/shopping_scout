@@ -1,0 +1,172 @@
+{% extends "base.html" %}
+{% block title %}Scout & Dupes · Wardrobe Scout{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+  <section class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+    <h1 class="text-lg font-semibold text-slate-900">On-Demand Scout &amp; Visual Dupe Finder</h1>
+    <p class="text-xs text-slate-500 mt-0.5">
+      Paste any product URL or upload a garment photo to inspect Goodness &amp; Deal scores, check domain trust/blocklists, apply eligible student promo codes, and find cheaper visual alternatives across your whitelisted stores.
+    </p>
+  </section>
+
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+    <!-- Inspect Product URL -->
+    <section class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+      <div>
+        <h2 class="text-base font-semibold text-slate-900">1. Inspect a Product URL</h2>
+        <p class="text-xs text-slate-500">Checks <code>sources.yaml</code> trust &amp; blocklists, student codes in <code>discounts.yaml</code>, and local G/D scores.</p>
+      </div>
+
+      <form
+        hx-post="/api/scout/url"
+        hx-target="#scout-result-container"
+        hx-swap="innerHTML"
+        hx-indicator="#scout-url-spinner"
+        class="space-y-3"
+      >
+        <div>
+          <label class="block text-xs font-medium text-slate-700 mb-1">Product URL</label>
+          <input
+            type="url"
+            name="url"
+            required
+            placeholder="https://www.reiss.com/p/navy-merino-half-zip"
+            class="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
+          />
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Title (optional override)</label>
+            <input type="text" name="title" placeholder="Auto-fetched or custom title" class="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Brand (optional)</label>
+            <input type="text" name="brand" placeholder="e.g. Reiss, Castore" class="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs" />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-3 gap-2.5">
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Price (£)</label>
+            <input type="number" step="0.01" min="0.01" name="price" placeholder="Auto / 85.00" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs tabular-nums" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">RRP (£)</label>
+            <input type="number" step="0.01" min="0.01" name="rrp" placeholder="Optional" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs tabular-nums" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Category</label>
+            <select name="category" class="w-full px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-xs">
+              <option value="">Auto-detect</option>
+              {% for cat in categories %}
+              <option value="{{ cat }}">{{ cat.replace('_', ' ').title() }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Fabric / Specs (optional)</label>
+            <input type="text" name="fabric" placeholder="e.g. 100% Merino Wool" class="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Sizes Available (optional)</label>
+            <input type="text" name="sizes" placeholder="M, L or 32x30" class="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs" />
+          </div>
+        </div>
+
+        <label class="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+          <input type="checkbox" name="save_to_db" value="true" checked class="rounded border-slate-300 text-slate-900" />
+          <span>Save to local SQLite tracker if domain passes trust/rules</span>
+        </label>
+
+        <button
+          type="submit"
+          class="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium cursor-pointer transition"
+        >
+          <svg id="scout-url-spinner" class="htmx-indicator animate-spin h-3.5 w-3.5 text-white" viewBox="0 0 24 24" fill="none">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+          </svg>
+          <span>Inspect URL &amp; Find Visual Dupes</span>
+        </button>
+      </form>
+    </section>
+
+    <!-- Inspect Uploaded Garment Photo -->
+    <section class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+      <div>
+        <h2 class="text-base font-semibold text-slate-900">2. Upload Garment Photo for Visual Dupes</h2>
+        <p class="text-xs text-slate-500">Embeds locally with Marqo-FashionSigLIP to score against your taste centroid and rank cheaper whitelisted lookalikes.</p>
+      </div>
+
+      <form
+        hx-post="/api/scout/photo"
+        hx-encoding="multipart/form-data"
+        hx-target="#scout-result-container"
+        hx-swap="innerHTML"
+        hx-indicator="#scout-photo-spinner"
+        class="space-y-3"
+      >
+        <div>
+          <label class="block text-xs font-medium text-slate-700 mb-1">Garment Image (PNG / JPG / WEBP)</label>
+          <input
+            type="file"
+            name="file"
+            accept="image/*"
+            required
+            class="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-medium file:bg-indigo-600 file:text-white hover:file:bg-indigo-700 cursor-pointer"
+          />
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Description / Title</label>
+            <input type="text" name="title" value="Navy Structured Half-Zip" class="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Category</label>
+            <select name="category" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs">
+              {% for cat in categories %}
+              <option value="{{ cat }}">{{ cat.replace('_', ' ').title() }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-3 gap-2.5">
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Reference Price (£)</label>
+            <input type="number" step="0.01" min="1" name="price" value="85.00" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs tabular-nums" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Max Dupe Budget (£)</label>
+            <input type="number" step="0.01" min="1" name="max_price" placeholder="Same as ref" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs tabular-nums" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Fabric (optional)</label>
+            <input type="text" name="fabric" placeholder="e.g. Interlock" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs" />
+          </div>
+        </div>
+
+        <button
+          type="submit"
+          class="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer transition"
+        >
+          <svg id="scout-photo-spinner" class="htmx-indicator animate-spin h-3.5 w-3.5 text-white" viewBox="0 0 24 24" fill="none">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+          </svg>
+          <span>Score Photo &amp; Find Visual Dupes</span>
+        </button>
+      </form>
+    </section>
+  </div>
+
+  <!-- Scout Inspection Output -->
+  <div id="scout-result-container"></div>
+</div>
+{% endblock %}
