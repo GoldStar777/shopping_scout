@@ -1,0 +1,29 @@
+# Wardrobe Scout — Python 3.11+
+# ---------------------------------------------------------------------------
+# Milestone 1 (installed): configs, database, fit engine
+# ---------------------------------------------------------------------------
+pydantic>=2.6,<3
+PyYAML>=6.0
+SQLAlchemy>=2.0,<3
+
+# ---------------------------------------------------------------------------
+# Later milestones (listed per ARCHITECTURE.md; install when those milestones begin)
+# ---------------------------------------------------------------------------
+# Milestone 2 — ingestion
+# httpx>=0.27
+# crawl4ai>=0.4
+# playwright>=1.44
+
+# Milestone 3 — local vision & scoring
+# torch>=2.2
+# open_clip_torch>=2.24
+# pillow>=10.0
+# numpy>=1.26
+# scikit-learn>=1.4
+# google-genai>=0.3        # optional; regex fallback when no API key
+
+# Milestone 4 — web app
+# fastapi>=0.110
+# uvicorn[standard]>=0.29
+# jinja2>=3.1
+# python-dotenv>=1.0

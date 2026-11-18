@@ -1,0 +1,298 @@
+"""Pydantic schemas + loaders for the YAML configs in ``config/``.
+
+Usage::
+
+    from app.config_loader import load_all_configs
+    cfg = load_all_configs()          # -> AppConfig(profile, sources, discounts)
+
+All loading is local; nothing here touches the network.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal, Optional, TypeVar
+from urllib.parse import urlparse
+
+import yaml
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_DIR = PROJECT_ROOT / "config"
+
+# Shared vocabularies (also used by fit_engine.py)
+GarmentCategory = Literal[
+    "knitwear_top",
+    "tshirt",
+    "shirt",
+    "outerwear",
+    "smart_trousers",
+    "chinos",
+    "jeans",
+    "track_pants",
+    "shorts",
+    "footwear",
+]
+FitFeedback = Literal[
+    "ideal",
+    "ideal_thigh_room",
+    "slightly_tight",
+    "slightly_loose",
+    "too_tight",
+    "too_loose",
+    "tight_thigh",
+    "loose_waist",
+    "too_short",
+    "too_long",
+]
+
+
+class ConfigError(Exception):
+    """Raised when a config file is missing, unparseable, or fails validation."""
+
+
+class _Strict(BaseModel):
+    # Reject unknown keys so typos in YAML surface immediately.
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+def _validate_range_list(v: list[float], field_name: str) -> list[float]:
+    if not v:
+        raise ValueError(f"{field_name} must contain at least one value")
+    if any(x <= 0 for x in v):
+        raise ValueError(f"{field_name} values must be positive")
+    if v != sorted(v):
+        raise ValueError(f"{field_name} must be listed in ascending order")
+    return v
+
+
+# ---------------------------------------------------------------------------
+# profile.yaml
+# ---------------------------------------------------------------------------
+class UserStats(_Strict):
+    name: str = "Owner"
+    height_cm: float = Field(gt=100, lt=250)
+    weight_kg: float = Field(gt=30, lt=300)
+    waist_inches: list[float]
+    inseam_inches: list[float]
+    shoe_size_uk: list[float]
+    shoe_size_eu: list[float]
+    build_notes: str = ""
+
+    @field_validator("waist_inches", "inseam_inches", "shoe_size_uk", "shoe_size_eu")
+    @classmethod
+    def _ranges(cls, v: list[float], info) -> list[float]:
+        return _validate_range_list(v, info.field_name)
+
+    @property
+    def waist_range(self) -> tuple[float, float]:
+        return (min(self.waist_inches), max(self.waist_inches))
+
+    @property
+    def inseam_range(self) -> tuple[float, float]:
+        return (min(self.inseam_inches), max(self.inseam_inches))
+
+
+class BenchmarkGarment(_Strict):
+    name: str = Field(min_length=1)
+    category: GarmentCategory
+    size_label: str = Field(min_length=1)
+    fit_feedback: FitFeedback = "ideal"
+
+
+class Palette(_Strict):
+    core: list[str] = Field(default_factory=list)
+    accent: list[str] = Field(default_factory=list)
+
+
+class StylePreferences(_Strict):
+    archetypes: list[str] = Field(default_factory=list)
+    palette: Palette = Field(default_factory=Palette)
+    preferred_details: list[str] = Field(default_factory=list)
+    soft_boost_keywords: list[str] = Field(default_factory=list)
+    soft_flag_keywords: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _boost_flag_disjoint(self) -> "StylePreferences":
+        overlap = {k.lower() for k in self.soft_boost_keywords} & {
+            k.lower() for k in self.soft_flag_keywords
+        }
+        if overlap:
+            raise ValueError(
+                f"keywords cannot be both boosted and flagged: {sorted(overlap)}"
+            )
+        return self
+
+
+class ProfileConfig(_Strict):
+    user: UserStats
+    benchmark_garments: list[BenchmarkGarment] = Field(min_length=1)
+    style_preferences: StylePreferences = Field(default_factory=StylePreferences)
+
+    @field_validator("benchmark_garments")
+    @classmethod
+    def _unique_names(cls, v: list[BenchmarkGarment]) -> list[BenchmarkGarment]:
+        names = [g.name.lower() for g in v]
+        dupes = {n for n in names if names.count(n) > 1}
+        if dupes:
+            raise ValueError(f"duplicate benchmark garment names: {sorted(dupes)}")
+        return v
+
+
+# ---------------------------------------------------------------------------
+# sources.yaml
+# ---------------------------------------------------------------------------
+class Source(_Strict):
+    name: str = Field(min_length=1)
+    url: HttpUrl
+    type: Literal["crawl4ai", "shopify", "shopify_or_crawl"]
+    tier: str = Field(min_length=1)
+    enabled: bool = True
+
+    @property
+    def domain(self) -> str:
+        return (urlparse(str(self.url)).hostname or "").lower()
+
+
+class CrossGenderRules(_Strict):
+    enabled: bool = False
+    allowed_womens_categories: list[str] = Field(default_factory=list)
+    allowed_womens_sizes: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _non_empty_when_enabled(self) -> "CrossGenderRules":
+        if self.enabled and not (
+            self.allowed_womens_categories and self.allowed_womens_sizes
+        ):
+            raise ValueError(
+                "cross_gender_rules enabled but categories/sizes allow-lists are empty"
+            )
+        return self
+
+    def allows(self, category: str, size: str) -> bool:
+        if not self.enabled:
+            return False
+        cats = {c.lower() for c in self.allowed_womens_categories}
+        sizes = {s.lower().replace(" ", "") for s in self.allowed_womens_sizes}
+        return category.lower() in cats and size.lower().replace(" ", "") in sizes
+
+
+class SourcesConfig(_Strict):
+    whitelisted_sources: list[Source] = Field(min_length=1)
+    cross_gender_rules: CrossGenderRules = Field(default_factory=CrossGenderRules)
+    blocked_domains: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _checks(self) -> "SourcesConfig":
+        names = [s.name.lower() for s in self.whitelisted_sources]
+        dupes = {n for n in names if names.count(n) > 1}
+        if dupes:
+            raise ValueError(f"duplicate source names: {sorted(dupes)}")
+        blocked = {d.lower().lstrip(".") for d in self.blocked_domains}
+        for s in self.whitelisted_sources:
+            if any(s.domain == b or s.domain.endswith("." + b) for b in blocked):
+                raise ValueError(f"source '{s.name}' uses a blocked domain ({s.domain})")
+        return self
+
+    @property
+    def active_sources(self) -> list[Source]:
+        return [s for s in self.whitelisted_sources if s.enabled]
+
+
+# ---------------------------------------------------------------------------
+# discounts.yaml
+# ---------------------------------------------------------------------------
+class StudentPortal(_Strict):
+    provider: str = Field(min_length=1)
+    active: bool = True
+
+
+class BrandDiscount(_Strict):
+    brand: str = Field(min_length=1)
+    discount_pct: float = Field(gt=0, le=100)
+    portal: str = Field(min_length=1)
+    applies_to_sale: bool = False
+
+
+class DiscountsConfig(_Strict):
+    student_portals: list[StudentPortal] = Field(default_factory=list)
+    brand_discounts: list[BrandDiscount] = Field(default_factory=list)
+
+    @field_validator("brand_discounts")
+    @classmethod
+    def _unique_brands(cls, v: list[BrandDiscount]) -> list[BrandDiscount]:
+        brands = [b.brand.lower() for b in v]
+        dupes = {b for b in brands if brands.count(b) > 1}
+        if dupes:
+            raise ValueError(f"duplicate brand discounts: {sorted(dupes)}")
+        return v
+
+    def for_brand(self, brand: str) -> Optional[BrandDiscount]:
+        key = brand.strip().lower()
+        return next((b for b in self.brand_discounts if b.brand.lower() == key), None)
+
+
+# ---------------------------------------------------------------------------
+# Loaders
+# ---------------------------------------------------------------------------
+class AppConfig(BaseModel):
+    profile: ProfileConfig
+    sources: SourcesConfig
+    discounts: DiscountsConfig
+
+
+M = TypeVar("M", bound=BaseModel)
+
+
+def _read_yaml(path: Path) -> Any:
+    if not path.is_file():
+        raise ConfigError(f"Config file not found: {path}")
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"Invalid YAML in {path.name}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path.name} must contain a top-level mapping")
+    return data
+
+
+def _load(path: Path, model: type[M]) -> M:
+    data = _read_yaml(path)
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        lines = [
+            f"  - {'.'.join(str(p) for p in e['loc']) or '<root>'}: {e['msg']}"
+            for e in exc.errors()
+        ]
+        raise ConfigError(f"{path.name} failed validation:\n" + "\n".join(lines)) from exc
+
+
+def load_profile(path: Path | None = None) -> ProfileConfig:
+    return _load(path or CONFIG_DIR / "profile.yaml", ProfileConfig)
+
+
+def load_sources(path: Path | None = None) -> SourcesConfig:
+    return _load(path or CONFIG_DIR / "sources.yaml", SourcesConfig)
+
+
+def load_discounts(path: Path | None = None) -> DiscountsConfig:
+    return _load(path or CONFIG_DIR / "discounts.yaml", DiscountsConfig)
+
+
+def load_all_configs(config_dir: Path | None = None) -> AppConfig:
+    d = Path(config_dir) if config_dir else CONFIG_DIR
+    return AppConfig(
+        profile=load_profile(d / "profile.yaml"),
+        sources=load_sources(d / "sources.yaml"),
+        discounts=load_discounts(d / "discounts.yaml"),
+    )

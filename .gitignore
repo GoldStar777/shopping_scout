@@ -1,0 +1,23 @@
+# Local-only user data (privacy: never commit)
+data/
+*.db
+*.sqlite3
+
+# Environments & secrets
+.venv/
+venv/
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

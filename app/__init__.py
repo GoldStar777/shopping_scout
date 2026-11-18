@@ -1,0 +1,1 @@
+"""Wardrobe Scout application package."""

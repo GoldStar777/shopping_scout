@@ -1,0 +1,31 @@
+student_portals:
+  - provider: "UNiDAYS"
+    active: true
+  - provider: "Student Beans"
+    active: true
+
+brand_discounts:
+  - brand: "Castore"
+    discount_pct: 15
+    portal: "UNiDAYS / Student Beans"
+    applies_to_sale: false
+  - brand: "Gymshark"
+    discount_pct: 10
+    portal: "Student Beans"
+    applies_to_sale: true
+  - brand: "Reiss"
+    discount_pct: 10
+    portal: "UNiDAYS"
+    applies_to_sale: false
+  - brand: "Abercrombie & Fitch"
+    discount_pct: 10
+    portal: "UNiDAYS"
+    applies_to_sale: false
+  - brand: "Under Armour"
+    discount_pct: 15
+    portal: "UNiDAYS"
+    applies_to_sale: false
+  - brand: "boohooMAN"
+    discount_pct: 10
+    portal: "Student Beans / Direct"
+    applies_to_sale: true
