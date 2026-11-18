@@ -82,3 +82,16 @@ style_preferences:
   - super slim
   - large graphic
   - 100% acrylic
+brand_affinities:
+- brand: M&S
+  sub_range: Autograph
+  sentiment: love
+  notes: Quiet luxury fabrics and tailored cuts
+- brand: M&S
+  sub_range: GoodMove
+  sentiment: like
+  notes: Breathable technical activewear
+- brand: Next
+  sub_range: Self
+  sentiment: like
+  notes: Elevated minimalist everyday essentials

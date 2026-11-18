@@ -91,7 +91,15 @@
   {% if scored.badges %}
   <div class="flex flex-wrap gap-1.5">
     {% for badge in scored.badges %}
-    <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200">{{ badge }}</span>
+      {% if 'Disliked' in badge %}
+      <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-rose-50 text-rose-700 border border-rose-200">{{ badge }}</span>
+      {% elif 'Loved' in badge %}
+      <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">{{ badge }}</span>
+      {% elif 'Liked' in badge %}
+      <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">{{ badge }}</span>
+      {% else %}
+      <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200">{{ badge }}</span>
+      {% endif %}
     {% endfor %}
   </div>
   {% endif %}

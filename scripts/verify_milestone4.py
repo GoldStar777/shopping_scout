@@ -26,8 +26,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 from sqlalchemy import func, select  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
+import yaml  # noqa: E402
 
-from app.config_loader import CONFIG_DIR, load_all_configs  # noqa: E402
+from app.config_loader import CONFIG_DIR, ProfileConfig, load_all_configs  # noqa: E402
 from app.database import (  # noqa: E402
     DEFAULT_DB_PATH,
     LearnedWeights,
@@ -436,6 +437,27 @@ def _():
 def _():
     with tempfile.TemporaryDirectory() as td:
         paths = _copy_workspace_to_temp(Path(td))
+        # Seed a non-visual benchmark garment inside the temp profile copy to verify fit-only anchor behavior
+        temp_prof_path = paths["config_dir"] / "profile.yaml"
+        temp_prof_data = yaml.safe_load(temp_prof_path.read_text(encoding="utf-8"))
+        if not any(
+            g["name"] == "Adidas Woven Mesh-Lined Tracksuit Bottoms"
+            for g in temp_prof_data["benchmark_garments"]
+        ):
+            temp_prof_data["benchmark_garments"].append(
+                {
+                    "name": "Adidas Woven Mesh-Lined Tracksuit Bottoms",
+                    "category": "track_pants",
+                    "size_label": "M",
+                    "fit_feedback": "ideal",
+                    "visual_anchor": False,
+                }
+            )
+            validated_prof = ProfileConfig.model_validate(temp_prof_data)
+            temp_prof_path.write_text(
+                yaml.safe_dump(validated_prof.model_dump(mode="json", exclude_none=True), sort_keys=False),
+                encoding="utf-8",
+            )
         with _ScopedAppWorkspace(paths):
             with TestClient(app) as client:
                 eng = app.state.engine

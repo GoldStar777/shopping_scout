@@ -53,6 +53,7 @@ FitFeedback = Literal[
     "too_short",
     "too_long",
 ]
+AffinitySentiment = Literal["love", "like", "dislike"]
 
 
 class ConfigError(Exception):
@@ -133,10 +134,25 @@ class StylePreferences(_Strict):
         return self
 
 
+class BrandAffinity(_Strict):
+    brand: str = Field(min_length=1)
+    sub_range: Optional[str] = None
+    sentiment: AffinitySentiment
+    notes: Optional[str] = None
+
+    @field_validator("sub_range", "notes", mode="before")
+    @classmethod
+    def _blank_to_none(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+
 class ProfileConfig(_Strict):
     user: UserStats
     benchmark_garments: list[BenchmarkGarment] = Field(min_length=1)
     style_preferences: StylePreferences = Field(default_factory=StylePreferences)
+    brand_affinities: list[BrandAffinity] = Field(default_factory=list)
 
     @field_validator("benchmark_garments")
     @classmethod
@@ -145,6 +161,16 @@ class ProfileConfig(_Strict):
         dupes = {n for n in names if names.count(n) > 1}
         if dupes:
             raise ValueError(f"duplicate benchmark garment names: {sorted(dupes)}")
+        return v
+
+    @field_validator("brand_affinities")
+    @classmethod
+    def _unique_brand_affinities(cls, v: list[BrandAffinity]) -> list[BrandAffinity]:
+        keys = [(a.brand.lower(), (a.sub_range or "").lower()) for a in v]
+        dupes = {k for k in keys if keys.count(k) > 1}
+        if dupes:
+            labels = [f"{b} ({sr})" if sr else b for b, sr in sorted(dupes)]
+            raise ValueError(f"duplicate brand affinity rules: {labels}")
         return v
 
 

@@ -29,6 +29,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config_loader import (
+    BrandAffinity,
     BrandDiscount,
     DiscountsConfig,
     ProfileConfig,
@@ -58,7 +59,7 @@ from app.vision_engine import (
     FashionSigLIPEngine,
     bytes_to_embedding,
     compute_visual_similarity,
-    embed_anchor_images,
+    compute_weighted_anchor_vectors,
     embed_products_batch,
     embedding_to_bytes,
     get_positive_taste_centroid,
@@ -349,14 +350,150 @@ def calculate_effective_price(
 
 
 # ---------------------------------------------------------------------------
-# Text / fabric / fit analysis helpers
+# Text / fabric / fit / brand affinity analysis helpers
 # ---------------------------------------------------------------------------
+_AFFINITY_DELTA: dict[str, float] = {
+    "love": 12.0,
+    "like": 6.0,
+    "dislike": -10.0,
+}
+
+_AFFINITY_LABEL: dict[str, str] = {
+    "love": "Loved",
+    "like": "Liked",
+    "dislike": "Disliked",
+}
+
+_BRAND_ALIASES: dict[str, tuple[str, ...]] = {
+    "m&s": ("m&s", "m & s", "marks & spencer", "marks and spencer", "marksandspencer"),
+    "m & s": ("m&s", "m & s", "marks & spencer", "marks and spencer", "marksandspencer"),
+    "marks & spencer": ("m&s", "m & s", "marks & spencer", "marks and spencer", "marksandspencer"),
+    "marks and spencer": ("m&s", "m & s", "marks & spencer", "marks and spencer", "marksandspencer"),
+    "marksandspencer": ("m&s", "m & s", "marks & spencer", "marks and spencer", "marksandspencer"),
+    "abercrombie & fitch": ("abercrombie & fitch", "abercrombie and fitch", "abercrombie", "a&f"),
+    "abercrombie and fitch": ("abercrombie & fitch", "abercrombie and fitch", "abercrombie", "a&f"),
+    "abercrombie": ("abercrombie & fitch", "abercrombie and fitch", "abercrombie", "a&f"),
+    "under armour": ("under armour", "underarmour"),
+    "underarmour": ("under armour", "underarmour"),
+    "sports direct": ("sports direct", "sportsdirect"),
+    "sportsdirect": ("sports direct", "sportsdirect"),
+}
+
+_GENERATED_BADGE_EXACT = frozenset(
+    {
+        "Warm / Loungewear Only",
+        "Breathable / Sweat-Safe",
+        "Check Thigh Room",
+        "Thigh-Friendly Cut",
+        "Student Code Applied",
+        "At 90-Day Low",
+        "Preferred Collar / Detail",
+        "Off-Season Steal",
+    }
+)
+_GENERATED_BADGE_PREFIXES = (
+    "Loved Range:",
+    "Liked Range:",
+    "Disliked Range:",
+    "Loved Brand:",
+    "Liked Brand:",
+    "Disliked Brand:",
+)
+
+
+def _is_generated_badge(tag: str) -> bool:
+    return tag in _GENERATED_BADGE_EXACT or tag.startswith(_GENERATED_BADGE_PREFIXES)
+
+
+def _term_matches(haystack: str, term: str) -> bool:
+    clean = term.strip()
+    if not clean:
+        return False
+    variants = {clean.lower()}
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", clean).strip().lower()
+    if camel_split:
+        variants.add(camel_split)
+    for var in variants:
+        tokens = [t for t in re.split(r"[\s\-_]+", var) if t]
+        if len(tokens) > 1:
+            pattern = r"[\s\-_]*".join(re.escape(tok) for tok in tokens)
+        else:
+            pattern = re.escape(var)
+        if re.search(rf"(?<![a-z0-9]){pattern}(?![a-z0-9])", haystack, re.I):
+            return True
+    return False
+
+
+def _brand_matches(haystack: str, brand: str) -> bool:
+    key = brand.strip().lower()
+    candidates = _BRAND_ALIASES.get(key, (brand.strip(),))
+    return any(_term_matches(haystack, cand) for cand in candidates)
+
+
+def _affinity_haystack(product: Product) -> str:
+    raw_tags = [
+        str(t)
+        for t in (product.tags or [])
+        if not str(t).startswith("cross_gender") and not _is_generated_badge(str(t))
+    ]
+    parts = [
+        product.title or "",
+        product.brand or "",
+        product.source_name or "",
+        product.url or "",
+        " ".join(raw_tags),
+    ]
+    return " ".join(parts).lower()
+
+
+def _compute_brand_affinity(
+    product: Product,
+    profile: ProfileConfig,
+) -> tuple[float, list[str]]:
+    affinities: list[BrandAffinity] = list(getattr(profile, "brand_affinities", []) or [])
+    if not affinities:
+        return 0.0, []
+
+    haystack = _affinity_haystack(product)
+    matches: list[BrandAffinity] = []
+    for rule in affinities:
+        if not _brand_matches(haystack, rule.brand):
+            continue
+        if rule.sub_range:
+            if not _term_matches(haystack, rule.sub_range):
+                continue
+        matches.append(rule)
+
+    if not matches:
+        return 0.0, []
+
+    matches.sort(
+        key=lambda r: (
+            0 if r.sub_range else 1,
+            -len(r.sub_range or ""),
+            -len(r.brand),
+        )
+    )
+    winner = matches[0]
+    delta = _AFFINITY_DELTA.get(winner.sentiment, 0.0)
+    label = _AFFINITY_LABEL.get(winner.sentiment, "Preferred")
+    if winner.sub_range:
+        badge = f"{label} Range: {winner.brand} {winner.sub_range}"
+    else:
+        badge = f"{label} Brand: {winner.brand}"
+    return delta, [badge]
+
+
 def _product_text_blob(product: Product) -> str:
     parts = [
         product.title or "",
         product.fabric or "",
         product.description or "",
-        " ".join(str(t) for t in (product.tags or []) if not str(t).startswith("cross_gender")),
+        " ".join(
+            str(t)
+            for t in (product.tags or [])
+            if not str(t).startswith("cross_gender") and not _is_generated_badge(str(t))
+        ),
     ]
     return " ".join(parts).lower()
 
@@ -637,11 +774,16 @@ def score_product(
     style_sub, matched_details = _compute_style_subscore(product, blob, prof)
     fabric_sub, fabric_badges = _compute_fabric_subscore(product, blob)
     fit_sub, fit_badges = _compute_fit_subscore(product, blob, fp)
+    affinity_delta, affinity_badges = _compute_brand_affinity(product, prof)
 
     goodness = round(
         float(
             np.clip(
-                0.35 * visual_sub + 0.25 * style_sub + 0.20 * fabric_sub + 0.20 * fit_sub,
+                0.35 * visual_sub
+                + 0.25 * style_sub
+                + 0.20 * fabric_sub
+                + 0.20 * fit_sub
+                + affinity_delta,
                 0.0,
                 100.0,
             )
@@ -668,7 +810,7 @@ def score_product(
 
     # Assemble non-destructive soft context badges
     badges: list[str] = []
-    for b in [*fabric_badges, *fit_badges]:
+    for b in [*affinity_badges, *fabric_badges, *fit_badges]:
         if b not in badges:
             badges.append(b)
     if pb.student_code_applied:
@@ -686,7 +828,7 @@ def score_product(
         product.goodness_score = goodness
         product.deal_score = deal
         preserved = [
-            str(t) for t in (product.tags or []) if str(t).startswith("cross_gender")
+            str(t) for t in (product.tags or []) if not _is_generated_badge(str(t))
         ]
         product.tags = list(dict.fromkeys([*preserved, *badges]))
         if session is not None:
@@ -711,6 +853,7 @@ def score_product(
             "style": round(style_sub, 1),
             "fabric": round(fabric_sub, 1),
             "fit": round(fit_sub, 1),
+            "brand_affinity": round(affinity_delta, 1),
             "rrp_discount": round(rrp_sub, 1),
             "historical_low": round(low_sub, 1),
             "student_promo": round(promo_sub, 1),
@@ -774,23 +917,24 @@ def _compute_anchor_centroid(
     *,
     anchor_dir: Path = DEFAULT_ANCHOR_DIR,
     cache_path: Path = DEFAULT_CACHE_PATH,
+    profile: Optional[ProfileConfig] = None,
     vision_engine: Optional[FashionSigLIPEngine] = None,
 ) -> Optional[np.ndarray]:
-    anchor_vecs = embed_anchor_images(
-        session, anchor_dir=anchor_dir, cache_path=cache_path, engine=vision_engine
+    weighted_vecs = compute_weighted_anchor_vectors(
+        session,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+        profile=profile,
+        engine=vision_engine,
     )
-    vecs = [l2_normalize(v) for v in anchor_vecs.values()]
-    seen_names = set(anchor_vecs)
-    for wi in session.scalars(
-        select(WardrobeItem).where(WardrobeItem.use_as_visual_anchor.is_(True))
-    ).all():
-        if wi.name not in seen_names and wi.embedding:
-            v = bytes_to_embedding(wi.embedding)
-            if v is not None:
-                vecs.append(l2_normalize(v))
-    if not vecs:
+    if not weighted_vecs:
         return None
-    return l2_normalize(np.mean(np.stack(vecs, axis=0), axis=0))
+    acc = np.zeros_like(weighted_vecs[0][0], dtype=np.float32)
+    for vec, weight in weighted_vecs:
+        acc += float(weight) * l2_normalize(vec)
+    if float(np.linalg.norm(acc)) <= 1e-12:
+        return None
+    return l2_normalize(acc)
 
 
 def update_rocchio_taste_vector(
@@ -801,6 +945,7 @@ def update_rocchio_taste_vector(
     gamma: float = 0.25,
     anchor_dir: Path = DEFAULT_ANCHOR_DIR,
     cache_path: Path = DEFAULT_CACHE_PATH,
+    profile: Optional[ProfileConfig] = None,
     vision_engine: Optional[FashionSigLIPEngine] = None,
 ) -> Optional[np.ndarray]:
     """Recompute the user's Rocchio taste centroid from anchors + feedback history."""
@@ -813,7 +958,11 @@ def update_rocchio_taste_vector(
         session.flush()
 
     anchor_centroid = _compute_anchor_centroid(
-        session, anchor_dir=anchor_dir, cache_path=cache_path, vision_engine=vision_engine
+        session,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+        profile=profile,
+        vision_engine=vision_engine,
     )
     base_vec = anchor_centroid
 
@@ -845,6 +994,7 @@ def update_rocchio_taste_vector(
             recompute=True,
             anchor_dir=anchor_dir,
             cache_path=cache_path,
+            profile=profile,
             engine=vision_engine,
         )
 
@@ -942,6 +1092,9 @@ def record_feedback(
     action: FeedbackAction | str,
     reason: Optional[str] = None,
     *,
+    profile: Optional[ProfileConfig] = None,
+    discounts_cfg: Optional[DiscountsConfig] = None,
+    sources_cfg: Optional[SourcesConfig] = None,
     anchor_dir: Path = DEFAULT_ANCHOR_DIR,
     cache_path: Path = DEFAULT_CACHE_PATH,
     vision_engine: Optional[FashionSigLIPEngine] = None,
@@ -953,7 +1106,14 @@ def record_feedback(
         raise ValueError(f"Product id={product_id} not found")
 
     if product.goodness_score is None or product.deal_score is None:
-        scored = score_product(product, session=session, persist=True)
+        scored = score_product(
+            product,
+            session=session,
+            profile=profile,
+            discounts_cfg=discounts_cfg,
+            sources_cfg=sources_cfg,
+            persist=True,
+        )
         g_now = scored.goodness_score
         d_now = scored.deal_score
         eff_price = scored.price_breakdown.effective_price
@@ -965,6 +1125,7 @@ def record_feedback(
             rrp=product.rrp,
             brand=product.brand,
             source_name=product.source_name,
+            discounts_cfg=discounts_cfg,
         )
         eff_price = pb.effective_price
 
@@ -1001,6 +1162,7 @@ def record_feedback(
         session,
         anchor_dir=anchor_dir,
         cache_path=cache_path,
+        profile=profile,
         vision_engine=vision_engine,
     )
     lw = fit_vfm_weights(session)

@@ -85,6 +85,21 @@ DEFAULT_CACHE_PATH = PROJECT_ROOT / "data" / "embedding_cache.sqlite"
 MODEL_ID = "hf-hub:Marqo/marqo-fashionSigLIP"
 EMBEDDING_DIM = 768
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+RATING_WEIGHTS: dict[int, float] = {
+    5: 1.5,
+    4: 1.0,
+    3: 0.5,
+    2: 0.15,
+    1: 0.0,
+}
+
+
+def rating_to_weight(rating: Optional[int]) -> float:
+    """Map a 1–5 wardrobe love rating to its visual centroid weight."""
+    if rating is None:
+        return 1.0
+    clamped = max(1, min(5, int(rating)))
+    return RATING_WEIGHTS[clamped]
 
 
 # ---------------------------------------------------------------------------
@@ -636,12 +651,18 @@ def embed_anchor_images(
 # ---------------------------------------------------------------------------
 # Product image download & on-demand embedding
 # ---------------------------------------------------------------------------
-def _load_image_from_local(url_or_path: str) -> Optional[Image.Image]:
-    parsed = urlparse(url_or_path)
+def _resolve_local_image_path(url_or_path: str) -> Path:
+    stripped = url_or_path.strip()
+    if stripped.startswith("/wishlist-images/"):
+        return PROJECT_ROOT / "data" / "wishlist_images" / Path(stripped).name
+    parsed = urlparse(stripped)
     if parsed.scheme == "file":
-        path = Path(unquote(parsed.path))
-    else:
-        path = Path(url_or_path)
+        return Path(unquote(parsed.path))
+    return Path(stripped)
+
+
+def _load_image_from_local(url_or_path: str) -> Optional[Image.Image]:
+    path = _resolve_local_image_path(url_or_path)
     if not path.is_file():
         return None
     try:
@@ -695,7 +716,7 @@ def embed_image_url(
 
     parsed = urlparse(url)
     if parsed.scheme in ("", "file"):
-        local_path = Path(unquote(parsed.path)) if parsed.scheme == "file" else Path(url)
+        local_path = _resolve_local_image_path(url)
         if not local_path.is_file():
             return None
         ckey = _file_cache_key(local_path)
@@ -791,7 +812,7 @@ def embed_products_batch(
         url = p.image_url.strip()
         parsed = urlparse(url)
         if parsed.scheme in ("", "file"):
-            lp = Path(unquote(parsed.path)) if parsed.scheme == "file" else Path(url)
+            lp = _resolve_local_image_path(url)
             if not lp.is_file():
                 out[p.id] = None
                 continue
@@ -858,12 +879,50 @@ def embed_products_batch(
 # ---------------------------------------------------------------------------
 # Taste centroid & visual cosine similarity
 # ---------------------------------------------------------------------------
+def compute_weighted_anchor_vectors(
+    session: Session,
+    *,
+    anchor_dir: Path = DEFAULT_ANCHOR_DIR,
+    cache_path: Path = DEFAULT_CACHE_PATH,
+    profile: Optional[ProfileConfig] = None,
+    engine: Optional[FashionSigLIPEngine] = None,
+) -> list[tuple[np.ndarray, float]]:
+    """Return ``[(normalized_vec, weight), ...]`` for visual-anchor wardrobe items weighted by 1–5 rating."""
+    anchor_vecs = embed_anchor_images(
+        session, anchor_dir=anchor_dir, profile=profile, cache_path=cache_path, engine=engine
+    )
+    wardrobe_rows = session.scalars(
+        select(WardrobeItem)
+        .where(WardrobeItem.use_as_visual_anchor.is_(True))
+        .order_by(WardrobeItem.id)
+    ).all()
+
+    vectors: list[tuple[np.ndarray, float]] = []
+    for wi in wardrobe_rows:
+        weight = rating_to_weight(wi.rating)
+        if weight <= 0.0:
+            continue
+        if (
+            wi.image_path
+            and not _resolve_anchor_path(wi.image_path, anchor_dir).is_file()
+            and wi.product_id is None
+        ):
+            continue
+        vec = bytes_to_embedding(wi.embedding) if wi.embedding else None
+        if vec is None:
+            vec = anchor_vecs.get(wi.name)
+        if vec is not None:
+            vectors.append((l2_normalize(vec), weight))
+    return vectors
+
+
 def get_positive_taste_centroid(
     session: Session,
     *,
     recompute: bool = False,
     anchor_dir: Path = DEFAULT_ANCHOR_DIR,
     cache_path: Path = DEFAULT_CACHE_PATH,
+    profile: Optional[ProfileConfig] = None,
     engine: Optional[FashionSigLIPEngine] = None,
 ) -> np.ndarray:
     """Return the user's L2-normalized positive taste centroid from ``LearnedWeights``."""
@@ -878,25 +937,13 @@ def get_positive_taste_centroid(
         if vec is not None:
             return vec
 
-    anchor_vecs = embed_anchor_images(
-        session, anchor_dir=anchor_dir, cache_path=cache_path, engine=engine
+    vectors: list[tuple[np.ndarray, float]] = compute_weighted_anchor_vectors(
+        session,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+        profile=profile,
+        engine=engine,
     )
-    vectors: list[tuple[np.ndarray, float]] = [(v, 1.0) for v in anchor_vecs.values()]
-
-    # Include any visual-anchor wardrobe items not already embedded from files
-    wardrobe_rows = session.scalars(
-        select(WardrobeItem).where(WardrobeItem.use_as_visual_anchor.is_(True))
-    ).all()
-    seen_names = set(anchor_vecs)
-    for wi in wardrobe_rows:
-        if wi.name in seen_names:
-            continue
-        if wi.image_path and not _resolve_anchor_path(wi.image_path, anchor_dir).is_file():
-            continue
-        if wi.embedding:
-            vec = bytes_to_embedding(wi.embedding)
-            if vec is not None:
-                vectors.append((vec, 1.0))
 
     # Include positive user feedback (SAVE / OWNED) if already recorded
     pos_rows = session.execute(
@@ -908,22 +955,25 @@ def get_positive_taste_centroid(
         vec = bytes_to_embedding(prod.embedding)
         if vec is not None:
             weight = 1.5 if fb.action == FeedbackAction.OWNED else 1.0
-            vectors.append((vec, weight))
+            vectors.append((l2_normalize(vec), weight))
 
-    if not vectors:
-        vis = engine or get_vision_engine()
-        profile = load_profile()
-        prompt = (
-            " ".join(profile.style_preferences.archetypes)
-            + " "
-            + " ".join(profile.style_preferences.preferred_details)
-        ).strip() or "structured smart-casual menswear"
-        centroid = vis.encode_texts([prompt])[0]
-    else:
+    centroid: Optional[np.ndarray] = None
+    if vectors:
         acc = np.zeros_like(vectors[0][0], dtype=np.float32)
         for v, w in vectors:
-            acc += w * l2_normalize(v)
-        centroid = l2_normalize(acc)
+            acc += float(w) * l2_normalize(v)
+        if float(np.linalg.norm(acc)) > 1e-12:
+            centroid = l2_normalize(acc)
+
+    if centroid is None:
+        vis = engine or get_vision_engine()
+        prof = profile or load_profile()
+        prompt = (
+            " ".join(prof.style_preferences.archetypes)
+            + " "
+            + " ".join(prof.style_preferences.preferred_details)
+        ).strip() or "structured smart-casual menswear"
+        centroid = vis.encode_texts([prompt])[0]
 
     lw.taste_embedding = embedding_to_bytes(centroid)
     session.flush()

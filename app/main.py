@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+import uuid
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
@@ -30,6 +31,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.config_loader import (
     CONFIG_DIR,
     AppConfig,
+    BrandAffinity,
     BrandDiscount,
     ConfigError,
     DiscountsConfig,
@@ -55,6 +57,7 @@ from app.ingestor import (
     USER_AGENT,
     RuleEngine,
     ScrapedProduct,
+    SourceBlocked,
     canonical_url,
     classify_category,
     default_brand,
@@ -64,6 +67,7 @@ from app.ingestor import (
     extract_products_from_html,
     get_90_day_low,
     get_90_day_lows,
+    ingest_single_product_url,
     is_blocked_domain,
     run_ingestion,
     save_products,
@@ -81,12 +85,14 @@ from app.scoring_engine import (
 from app.vision_engine import (
     DEFAULT_ANCHOR_DIR,
     DEFAULT_CACHE_PATH,
+    RATING_WEIGHTS,
     VisualDupe,
     bytes_to_embedding,
     compute_visual_similarity,
     cosine_similarity,
     embed_anchor_images,
     embed_product,
+    embedding_to_bytes,
     find_visual_dupes,
     get_positive_taste_centroid,
     get_vision_engine,
@@ -97,6 +103,7 @@ log = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+DEFAULT_WISHLIST_DIR = PROJECT_ROOT / "data" / "wishlist_images"
 
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
@@ -198,6 +205,7 @@ async def lifespan(app: FastAPI):
     config_dir = Path(getattr(app.state, "config_dir", CONFIG_DIR))
     anchor_dir = Path(getattr(app.state, "anchor_dir", DEFAULT_ANCHOR_DIR))
     cache_path = Path(getattr(app.state, "cache_path", DEFAULT_CACHE_PATH))
+    wishlist_dir = Path(getattr(app.state, "wishlist_dir", DEFAULT_WISHLIST_DIR))
 
     engine = getattr(app.state, "engine", None) or init_db(db_path)
     app.state.engine = engine
@@ -205,6 +213,7 @@ async def lifespan(app: FastAPI):
     app.state.config_dir = config_dir
     app.state.anchor_dir = anchor_dir
     app.state.cache_path = cache_path
+    app.state.wishlist_dir = wishlist_dir
 
     _ensure_initial_state(
         engine,
@@ -226,6 +235,7 @@ app.state.db_path = DEFAULT_DB_PATH
 app.state.config_dir = CONFIG_DIR
 app.state.anchor_dir = DEFAULT_ANCHOR_DIR
 app.state.cache_path = DEFAULT_CACHE_PATH
+app.state.wishlist_dir = DEFAULT_WISHLIST_DIR
 app.state.engine = None
 
 
@@ -243,6 +253,25 @@ def _get_paths(request: Request) -> tuple[Path, Path, Path]:
     anchor_dir = Path(getattr(request.app.state, "anchor_dir", DEFAULT_ANCHOR_DIR))
     cache_path = Path(getattr(request.app.state, "cache_path", DEFAULT_CACHE_PATH))
     return config_dir, anchor_dir, cache_path
+
+
+def _get_wishlist_dir(request: Request) -> Path:
+    return Path(getattr(request.app.state, "wishlist_dir", DEFAULT_WISHLIST_DIR))
+
+
+def _parse_optional_float(raw: Optional[str], field_name: str) -> Optional[float]:
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        val = float(stripped)
+    except ValueError as exc:
+        raise ValueError(f"Invalid number for {field_name}: {raw!r}") from exc
+    if val <= 0:
+        raise ValueError(f"{field_name} must be positive")
+    return val
 
 
 def get_db(request: Request):
@@ -527,7 +556,7 @@ def _update_profile_benchmark(
     elif visual_anchor is not None:
         benchmarks[idx]["visual_anchor"] = bool(visual_anchor)
     validated = ProfileConfig.model_validate(data)
-    _write_yaml_text(path, validated.model_dump(mode="json"))
+    _write_yaml_text(path, validated.model_dump(mode="json", exclude_none=True))
     return validated
 
 
@@ -551,12 +580,14 @@ def _recompute_wardrobe_taste(
         recompute=True,
         anchor_dir=anchor_dir,
         cache_path=cache_path,
+        profile=profile,
         engine=vis,
     )
     update_rocchio_taste_vector(
         session,
         anchor_dir=anchor_dir,
         cache_path=cache_path,
+        profile=profile,
         vision_engine=vis,
     )
 
@@ -839,9 +870,14 @@ def get_visual_dupes(
             price_at_time=pb.effective_price,
         )
     )
+    effective_budget = (
+        max_price
+        if max_price is not None
+        else (pb.effective_price if pb.effective_price > 0 else 150.0)
+    )
     dupes = find_visual_dupes(
         target_product_id=product_id,
-        max_price=max_price,
+        max_price=effective_budget,
         top_k=6,
         session=session,
         sources_cfg=cfg.sources,
@@ -857,13 +893,13 @@ def get_visual_dupes(
             "target": target,
             "target_pb": pb,
             "dupes": dupes,
-            "max_price": max_price if max_price is not None else pb.effective_price,
+            "max_price": effective_budget,
         },
     )
 
 
 # ---------------------------------------------------------------------------
-# Tab 2: My Wardrobe
+# Tab 2: My Wardrobe & Wishlist Image Serving
 # ---------------------------------------------------------------------------
 @app.get("/anchor-images/{filename}")
 def serve_anchor_image(request: Request, filename: str):
@@ -872,6 +908,15 @@ def serve_anchor_image(request: Request, filename: str):
     candidate = (base / filename).resolve()
     if candidate.parent != base or not candidate.is_file():
         raise HTTPException(status_code=404, detail="Anchor image not found")
+    return FileResponse(candidate)
+
+
+@app.get("/wishlist-images/{filename}")
+def serve_wishlist_image(request: Request, filename: str):
+    base = _get_wishlist_dir(request).resolve()
+    candidate = (base / filename).resolve()
+    if candidate.parent != base or not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Wishlist image not found")
     return FileResponse(candidate)
 
 
@@ -918,6 +963,7 @@ def _wardrobe_context(
         "visual_anchor_count": sum(1 for e in enriched_items if e["use_as_visual_anchor"]),
         "categories": VALID_CATEGORIES,
         "fit_feedback_options": FIT_FEEDBACK_OPTIONS,
+        "rating_weights": RATING_WEIGHTS,
         "upload_message": upload_message,
         "upload_error": upload_error,
     }
@@ -942,11 +988,14 @@ async def upload_wardrobe_photo(
     category: str = Form("knitwear_top"),
     size_label: str = Form("M"),
     fit_feedback: str = Form("ideal"),
+    rating: int = Form(4),
     notes: str = Form(""),
     use_as_visual_anchor: Optional[str] = Form(None),
     visual_anchor_submitted: Optional[str] = Form(None),
     session: Session = Depends(get_db),
 ):
+    if not (1 <= rating <= 5):
+        raise HTTPException(status_code=422, detail="rating must be between 1 and 5")
     config_dir, anchor_dir, cache_path = _get_paths(request)
     cfg = load_all_configs(config_dir)
 
@@ -1007,6 +1056,7 @@ async def upload_wardrobe_photo(
         fit_profile=fp,
     )
 
+    clean_notes = notes.strip() or None
     wi = WardrobeItem(
         name=clean_name[:255],
         brand=brand.strip() or None,
@@ -1017,7 +1067,9 @@ async def upload_wardrobe_photo(
         use_as_visual_anchor=visual_anchor_flag,
         image_path=rel_path,
         measurements=meas,
-        notes=notes.strip() or None,
+        notes=clean_notes,
+        rating=int(rating),
+        user_notes=clean_notes,
     )
     session.add(wi)
     session.flush()
@@ -1044,6 +1096,90 @@ async def upload_wardrobe_photo(
         msg = f"Added '{clean_name}' ({clean_cat}, size {clean_size or '—'}, {clean_fb}) to My Wardrobe."
 
     ctx = _wardrobe_context(session, cfg, anchor_dir, upload_message=msg)
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/wardrobe_items.html",
+        context=ctx,
+    )
+
+
+@app.post("/api/wardrobe/{item_id}/rating", response_class=HTMLResponse)
+def update_wardrobe_rating(
+    request: Request,
+    item_id: int,
+    rating: int = Form(...),
+    session: Session = Depends(get_db),
+):
+    if not (1 <= rating <= 5):
+        raise HTTPException(status_code=422, detail="rating must be between 1 and 5")
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+
+    wi = session.get(WardrobeItem, item_id)
+    if wi is None:
+        raise HTTPException(status_code=404, detail=f"Wardrobe item {item_id} not found")
+
+    wi.rating = int(rating)
+    session.flush()
+
+    _recompute_wardrobe_taste(
+        session,
+        profile=cfg.profile,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    session.commit()
+
+    weight_val = RATING_WEIGHTS[wi.rating]
+    ctx = _wardrobe_context(
+        session,
+        cfg,
+        anchor_dir,
+        upload_message=(
+            f"Updated '{wi.name}' love rating to {wi.rating}/5 ({weight_val}× taste weight) "
+            "and recomputed taste centroid."
+        ),
+    )
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/wardrobe_items.html",
+        context=ctx,
+    )
+
+
+@app.post("/api/wardrobe/{item_id}/notes", response_class=HTMLResponse)
+def update_wardrobe_notes(
+    request: Request,
+    item_id: int,
+    user_notes: str = Form(""),
+    session: Session = Depends(get_db),
+):
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+
+    wi = session.get(WardrobeItem, item_id)
+    if wi is None:
+        raise HTTPException(status_code=404, detail=f"Wardrobe item {item_id} not found")
+
+    clean = user_notes.strip() or None
+    wi.user_notes = clean
+    wi.notes = clean
+    session.flush()
+
+    _recompute_wardrobe_taste(
+        session,
+        profile=cfg.profile,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    session.commit()
+
+    ctx = _wardrobe_context(
+        session,
+        cfg,
+        anchor_dir,
+        upload_message=f"Saved notes for '{wi.name}'.",
+    )
     return templates.TemplateResponse(
         request=request,
         name="partials/wardrobe_items.html",
@@ -1307,19 +1443,429 @@ def _wishlist_items(
     return items
 
 
+def _wishlist_context(
+    session: Session,
+    cfg: AppConfig,
+    weights: LearnedWeights,
+    *,
+    wishlist_message: Optional[str] = None,
+    wishlist_error: Optional[str] = None,
+    oob_wishlist_count: bool = False,
+    oob_weights: bool = False,
+) -> dict[str, Any]:
+    items = _wishlist_items(session, cfg, weights)
+    return {
+        **_nav_context("wishlist", weights, cfg),
+        "items": items,
+        "categories": VALID_CATEGORIES,
+        "wishlist_message": wishlist_message,
+        "wishlist_error": wishlist_error,
+        "oob_wishlist_count": oob_wishlist_count,
+        "oob_weights": oob_weights,
+    }
+
+
 @app.get("/wishlist", response_class=HTMLResponse)
 def wishlist_page(request: Request, session: Session = Depends(get_db)):
     config_dir, _, _ = _get_paths(request)
     cfg = load_all_configs(config_dir)
     weights = _get_weights(session)
-    items = _wishlist_items(session, cfg, weights)
+    ctx = _wishlist_context(session, cfg, weights)
+    return templates.TemplateResponse(request=request, name="wishlist.html", context=ctx)
+
+
+@app.post("/api/wishlist/add-url", response_class=HTMLResponse)
+async def add_wishlist_url(
+    request: Request,
+    url: str = Form(...),
+    title: str = Form(""),
+    brand: str = Form(""),
+    price: Optional[str] = Form(None),
+    category: str = Form(""),
+    notes: str = Form(""),
+    target_price: Optional[str] = Form(None),
+    session: Session = Depends(get_db),
+):
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    weights = _get_weights(session)
+
+    def _err(msg: str, code: int = 400) -> HTMLResponse:
+        ctx = _wishlist_context(session, cfg, weights, wishlist_error=msg)
+        return templates.TemplateResponse(
+            request=request,
+            name="partials/wishlist_items.html",
+            context=ctx,
+            status_code=code,
+        )
+
+    raw_url = url.strip()
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return _err("Please enter a valid http/https product URL.", 400)
+
+    if is_blocked_domain(raw_url, cfg.sources.blocked_domains):
+        return _err(f"Domain '{domain_of(raw_url)}' is in blocked_domains.", 422)
+
+    try:
+        parsed_price = _parse_optional_float(price, "price")
+        parsed_target = _parse_optional_float(target_price, "target_price")
+    except ValueError as exc:
+        return _err(str(exc), 422)
+
+    canon = canonical_url(raw_url)
+    existing = session.execute(select(Product).where(Product.url == canon)).scalar_one_or_none()
+
+    scraped: Optional[ScrapedProduct] = None
+    if existing is None or not existing.image_url or existing.current_price is None:
+        try:
+            scraped = await ingest_single_product_url(raw_url, cfg.sources)
+        except SourceBlocked as exc:
+            return _err(f"Blocked domain: {exc}", 422)
+
+    dom = domain_of(canon)
+    matched_source = next(
+        (
+            s
+            for s in cfg.sources.whitelisted_sources
+            if s.domain == dom or dom.endswith("." + s.domain) or s.domain.endswith("." + dom)
+        ),
+        None,
+    )
+    source_name = matched_source.name if matched_source else (dom or "Manual Wishlist")
+    slug_title = (
+        Path(parsed.path.rstrip("/")).name.replace("-", " ").replace("_", " ").title()
+        or f"Wishlist Item ({dom})"
+    )
+
+    resolved_title = (
+        title.strip()
+        or (scraped.title if scraped else None)
+        or (existing.title if existing else None)
+        or slug_title
+    )
+    resolved_brand = (
+        brand.strip()
+        or (scraped.brand if scraped else None)
+        or (existing.brand if existing else None)
+        or (default_brand(matched_source) if matched_source else None)
+    )
+    resolved_price = (
+        parsed_price
+        if parsed_price is not None
+        else (
+            scraped.current_price
+            if scraped and scraped.current_price is not None
+            else (existing.current_price if existing else None)
+        )
+    )
+    resolved_rrp = (
+        (scraped.rrp if scraped and scraped.rrp is not None else None)
+        or (existing.rrp if existing else None)
+        or resolved_price
+    )
+    if resolved_price is not None and (resolved_rrp is None or resolved_rrp < resolved_price):
+        resolved_rrp = resolved_price
+    resolved_cat = (
+        category.strip()
+        or (scraped.category if scraped and scraped.category != "other" else None)
+        or (existing.category if existing else None)
+        or classify_category(resolved_title)
+    )
+    resolved_image = (scraped.image_url if scraped else None) or (
+        existing.image_url if existing else None
+    )
+    resolved_fabric = (scraped.fabric if scraped else None) or (
+        existing.fabric if existing else None
+    )
+    resolved_desc = (
+        notes.strip()
+        or (scraped.description if scraped else None)
+        or (existing.description if existing else None)
+    )
+    resolved_gender = (
+        (scraped.gender if scraped else None)
+        or (existing.gender if existing else None)
+        or detect_gender(None, resolved_title, raw_url)
+    )
+    resolved_sizes = (
+        (scraped.sizes_available if scraped and scraped.sizes_available else None)
+        or (existing.sizes_available if existing else None)
+        or []
+    )
+
+    now = utcnow()
+    if existing is None:
+        prod = Product(
+            url=canon,
+            source_name=source_name,
+            brand=resolved_brand,
+            title=resolved_title[:500],
+            category=resolved_cat,
+            gender=resolved_gender,
+            description=resolved_desc,
+            fabric=resolved_fabric,
+            image_url=resolved_image,
+            sizes_available=resolved_sizes,
+            current_price=resolved_price,
+            rrp=resolved_rrp,
+            in_stock=scraped.in_stock if scraped else True,
+            first_seen=now,
+            last_seen=now,
+        )
+        session.add(prod)
+        session.flush()
+    else:
+        prod = existing
+        if title.strip() or (not prod.title and resolved_title):
+            prod.title = resolved_title[:500]
+        if brand.strip() or (not prod.brand and resolved_brand):
+            prod.brand = resolved_brand
+        if parsed_price is not None or (prod.current_price is None and resolved_price is not None):
+            prod.current_price = resolved_price
+            prod.rrp = resolved_rrp
+        if category.strip() or (not prod.category and resolved_cat):
+            prod.category = resolved_cat
+        if notes.strip() or (not prod.description and resolved_desc):
+            prod.description = resolved_desc
+        if not prod.image_url and resolved_image:
+            prod.image_url = resolved_image
+        if not prod.fabric and resolved_fabric:
+            prod.fabric = resolved_fabric
+        prod.last_seen = now
+        session.flush()
+
+    if resolved_price is not None:
+        session.add(
+            PriceHistory(
+                product_id=prod.id,
+                price=resolved_price,
+                rrp=resolved_rrp,
+                in_stock=prod.in_stock,
+                scraped_at=now,
+            )
+        )
+        session.flush()
+
+    if prod.image_url and not prod.embedding:
+        embed_product(prod, session=session, cache_path=cache_path)
+
+    score_product(
+        prod,
+        session=session,
+        profile=cfg.profile,
+        discounts_cfg=cfg.discounts,
+        sources_cfg=cfg.sources,
+        persist=True,
+    )
+    target_reason = f"target_price:{parsed_target:.2f}" if parsed_target is not None else None
+    weights = record_feedback(
+        session,
+        prod.id,
+        FeedbackAction.SAVE,
+        reason=target_reason,
+        profile=cfg.profile,
+        discounts_cfg=cfg.discounts,
+        sources_cfg=cfg.sources,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    score_product(
+        prod,
+        session=session,
+        profile=cfg.profile,
+        discounts_cfg=cfg.discounts,
+        sources_cfg=cfg.sources,
+        weights=weights,
+        persist=True,
+    )
+    session.commit()
+
+    ctx = _wishlist_context(
+        session,
+        cfg,
+        weights,
+        wishlist_message=f"Added '{prod.title}' to My Wishlist and scored G/D.",
+        oob_wishlist_count=True,
+        oob_weights=True,
+    )
     return templates.TemplateResponse(
         request=request,
-        name="wishlist.html",
-        context={
-            **_nav_context("wishlist", weights, cfg),
-            "items": items,
-        },
+        name="partials/wishlist_items.html",
+        context=ctx,
+    )
+
+
+@app.post("/api/wishlist/add-photo", response_class=HTMLResponse)
+async def add_wishlist_photo(
+    request: Request,
+    file: UploadFile = File(...),
+    title: str = Form(""),
+    brand: str = Form(""),
+    price: Optional[str] = Form(None),
+    category: str = Form("knitwear_top"),
+    notes: str = Form(""),
+    url: str = Form(""),
+    target_price: Optional[str] = Form(None),
+    session: Session = Depends(get_db),
+):
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    wishlist_dir = _get_wishlist_dir(request)
+    cfg = load_all_configs(config_dir)
+    weights = _get_weights(session)
+
+    def _err(msg: str, code: int = 400) -> HTMLResponse:
+        ctx = _wishlist_context(session, cfg, weights, wishlist_error=msg)
+        return templates.TemplateResponse(
+            request=request,
+            name="partials/wishlist_items.html",
+            context=ctx,
+            status_code=code,
+        )
+
+    raw = await file.read()
+    if not raw:
+        return _err("Please select a garment photo to upload.", 400)
+    try:
+        with Image.open(BytesIO(raw)) as im:
+            rgb = im.convert("RGB")
+    except (OSError, UnidentifiedImageError) as exc:
+        return _err(f"Invalid image file: {exc}", 400)
+
+    try:
+        parsed_price = _parse_optional_float(price, "price")
+        parsed_target = _parse_optional_float(target_price, "target_price")
+    except ValueError as exc:
+        return _err(str(exc), 422)
+
+    raw_opt_url = url.strip()
+    prod_url: Optional[str] = None
+    if raw_opt_url:
+        parsed_u = urlparse(raw_opt_url)
+        if parsed_u.scheme not in ("http", "https") or not parsed_u.netloc:
+            return _err("Optional URL must start with http:// or https://.", 400)
+        if is_blocked_domain(raw_opt_url, cfg.sources.blocked_domains):
+            return _err(f"Domain '{domain_of(raw_opt_url)}' is in blocked_domains.", 422)
+        prod_url = canonical_url(raw_opt_url)
+
+    clean_title = (
+        title.strip()
+        or Path(file.filename or "Wishlist Item").stem.replace("_", " ").title()
+    )
+    slug = _slugify(clean_title)
+    token = uuid.uuid4().hex[:8]
+
+    wishlist_dir.mkdir(parents=True, exist_ok=True)
+    dest = wishlist_dir / f"wish_{slug}_{token}.png"
+    rgb.save(dest, format="PNG")
+    image_url = f"/wishlist-images/{dest.name}"
+
+    vis = get_vision_engine()
+    vec = vis.encode_pil_image(rgb)
+    emb_bytes = embedding_to_bytes(vec)
+
+    final_url = prod_url or f"https://local.wardrobescout/wishlist/{slug}-{token}"
+    existing = (
+        session.execute(select(Product).where(Product.url == final_url)).scalar_one_or_none()
+        if prod_url
+        else None
+    )
+    clean_brand = brand.strip() or None
+    clean_cat = category.strip() or classify_category(clean_title)
+    clean_notes = notes.strip() or None
+    now = utcnow()
+
+    if existing is None:
+        prod = Product(
+            url=final_url,
+            source_name="Manual Wishlist",
+            brand=clean_brand,
+            title=clean_title[:500],
+            category=clean_cat,
+            description=clean_notes,
+            image_url=image_url,
+            current_price=parsed_price,
+            rrp=parsed_price,
+            in_stock=True,
+            embedding=emb_bytes,
+            first_seen=now,
+            last_seen=now,
+        )
+        session.add(prod)
+        session.flush()
+    else:
+        prod = existing
+        prod.title = clean_title[:500]
+        if clean_brand:
+            prod.brand = clean_brand
+        prod.category = clean_cat
+        if clean_notes:
+            prod.description = clean_notes
+        prod.image_url = image_url
+        prod.embedding = emb_bytes
+        if parsed_price is not None:
+            prod.current_price = parsed_price
+            if prod.rrp is None or parsed_price > prod.rrp:
+                prod.rrp = parsed_price
+        prod.last_seen = now
+        session.flush()
+
+    if parsed_price is not None:
+        session.add(
+            PriceHistory(
+                product_id=prod.id,
+                price=parsed_price,
+                rrp=prod.rrp,
+                in_stock=True,
+                scraped_at=now,
+            )
+        )
+        session.flush()
+
+    score_product(
+        prod,
+        session=session,
+        profile=cfg.profile,
+        discounts_cfg=cfg.discounts,
+        sources_cfg=cfg.sources,
+        persist=True,
+    )
+    target_reason = f"target_price:{parsed_target:.2f}" if parsed_target is not None else None
+    weights = record_feedback(
+        session,
+        prod.id,
+        FeedbackAction.SAVE,
+        reason=target_reason,
+        profile=cfg.profile,
+        discounts_cfg=cfg.discounts,
+        sources_cfg=cfg.sources,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+        vision_engine=vis,
+    )
+    score_product(
+        prod,
+        session=session,
+        profile=cfg.profile,
+        discounts_cfg=cfg.discounts,
+        sources_cfg=cfg.sources,
+        weights=weights,
+        persist=True,
+    )
+    session.commit()
+
+    ctx = _wishlist_context(
+        session,
+        cfg,
+        weights,
+        wishlist_message=f"Added '{prod.title}' photo to My Wishlist and scored G/D.",
+        oob_wishlist_count=True,
+        oob_weights=True,
+    )
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/wishlist_items.html",
+        context=ctx,
     )
 
 
@@ -1884,6 +2430,12 @@ def _profile_context(
     return {
         **_nav_context("profile", weights, cfg),
         "cfg": cfg,
+        "brand_affinities": cfg.profile.brand_affinities,
+        "affinity_sentiments": [
+            ("love", "Love (+12 G)"),
+            ("like", "Like (+6 G)"),
+            ("dislike", "Dislike (-10 G)"),
+        ],
         "profile_yaml": _read_yaml_text(config_dir / "profile.yaml"),
         "sources_yaml": _read_yaml_text(config_dir / "sources.yaml"),
         "discounts_yaml": _read_yaml_text(config_dir / "discounts.yaml"),
@@ -1944,9 +2496,9 @@ def update_profile_config(
             if not isinstance(raw, dict):
                 raise ValueError("profile.yaml must be a top-level YAML mapping")
             validated = ProfileConfig.model_validate(raw)
-            written = _write_yaml_text(path, validated.model_dump(mode="json"))
+            written = _write_yaml_text(path, validated.model_dump(mode="json", exclude_none=True))
         else:
-            current = load_all_configs(config_dir).profile.model_dump(mode="json")
+            current = load_all_configs(config_dir).profile.model_dump(mode="json", exclude_none=True)
             if name is not None:
                 current["user"]["name"] = name.strip() or current["user"]["name"]
             if height_cm is not None:
@@ -1960,7 +2512,7 @@ def update_profile_config(
             if soft_flag_keywords is not None:
                 current["style_preferences"]["soft_flag_keywords"] = _split_csv(soft_flag_keywords)
             validated = ProfileConfig.model_validate(current)
-            written = _write_yaml_text(path, validated.model_dump(mode="json"))
+            written = _write_yaml_text(path, validated.model_dump(mode="json", exclude_none=True))
     except (yaml.YAMLError, ValidationError, ValueError, ConfigError) as exc:
         return _render_config_status(
             request, "profile", False, f"Validation failed: {exc}", status_code=422
@@ -1973,6 +2525,164 @@ def update_profile_config(
         "profile",
         True,
         "Saved config/profile.yaml and refreshed benchmark fit targets.",
+        yaml_text=written,
+    )
+
+
+def _render_brand_affinities_card(
+    request: Request,
+    profile: ProfileConfig,
+    *,
+    affinity_ok: bool = True,
+    affinity_message: Optional[str] = None,
+    affinity_error: Optional[str] = None,
+    yaml_text: Optional[str] = None,
+    status_code: int = 200,
+) -> HTMLResponse:
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/brand_affinities_card.html",
+        context={
+            "brand_affinities": profile.brand_affinities,
+            "affinity_sentiments": [
+                ("love", "Love (+12 G)"),
+                ("like", "Like (+6 G)"),
+                ("dislike", "Dislike (-10 G)"),
+            ],
+            "affinity_ok": affinity_ok,
+            "affinity_message": affinity_message,
+            "affinity_error": affinity_error,
+            "yaml_text": yaml_text,
+        },
+        status_code=status_code,
+    )
+
+
+@app.post("/api/config/brand-affinities/add", response_class=HTMLResponse)
+def add_brand_affinity_rule(
+    request: Request,
+    brand: str = Form(...),
+    sub_range: str = Form(""),
+    sentiment: str = Form("like"),
+    notes: str = Form(""),
+):
+    config_dir, _, _ = _get_paths(request)
+    path = config_dir / "profile.yaml"
+    current_prof = load_all_configs(config_dir).profile
+    try:
+        rule = BrandAffinity(
+            brand=brand,
+            sub_range=sub_range or None,
+            sentiment=sentiment.strip().lower(),  # type: ignore[arg-type]
+            notes=notes or None,
+        )
+        data = current_prof.model_dump(mode="json", exclude_none=True)
+        affinities = list(data.get("brand_affinities", []))
+        affinities.append(rule.model_dump(mode="json", exclude_none=True))
+        data["brand_affinities"] = affinities
+        validated = ProfileConfig.model_validate(data)
+        written = _write_yaml_text(path, validated.model_dump(mode="json", exclude_none=True))
+    except (ValidationError, ValueError, ConfigError) as exc:
+        return _render_brand_affinities_card(
+            request,
+            current_prof,
+            affinity_ok=False,
+            affinity_error=f"Validation failed: {exc}",
+            status_code=422,
+        )
+    label = f"{rule.brand} {rule.sub_range}".strip() if rule.sub_range else rule.brand
+    return _render_brand_affinities_card(
+        request,
+        validated,
+        affinity_ok=True,
+        affinity_message=f"Added brand affinity rule '{label}' ({rule.sentiment}).",
+        yaml_text=written,
+    )
+
+
+@app.post("/api/config/brand-affinities/{index}/update", response_class=HTMLResponse)
+def update_brand_affinity_rule(
+    request: Request,
+    index: int,
+    brand: str = Form(...),
+    sub_range: str = Form(""),
+    sentiment: str = Form("like"),
+    notes: str = Form(""),
+):
+    config_dir, _, _ = _get_paths(request)
+    path = config_dir / "profile.yaml"
+    current_prof = load_all_configs(config_dir).profile
+    if index < 0 or index >= len(current_prof.brand_affinities):
+        return _render_brand_affinities_card(
+            request,
+            current_prof,
+            affinity_ok=False,
+            affinity_error=f"Brand affinity rule index {index} not found.",
+            status_code=404,
+        )
+    try:
+        rule = BrandAffinity(
+            brand=brand,
+            sub_range=sub_range or None,
+            sentiment=sentiment.strip().lower(),  # type: ignore[arg-type]
+            notes=notes or None,
+        )
+        data = current_prof.model_dump(mode="json", exclude_none=True)
+        affinities = list(data.get("brand_affinities", []))
+        affinities[index] = rule.model_dump(mode="json", exclude_none=True)
+        data["brand_affinities"] = affinities
+        validated = ProfileConfig.model_validate(data)
+        written = _write_yaml_text(path, validated.model_dump(mode="json", exclude_none=True))
+    except (ValidationError, ValueError, ConfigError) as exc:
+        return _render_brand_affinities_card(
+            request,
+            current_prof,
+            affinity_ok=False,
+            affinity_error=f"Validation failed: {exc}",
+            status_code=422,
+        )
+    label = f"{rule.brand} {rule.sub_range}".strip() if rule.sub_range else rule.brand
+    return _render_brand_affinities_card(
+        request,
+        validated,
+        affinity_ok=True,
+        affinity_message=f"Updated brand affinity rule '{label}' ({rule.sentiment}).",
+        yaml_text=written,
+    )
+
+
+@app.post("/api/config/brand-affinities/{index}/delete", response_class=HTMLResponse)
+def delete_brand_affinity_rule(
+    request: Request,
+    index: int,
+):
+    config_dir, _, _ = _get_paths(request)
+    path = config_dir / "profile.yaml"
+    current_prof = load_all_configs(config_dir).profile
+    if index < 0 or index >= len(current_prof.brand_affinities):
+        return _render_brand_affinities_card(
+            request,
+            current_prof,
+            affinity_ok=False,
+            affinity_error=f"Brand affinity rule index {index} not found.",
+            status_code=404,
+        )
+    data = current_prof.model_dump(mode="json", exclude_none=True)
+    affinities = list(data.get("brand_affinities", []))
+    removed = affinities.pop(index)
+    data["brand_affinities"] = affinities
+    validated = ProfileConfig.model_validate(data)
+    written = _write_yaml_text(path, validated.model_dump(mode="json", exclude_none=True))
+    removed_label = (
+        f"{removed['brand']} {removed['sub_range']}".strip()
+        if removed.get("sub_range")
+        else removed["brand"]
+    )
+    return _render_brand_affinities_card(
+        request,
+        validated,
+        affinity_ok=True,
+        affinity_message=f"Deleted brand affinity rule '{removed_label}'.",
         yaml_text=written,
     )
 

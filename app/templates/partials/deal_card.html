@@ -54,6 +54,14 @@
           <div class="flex justify-between"><span>Style &amp; Collar</span><span class="tabular-nums">{{ card.subscores.style }}</span></div>
           <div class="flex justify-between"><span>Fabric &amp; Breathability</span><span class="tabular-nums">{{ card.subscores.fabric }}</span></div>
           <div class="flex justify-between"><span>Fit Tolerance</span><span class="tabular-nums">{{ card.subscores.fit }}</span></div>
+          {% if card.subscores.brand_affinity is defined and card.subscores.brand_affinity != 0 %}
+          <div class="flex justify-between border-t border-slate-700 pt-1">
+            <span>Brand Affinity</span>
+            <span class="tabular-nums {% if card.subscores.brand_affinity > 0 %}text-emerald-300{% else %}text-rose-300{% endif %}">
+              {{ "%+.0f"|format(card.subscores.brand_affinity) }}
+            </span>
+          </div>
+          {% endif %}
         </div>
       </div>
 
@@ -133,9 +141,13 @@
       {% if card.badges %}
       <div class="flex flex-wrap gap-1 pt-1">
         {% for badge in card.badges %}
-          {% if 'Warm' in badge or 'Check Thigh' in badge %}
+          {% if 'Disliked' in badge %}
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200">{{ badge }}</span>
+          {% elif 'Loved' in badge %}
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">{{ badge }}</span>
+          {% elif 'Warm' in badge or 'Check Thigh' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">{{ badge }}</span>
-          {% elif 'Breathable' in badge or 'Thigh-Friendly' in badge or '90-Day Low' in badge or 'Student' in badge %}
+          {% elif 'Liked' in badge or 'Breathable' in badge or 'Thigh-Friendly' in badge or '90-Day Low' in badge or 'Student' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">{{ badge }}</span>
           {% else %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-700 border border-slate-200">{{ badge }}</span>

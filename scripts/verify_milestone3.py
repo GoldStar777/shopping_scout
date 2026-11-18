@@ -210,7 +210,25 @@ def _():
             seeded = _seed_test_anchor_images(anchor_dir)
             assert len(seeded) == 3, f"expected 3 visual anchor test images, got {len(seeded)}"
 
-            anchors = embed_anchor_images(s, anchor_dir=anchor_dir, cache_path=cache_path, engine=vis)
+            prof_data = load_profile().model_dump()
+            if not any(
+                g["name"] == "Adidas Woven Mesh-Lined Tracksuit Bottoms"
+                for g in prof_data["benchmark_garments"]
+            ):
+                prof_data["benchmark_garments"].append(
+                    {
+                        "name": "Adidas Woven Mesh-Lined Tracksuit Bottoms",
+                        "category": "track_pants",
+                        "size_label": "M",
+                        "fit_feedback": "ideal",
+                        "visual_anchor": False,
+                    }
+                )
+            test_profile = ProfileConfig.model_validate(prof_data)
+
+            anchors = embed_anchor_images(
+                s, anchor_dir=anchor_dir, profile=test_profile, cache_path=cache_path, engine=vis
+            )
             assert len(anchors) == 3, f"expected 3 visual benchmark anchors, got {len(anchors)}"
 
             adidas_row = s.execute(
@@ -223,11 +241,15 @@ def _():
 
             # Second run must reuse EmbeddingCache without re-encoding
             calls_before = vis.encode_calls
-            anchors_2 = embed_anchor_images(s, anchor_dir=anchor_dir, cache_path=cache_path, engine=vis)
+            anchors_2 = embed_anchor_images(
+                s, anchor_dir=anchor_dir, profile=test_profile, cache_path=cache_path, engine=vis
+            )
             assert len(anchors_2) == 3
             assert vis.encode_calls == calls_before, "Anchor embeddings were unnecessarily re-encoded"
 
-            centroid = get_positive_taste_centroid(s, anchor_dir=anchor_dir, cache_path=cache_path, engine=vis)
+            centroid = get_positive_taste_centroid(
+                s, anchor_dir=anchor_dir, cache_path=cache_path, profile=test_profile, engine=vis
+            )
             assert centroid.shape == (EMBEDDING_DIM,)
             assert abs(float((centroid ** 2).sum() ** 0.5) - 1.0) < 1e-4
 

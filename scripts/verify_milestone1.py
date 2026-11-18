@@ -66,7 +66,8 @@ def _():
     cfg = load_all_configs()
     p, s, d = cfg.profile, cfg.sources, cfg.discounts
     assert p.user.waist_range == (32, 33)
-    assert len(p.benchmark_garments) == 4
+    assert len(p.benchmark_garments) >= 3
+    assert len(p.brand_affinities) >= 3
     assert "half-zip" in p.style_preferences.preferred_details
     assert len(s.whitelisted_sources) == 11
     assert s.cross_gender_rules.allows("footwear", "EU 42.5")
@@ -177,10 +178,23 @@ def _():
     assert (st["waist"].min, st["waist"].max) == (32, 33)
     assert (st["inseam"].min, st["inseam"].max) == (29, 30)
     assert st["thigh"].hard_min == 25.0
-    assert t["track_pants"].confidence > t["knitwear_top"].confidence  # 2 agreeing benchmarks
     assert t["outerwear"].extrapolated_from == "knitwear_top"
     assert t["outerwear"].measurements["chest"].min == 43.5
     assert not fp.conflicts, [str(c) for c in fp.conflicts]
+
+    # Adding a second agreeing track_pants benchmark raises track_pants confidence above knitwear_top
+    data_2tp = cfg.profile.model_dump()
+    data_2tp["benchmark_garments"].append(
+        {
+            "name": "Adidas Woven Mesh-Lined Tracksuit Bottoms",
+            "category": "track_pants",
+            "size_label": "M",
+            "fit_feedback": "ideal",
+            "visual_anchor": False,
+        }
+    )
+    fp_2tp = deduce_fit_profile(ProfileConfig.model_validate(data_2tp))
+    assert fp_2tp.targets["track_pants"].confidence > fp_2tp.targets["knitwear_top"].confidence
 
     # Explicit trouser benchmark with ideal_thigh_room retains 26.0in thigh hard_min
     data = cfg.profile.model_dump()

@@ -77,9 +77,53 @@
           {% endfor %}
         </div>
         {% endif %}
-        {% if wi.notes %}
-        <p class="text-[11px] text-slate-500 italic">{{ wi.notes }}</p>
-        {% endif %}
+
+        <!-- Interactive 1-5 Love Rating & Editable User Notes -->
+        {% set current_rating = wi.rating or 4 %}
+        <div class="pt-2 border-t border-slate-100 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-0.5" role="group" aria-label="Love rating for {{ wi.name }}">
+              {% for star in [1, 2, 3, 4, 5] %}
+              <button
+                type="button"
+                hx-post="/api/wardrobe/{{ wi.id }}/rating"
+                hx-vals='{"rating": "{{ star }}"}'
+                hx-target="#wardrobe-items-section"
+                hx-swap="innerHTML"
+                title="Rate {{ star }}/5 ({{ rating_weights[star] }}× taste weight)"
+                class="text-base leading-none px-0.5 cursor-pointer transition {% if star <= current_rating %}text-amber-400 hover:text-amber-500{% else %}text-slate-300 hover:text-amber-300{% endif %}"
+              >★</button>
+              {% endfor %}
+            </div>
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-medium tabular-nums {% if current_rating == 1 %}bg-slate-100 text-slate-500 border border-slate-200{% elif current_rating == 5 %}bg-amber-50 text-amber-800 border border-amber-200{% else %}bg-indigo-50 text-indigo-700 border border-indigo-200{% endif %}">
+              {% if current_rating == 1 %}
+                1/5 · Excluded (0×)
+              {% else %}
+                {{ current_rating }}/5 · {{ rating_weights[current_rating] }}×
+              {% endif %}
+            </span>
+          </div>
+
+          <form
+            hx-post="/api/wardrobe/{{ wi.id }}/notes"
+            hx-target="#wardrobe-items-section"
+            hx-swap="innerHTML"
+            class="flex items-start gap-1.5"
+          >
+            <textarea
+              name="user_notes"
+              rows="2"
+              placeholder="Add fit, fabric, or styling notes..."
+              class="flex-1 px-2 py-1 rounded-lg border border-slate-200 bg-slate-50/60 text-[11px] text-slate-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
+            >{{ wi.user_notes if wi.user_notes is not none else (wi.notes or '') }}</textarea>
+            <button
+              type="submit"
+              class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-medium cursor-pointer shrink-0"
+            >
+              Save
+            </button>
+          </form>
+        </div>
       </div>
 
       <div class="px-4 py-2.5 bg-slate-50/80 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">

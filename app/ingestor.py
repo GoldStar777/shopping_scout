@@ -692,7 +692,12 @@ def _map_generic_item(item: dict, source: Source, base: str) -> Optional[Scraped
     )
 
 
-def _map_jsonld(prod: dict, source: Source, base: str) -> Optional[ScrapedProduct]:
+def _map_jsonld(
+    prod: dict,
+    source: Source,
+    base: str,
+    fallback_url: Optional[str] = None,
+) -> Optional[ScrapedProduct]:
     offers = prod.get("offers")
     if isinstance(offers, list):
         offers = offers[0] if offers else {}
@@ -702,7 +707,7 @@ def _map_jsonld(prod: dict, source: Source, base: str) -> Optional[ScrapedProduc
     if price is not None and (rrp is None or rrp < price):
         rrp = price
     title = prod.get("name")
-    url = prod.get("url") or offers.get("url")
+    url = prod.get("url") or offers.get("url") or fallback_url
     if not title or not url:
         return None
     desc = prod.get("description") or ""
@@ -715,7 +720,7 @@ def _map_jsonld(prod: dict, source: Source, base: str) -> Optional[ScrapedProduc
     if isinstance(img, list):
         img = img[0] if img else None
     if isinstance(img, dict):
-        img = img.get("url")
+        img = img.get("url") or img.get("contentUrl")
     avail = str(offers.get("availability", "InStock"))
     return ScrapedProduct(
         title=html_lib.unescape(str(title))[:500],
@@ -1134,6 +1139,186 @@ def get_90_day_lows(session: Session, days: int = 90) -> dict[int, float]:
         .group_by(PriceHistory.product_id)
     ).all()
     return {pid: low for pid, low in rows}
+
+
+def _extract_single_product_from_html(
+    html: str,
+    source: Source,
+    page_url: str,
+) -> Optional[ScrapedProduct]:
+    """Extract metadata for a single product detail page (JSON-LD -> listing -> OpenGraph)."""
+    soup = BeautifulSoup(html, "html.parser")
+    canon = canonical_url(page_url)
+    detail_fabric = extract_detail_fabric(html)
+
+    # 1) Single-product JSON-LD (often omits top-level 'url')
+    for typ, data in _iter_json_blobs(soup):
+        if typ != "application/ld+json":
+            continue
+        for prod in _jsonld_products(data):
+            mapped = _map_jsonld(prod, source, page_url, fallback_url=page_url)
+            if mapped:
+                if not mapped.fabric and detail_fabric:
+                    mapped.fabric = detail_fabric
+                return mapped
+
+    # 2) Generic extractor (Shopify/Next/JSON-LD/HTML cards)
+    extracted = extract_products_from_html(html, source, page_url)
+    if extracted:
+        exact = next((p for p in extracted if p.url == canon), None)
+        chosen = exact or extracted[0]
+        if not chosen.fabric and detail_fabric:
+            chosen.fabric = detail_fabric
+        return chosen
+
+    # 3) OpenGraph / meta tag fallback
+    def _meta(prop: str, attr: str = "property") -> Optional[str]:
+        el = soup.find("meta", attrs={attr: prop})
+        val = el.get("content") if el else None
+        return str(val).strip() if val and str(val).strip() else None
+
+    raw_title = (
+        _meta("og:title")
+        or _meta("twitter:title", "name")
+        or (soup.title.get_text(" ", strip=True) if soup.title else None)
+    )
+    if not raw_title:
+        return None
+
+    img_raw = (
+        _meta("og:image")
+        or _meta("og:image:secure_url")
+        or _meta("twitter:image", "name")
+    )
+    img_url = _abs_url(img_raw, page_url) if img_raw else None
+    desc = _meta("og:description") or _meta("description", "name")
+    brand = _meta("product:brand") or _meta("og:brand") or default_brand(source)
+
+    meta_price = _to_price(_meta("product:price:amount") or _meta("og:price:amount"))
+    text = soup.get_text(" ")
+    text_prices = [float(m.group(1).replace(",", "")) for m in _PRICE_RE.finditer(text)]
+    current_price = meta_price if meta_price is not None else (min(text_prices) if text_prices else None)
+    rrp = max(text_prices) if text_prices else current_price
+    if current_price is not None and (rrp is None or rrp < current_price):
+        rrp = current_price
+
+    return ScrapedProduct(
+        title=html_lib.unescape(raw_title)[:500],
+        url=canon,
+        source_name=source.name,
+        brand=brand[:120] if brand else default_brand(source),
+        image_url=img_url,
+        current_price=current_price,
+        rrp=rrp,
+        fabric=detail_fabric or extract_fabric(desc, text[:5000]),
+        category=classify_category(raw_title),
+        gender=detect_gender(None, raw_title, page_url),
+        description=_html_to_text(desc)[:4000] if desc else None,
+    )
+
+
+async def ingest_single_product_url(
+    url: str,
+    sources_cfg: Optional[SourcesConfig] = None,
+    *,
+    allow_crawl4ai: bool = True,
+) -> Optional[ScrapedProduct]:
+    """Fetch & parse metadata/image for a single product URL via Shopify JSON, httpx, or Crawl4AI."""
+    cfg = sources_cfg or load_sources()
+    if is_blocked_domain(url, cfg.blocked_domains):
+        raise SourceBlocked(f"{domain_of(url)} is in blocked_domains")
+
+    dom = domain_of(url)
+    source = next(
+        (
+            s
+            for s in cfg.whitelisted_sources
+            if s.domain == dom or dom.endswith("." + s.domain) or s.domain.endswith("." + dom)
+        ),
+        None,
+    ) or Source(
+        name=dom or "External URL",
+        url=f"https://{dom or 'example.com'}",
+        type="crawl4ai",
+        tier="high_street",
+    )
+
+    parsed = urlparse(url)
+    connect_or_block_error = False
+    partial_product: Optional[ScrapedProduct] = None
+
+    # 1) Shopify single-product JSON endpoint (/products/<handle>.json)
+    m_shopify = re.search(r"(/products/[^/?#]+)", parsed.path)
+    if m_shopify:
+        json_url = urlunparse(
+            (parsed.scheme or "https", parsed.netloc, m_shopify.group(1) + ".json", "", "", "")
+        )
+        try:
+            async with httpx.AsyncClient(
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                timeout=6.0,
+                follow_redirects=True,
+            ) as client:
+                r = await client.get(json_url)
+            if r.status_code == 200:
+                payload = r.json()
+                if isinstance(payload, dict) and isinstance(payload.get("product"), dict):
+                    items = parse_shopify_products({"products": [payload["product"]]}, source)
+                    if items:
+                        return items[0]
+        except (httpx.HTTPError, ValueError):
+            pass
+
+    # 2) Direct HTML fetch via httpx
+    try:
+        async with httpx.AsyncClient(
+            headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
+            timeout=6.0,
+            follow_redirects=True,
+        ) as client:
+            resp = await client.get(url)
+        if resp.text:
+            _check_block(resp.status_code, resp.text, None)
+            if resp.status_code < 400:
+                partial_product = _extract_single_product_from_html(resp.text, source, url)
+                if partial_product and partial_product.title and (
+                    partial_product.image_url or partial_product.current_price is not None
+                ):
+                    return partial_product
+        elif resp.status_code in (401, 403, 429):
+            connect_or_block_error = True
+    except SourceBlocked:
+        connect_or_block_error = True
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        connect_or_block_error = True
+    except httpx.HTTPError:
+        pass
+
+    # 3) Crawl4AI headless browser fallback for JS-rendered storefronts
+    if allow_crawl4ai and not connect_or_block_error:
+        try:
+            from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
+
+            async with AsyncWebCrawler(config=BrowserConfig(headless=True, verbose=False)) as crawler:
+                res = await crawler.arun(
+                    url,
+                    config=CrawlerRunConfig(
+                        cache_mode=CacheMode.BYPASS,
+                        page_timeout=15000,
+                        delay_before_return_html=1.5,
+                        verbose=False,
+                    ),
+                )
+            html = res.html or ""
+            _check_block(res.status_code, html, None if res.success else res.error_message)
+            if res.success and html:
+                crawled = _extract_single_product_from_html(html, source, url)
+                if crawled is not None:
+                    return crawled
+        except (SourceBlocked, Exception) as exc:
+            log.debug("Single-URL Crawl4AI fallback failed for %s: %s", url, exc)
+
+    return partial_product
 
 
 async def run_ingestion(names: Optional[Iterable[str]] = None, **kwargs) -> list[IngestResult]:

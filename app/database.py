@@ -77,6 +77,8 @@ class WardrobeItem(Base):
     embedding: Mapped[Optional[bytes]] = mapped_column(LargeBinary)  # float32 vector bytes
     measurements: Mapped[Optional[dict]] = mapped_column(JSON)  # deduced/measured inches
     notes: Mapped[Optional[str]] = mapped_column(Text)
+    rating: Mapped[int] = mapped_column(Integer, default=4, nullable=False)
+    user_notes: Mapped[Optional[str]] = mapped_column(Text)
     product_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("products.id", ondelete="SET NULL")
     )
@@ -206,14 +208,26 @@ def get_engine(db_path: Path | str | None = None, echo: bool = False) -> Engine:
 
 def _ensure_wardrobe_columns(engine: Engine) -> None:
     cols = {c["name"] for c in inspect(engine).get_columns("wardrobe_items")}
+    statements: list[str] = []
     if "use_as_visual_anchor" not in cols:
+        statements.append(
+            "ALTER TABLE wardrobe_items "
+            "ADD COLUMN use_as_visual_anchor BOOLEAN NOT NULL DEFAULT 1"
+        )
+    if "rating" not in cols:
+        statements.append(
+            "ALTER TABLE wardrobe_items "
+            "ADD COLUMN rating INTEGER NOT NULL DEFAULT 4"
+        )
+    if "user_notes" not in cols:
+        statements.append(
+            "ALTER TABLE wardrobe_items "
+            "ADD COLUMN user_notes TEXT"
+        )
+    if statements:
         with engine.begin() as conn:
-            conn.execute(
-                text(
-                    "ALTER TABLE wardrobe_items "
-                    "ADD COLUMN use_as_visual_anchor BOOLEAN NOT NULL DEFAULT 1"
-                )
-            )
+            for stmt in statements:
+                conn.execute(text(stmt))
 
 
 def init_db(db_path: Path | str | None = None) -> Engine:
