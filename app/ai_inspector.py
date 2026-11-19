@@ -14,21 +14,27 @@ Privacy rule (AGENT_RULES.md §3):
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import logging
 import os
+import platform
 import re
 import sqlite3
+import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 import numpy as np
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, model_validator
@@ -52,6 +58,7 @@ from app.ingestor import (
     classify_category,
     default_brand,
     domain_of,
+    extract_detail_fabric,
     extract_fabric,
     is_blocked_domain,
     parse_shopify_products,
@@ -93,7 +100,17 @@ GEMINI_IMAGE_MAX_EDGE_PX: int = 1024
 GEMINI_IMAGE_JPEG_QUALITY: int = 85
 GEMINI_MODEL_CACHE_PATH: Path = PROJECT_ROOT / "data" / ".gemini_model_cache.json"
 GEMINI_MODEL_CACHE_TTL_SECONDS: int = 24 * 60 * 60
+GEMINI_RATE_LIMIT_COOLDOWN_SECONDS: int = 5 * 60
 INSPECTOR_CACHE_PATH: Path = PROJECT_ROOT / "data" / "inspector_cache.sqlite"
+DEFAULT_LOCAL_VLM_MODEL: str = "mlx-community/Qwen2.5-VL-3B-Instruct-4bit"
+LOCAL_VLM_MODEL: str = (
+    os.environ.get("LOCAL_VLM_MODEL", "").strip() or DEFAULT_LOCAL_VLM_MODEL
+)
+LOCAL_VLM_AUTO_DOWNLOAD: bool = (
+    os.environ.get("LOCAL_VLM_AUTO_DOWNLOAD", "1").strip().lower()
+    not in ("0", "false", "no")
+)
+DUCKDUCKGO_HTML_URL: str = "https://html.duckduckgo.com/html/"
 NO_API_KEY_MESSAGE = "No GEMINI_API_KEY found in .env — used local classifier"
 
 VALID_INSPECTOR_CATEGORIES: tuple[str, ...] = (
@@ -504,6 +521,28 @@ class _GeminiSizeGuideSchema(BaseModel):
     notes: str = ""
 
 
+def compute_engine_badge(
+    source: str,
+    *,
+    cached: bool = False,
+    model_used: Optional[str] = None,
+) -> str:
+    """Return a concise UI badge identifying which tier answered inspection."""
+    if cached:
+        return "⚡ Cached"
+    if source == "gemini":
+        return "☁️ Gemini Flash (Free Tier)"
+    if source == "local_vlm":
+        short_name = "Qwen2.5-VL-3B"
+        if model_used:
+            tail = model_used.strip().rsplit("/", 1)[-1]
+            cleaned = re.sub(r"(?i)(?:-instruct)?-\d+bit$", "", tail).strip()
+            if cleaned and "qwen2.5-vl-3b" not in cleaned.lower():
+                short_name = cleaned
+        return f"🖥️ Local M3 VLM ({short_name})"
+    return "🧭 Local FashionSigLIP"
+
+
 class GarmentInspectionResult(BaseModel):
     """Normalized garment inspection output returned to routes and callers."""
 
@@ -528,8 +567,14 @@ class GarmentInspectionResult(BaseModel):
     grounded: bool = False
     cached: bool = False
     size_guide: Optional[BrandSizeGuide] = None
-    source: Literal["gemini", "local_fallback"] = "local_fallback"
+    source: Literal["gemini", "local_vlm", "local_fallback"] = "local_fallback"
     model_used: Optional[str] = None
+
+    @property
+    def engine_badge(self) -> str:
+        return compute_engine_badge(
+            self.source, cached=self.cached, model_used=self.model_used
+        )
 
     @model_validator(mode="after")
     def _populate_derived_fields(self) -> "GarmentInspectionResult":
@@ -568,7 +613,9 @@ class GarmentInspectionResult(BaseModel):
         return self
 
     def to_api_dict(self) -> dict[str, Any]:
-        return self.model_dump(mode="json")
+        data = self.model_dump(mode="json")
+        data["engine_badge"] = self.engine_badge
+        return data
 
 
 # ---------------------------------------------------------------------------
@@ -879,6 +926,17 @@ class InspectorCache:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS web_lookup_cache (
+                        brand_norm TEXT NOT NULL,
+                        title_norm TEXT NOT NULL,
+                        lookup_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (brand_norm, title_norm)
+                    )
+                    """
+                )
                 conn.commit()
             finally:
                 conn.close()
@@ -900,13 +958,13 @@ class InspectorCache:
             return None
         try:
             res = GarmentInspectionResult.model_validate_json(row[0])
-            return res if res.source == "gemini" else None
+            return res if res.source in ("gemini", "local_vlm") else None
         except Exception:
             return None
 
     def set_image_result(self, image_sha256: str, result: GarmentInspectionResult) -> None:
         key = (image_sha256 or "").strip().lower()
-        if not key or result.source != "gemini":
+        if not key or result.source not in ("gemini", "local_vlm"):
             return
         payload_json = result.model_copy(update={"cached": False}).model_dump_json()
         now = _utc_iso_now()
@@ -950,7 +1008,7 @@ class InspectorCache:
             return None
         try:
             res = GarmentInspectionResult.model_validate_json(row[0])
-            return res if res.source == "gemini" else None
+            return res if (res.source in ("gemini", "local_vlm") or res.grounded) else None
         except Exception:
             return None
 
@@ -958,7 +1016,9 @@ class InspectorCache:
         self, brand: str, title: str, result: GarmentInspectionResult
     ) -> None:
         b_norm, t_norm = _normalize_enrichment_key(brand, title)
-        if (not b_norm and not t_norm) or result.source != "gemini":
+        if (not b_norm and not t_norm) or (
+            result.source not in ("gemini", "local_vlm") and not result.grounded
+        ):
             return
         payload_json = result.model_copy(update={"cached": False}).model_dump_json()
         now = _utc_iso_now()
@@ -977,6 +1037,52 @@ class InspectorCache:
                         updated_at = excluded.updated_at
                     """,
                     (b_norm, t_norm, payload_json, result.source, result.model_used, now),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def get_web_lookup(self, brand: str, title: str) -> Optional[dict[str, Any]]:
+        b_norm, t_norm = _normalize_enrichment_key(brand, title)
+        if not b_norm and not t_norm:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT lookup_json FROM web_lookup_cache "
+                    "WHERE brand_norm = ? AND title_norm = ?",
+                    (b_norm, t_norm),
+                ).fetchone()
+            finally:
+                conn.close()
+        if not row or not row[0]:
+            return None
+        try:
+            data = json.loads(row[0])
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def set_web_lookup(self, brand: str, title: str, data: dict[str, Any]) -> None:
+        b_norm, t_norm = _normalize_enrichment_key(brand, title)
+        if (not b_norm and not t_norm) or not isinstance(data, dict):
+            return
+        payload_json = json.dumps(data, ensure_ascii=False)
+        now = _utc_iso_now()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO web_lookup_cache (
+                        brand_norm, title_norm, lookup_json, updated_at
+                    ) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(brand_norm, title_norm) DO UPDATE SET
+                        lookup_json = excluded.lookup_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (b_norm, t_norm, payload_json, now),
                 )
                 conn.commit()
             finally:
@@ -1044,24 +1150,22 @@ def reset_inspector_cache(*, cache_path: Optional[Path] = None) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Gemini Structured Extraction
+# Pure Vision Structured Extraction Prompt (Zero-Billing / Offline Safe)
 # ---------------------------------------------------------------------------
 _IMAGE_PROMPT = (
     "You are a menswear & apparel garment cataloguing specialist. "
-    "Analyze ONLY the garment visible in this single photo (and the filename hint if provided), "
-    "and IN THIS SAME SINGLE PASS verify the exact official product details online using Google Search when confident.\n"
+    "Analyze ONLY the garment visible in this single photo (and the filename hint if provided).\n"
     "Return structured JSON with:\n"
     "- title: concise item name (e.g. 'Navy Merino Half-Zip Jumper').\n"
     "- brand: manufacturer brand if visible or strongly identifiable (e.g. 'M&S', 'Crew Clothing', 'Lyle & Scott', 'Hollister', 'Castore', 'Next', 'Uniqlo', 'Reiss'), else empty string.\n"
     "- sub_range: specific sub-range/collection if applicable (e.g. 'Autograph', 'GoodMove', 'Self', 'AIRism'), else null.\n"
     "- category: map strictly to one of: knitwear_top, smart_trousers, track_pants, footwear, outerwear, shirts, jeans, shorts, hoodie_sweatshirt, accessories.\n"
     "- estimated_size: read any visible neck/waist/collar/shoe size tag accurately (high confidence 80-98); if no size tag is visibly readable, return an empty string '' with size_confidence 0 (NEVER guess '32x30' or another size).\n"
-    "- fabric_composition: when brand_confidence >= 55 and title_confidence >= 55, verify the official fabric composition via Google Search (e.g. '80% Cotton, 20% Recycled Polyester'); otherwise identify likely fabric or weave visually (e.g. 'brushed cotton-blend fleece', 'extra-fine merino', 'quilted nylon', 'woven polyester', 'heavy cotton pique').\n"
+    "- fabric_composition: likely fabric composition or weave identified visually or from standard garment knowledge for the visible garment (e.g. '80% Cotton, 20% Recycled Polyester', '100% Extra-Fine Merino Wool', 'brushed cotton-blend fleece', 'quilted nylon', 'heavy cotton pique').\n"
     "- fabric_summary: concise fabric composition & weave summary (e.g. '100% Extra-Fine Merino Wool — fine-gauge knit').\n"
     "- description: 1 concise sentence describing fabric feel/weight, collar/silhouette, and colour.\n"
-    "- matched_url: exact verified product URL found via Google Search when brand_confidence >= 55 and title_confidence >= 55, else null (skip search when unsure).\n"
     "- title_confidence, brand_confidence, category_confidence, size_confidence, fabric_confidence: integers 0-100 reflecting true certainty.\n"
-    "- reasoning_notes: brief 1-2 sentence explanation of visual cues and any Google Search verification used."
+    "- reasoning_notes: brief 1-2 sentence explanation of visual cues (logos, weave, silhouette, visible care/size labels)."
 )
 
 
@@ -1530,71 +1634,57 @@ def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
     return chain
 
 
-def _is_tools_json_conflict_error(exc: Exception) -> bool:
-    for err in _iter_exception_chain(exc):
-        low = str(err).lower()
-        mentions_json = any(
-            tok in low
-            for tok in (
-                "response_mime_type",
-                "response mime type",
-                "response_schema",
-                "response schema",
-                "application/json",
-                "structured output",
-                "controlled generation",
-                "json mode",
-            )
-        )
-        mentions_tool = any(
-            tok in low for tok in ("tool", "google_search", "search", "grounding", "function")
-        )
-        if mentions_json and mentions_tool:
-            return True
-    return False
+_GEMINI_COOLDOWN_LOCK = threading.Lock()
+_GEMINI_COOLDOWN_UNTIL: float = 0.0
 
 
-def _is_grounding_unsupported_error(exc: Exception) -> bool:
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` (or its cause chain) indicates HTTP 429 / RESOURCE_EXHAUSTED."""
     for err in _iter_exception_chain(exc):
         code = getattr(err, "code", None)
         status_code = getattr(err, "status_code", None)
         resp_code = getattr(getattr(err, "response", None), "status_code", None)
+        if code == 429 or status_code == 429 or resp_code == 429:
+            return True
         status = str(getattr(err, "status", "") or "").upper()
-        low = str(err).lower()
-        mentions_search = any(
-            tok in low
-            for tok in (
-                "google_search",
-                "google search",
-                "grounding",
-                "search_retrieval",
-                "search retrieval",
-                "tools",
-                "tool use",
-            )
-        )
-        is_unsupported_msg = any(
-            tok in low
-            for tok in (
-                "unsupported",
-                "not supported",
-                "not enabled",
-                "not available",
-                "cannot use",
-                "invalid",
-                "unknown field",
-                "unimplemented",
-            )
-        )
-        is_client_reject = (
-            code in (400, 501)
-            or status_code in (400, 501)
-            or resp_code in (400, 501)
-            or status in ("INVALID_ARGUMENT", "UNIMPLEMENTED", "FAILED_PRECONDITION")
-        )
-        if mentions_search and (is_unsupported_msg or is_client_reject):
+        if status == "RESOURCE_EXHAUSTED":
+            return True
+        text = str(err)
+        if re.search(r"\b429\b", text):
+            return True
+        upper = text.upper()
+        if any(tok in upper for tok in ("RESOURCE_EXHAUSTED", "TOO MANY REQUESTS", "RATE LIMIT", "QUOTA EXCEEDED")):
             return True
     return False
+
+
+def record_gemini_cooldown(
+    duration_seconds: float = GEMINI_RATE_LIMIT_COOLDOWN_SECONDS,
+) -> float:
+    """Pause Tier-2 Gemini calls for ``duration_seconds`` (default 5 minutes) after a 429 block."""
+    global _GEMINI_COOLDOWN_UNTIL
+    until = time.monotonic() + max(0.0, float(duration_seconds))
+    with _GEMINI_COOLDOWN_LOCK:
+        _GEMINI_COOLDOWN_UNTIL = max(_GEMINI_COOLDOWN_UNTIL, until)
+        return max(0.0, _GEMINI_COOLDOWN_UNTIL - time.monotonic())
+
+
+def gemini_cooldown_remaining() -> float:
+    """Return seconds remaining in the current Tier-2 Gemini 429 cooldown window."""
+    with _GEMINI_COOLDOWN_LOCK:
+        return max(0.0, _GEMINI_COOLDOWN_UNTIL - time.monotonic())
+
+
+def is_gemini_in_cooldown() -> bool:
+    """Return True when Gemini calls should currently skip straight to Tier 3 local VLM."""
+    return gemini_cooldown_remaining() > 0.0
+
+
+def reset_gemini_cooldown() -> None:
+    """Clear any active Tier-2 Gemini 429 cooldown timer (primarily for isolated tests)."""
+    global _GEMINI_COOLDOWN_UNTIL
+    with _GEMINI_COOLDOWN_LOCK:
+        _GEMINI_COOLDOWN_UNTIL = 0.0
 
 
 def _invoke_with_failover(
@@ -1747,7 +1837,10 @@ def _call_gemini(
     *,
     api_key: str,
     client: Any = None,
+    preferred_model: Optional[str] = None,
+    response_schema: Any = _GeminiExtractionSchema,
 ) -> tuple[dict[str, Any], str]:
+    """Call pure Gemini Flash structured JSON (zero paid grounding tools)."""
     from google import genai
     from google.genai import types
 
@@ -1763,10 +1856,15 @@ def _call_gemini(
     try:
         config = types.GenerateContentConfig(
             response_mime_type="application/json",
-            response_schema=_GeminiExtractionSchema,
+            response_schema=response_schema,
             temperature=0.2,
         )
-        response, used_model = _invoke_with_failover(active_client, contents, config)
+        response, used_model = _invoke_with_failover(
+            active_client,
+            contents,
+            config,
+            primary_model=preferred_model,
+        )
         return _extract_response_payload(response), used_model
     finally:
         if local_client is not None and hasattr(local_client, "close"):
@@ -1781,116 +1879,22 @@ def _call_gemini_structured(
     *,
     api_key: str,
     client: Any = None,
-) -> tuple[dict[str, Any], str]:
-    return _call_gemini(contents, api_key=api_key, client=client)
-
-
-def _call_gemini_grounded(
-    contents: list[Any],
-    *,
-    api_key: str,
-    client: Any = None,
     preferred_model: Optional[str] = None,
-    response_schema: Any = _GeminiEnrichmentSchema,
-) -> tuple[dict[str, Any], str, bool, Optional[str]]:
-    """Call Gemini with Google Search grounding, falling back cleanly to structured JSON."""
-    from google import genai
-    from google.genai import types
-
-    local_client = None
-    active_client = client
-    if active_client is None:
-        local_client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=GEMINI_HTTP_TIMEOUT_MS),
-        )
-        active_client = local_client
-
-    try:
-        search_tools = [{"google_search": {}}]
-        # Attempt 1: Google Search grounding + structured JSON schema
-        cfg_grounded_json = types.GenerateContentConfig(
-            tools=search_tools,
-            response_mime_type="application/json",
-            response_schema=response_schema,
-            temperature=0.2,
-        )
-        try:
-            resp, used_model = _invoke_with_failover(
-                active_client,
-                contents,
-                cfg_grounded_json,
-                primary_model=preferred_model,
-            )
-            payload = _extract_response_payload(resp)
-            ground_url = _extract_grounding_url(resp)
-            has_meta = _has_grounding_metadata(resp)
-            payload_url = _normalize_http_url(payload.get("matched_url"))
-            is_grounded = bool(has_meta or ground_url or payload_url or response_schema is not _GeminiExtractionSchema)
-            return payload, used_model, is_grounded, ground_url
-        except Exception as exc:
-            if _is_tools_json_conflict_error(exc) or isinstance(exc, ValueError):
-                # Attempt 2: Google Search grounding without response_mime_type/schema
-                cfg_grounded_text = types.GenerateContentConfig(
-                    tools=search_tools,
-                    temperature=0.2,
-                )
-                try:
-                    resp2, used_model2 = _invoke_with_failover(
-                        active_client,
-                        contents,
-                        cfg_grounded_text,
-                        primary_model=preferred_model,
-                    )
-                    payload2 = _extract_response_payload(resp2)
-                    ground_url2 = _extract_grounding_url(resp2)
-                    has_meta2 = _has_grounding_metadata(resp2)
-                    payload_url2 = _normalize_http_url(payload2.get("matched_url"))
-                    is_grounded2 = bool(has_meta2 or ground_url2 or payload_url2 or response_schema is not _GeminiExtractionSchema)
-                    return payload2, used_model2, is_grounded2, ground_url2
-                except Exception as exc2:
-                    if not (
-                        isinstance(exc2, ValueError)
-                        or _is_grounding_unsupported_error(exc2)
-                    ):
-                        raise
-                    log.debug(
-                        "Grounded plain-text lookup fell back to standard structured JSON: %s",
-                        exc2,
-                    )
-            elif _is_grounding_unsupported_error(exc):
-                log.debug(
-                    "Google Search grounding unsupported; falling back to structured JSON: %s",
-                    exc,
-                )
-            else:
-                raise
-
-        # Attempt 3: Standard structured JSON without Google Search grounding
-        cfg_standard = types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=response_schema,
-            temperature=0.2,
-        )
-        resp3, used_model3 = _invoke_with_failover(
-            active_client,
-            contents,
-            cfg_standard,
-            primary_model=preferred_model,
-        )
-        payload3 = _extract_response_payload(resp3)
-        return payload3, used_model3, False, None
-    finally:
-        if local_client is not None and hasattr(local_client, "close"):
-            try:
-                local_client.close()
-            except Exception:
-                pass
+    response_schema: Any = _GeminiExtractionSchema,
+) -> tuple[dict[str, Any], str]:
+    return _call_gemini(
+        contents,
+        api_key=api_key,
+        client=client,
+        preferred_model=preferred_model,
+        response_schema=response_schema,
+    )
 
 
-def _build_result_from_gemini_payload(
+def _build_result_from_payload(
     payload: dict[str, Any],
     *,
+    source: Literal["gemini", "local_vlm", "local_fallback"] = "gemini",
     price: Optional[float] = None,
     image_url: Optional[str] = None,
     matched_url: Optional[str] = None,
@@ -1899,7 +1903,19 @@ def _build_result_from_gemini_payload(
     size_guide: Optional[BrandSizeGuide] = None,
     model_used: Optional[str] = None,
 ) -> GarmentInspectionResult:
-    resolved_model = _normalize_model_name(model_used) or _resolve_primary_model()
+    if model_used is not None and str(model_used).strip():
+        resolved_model = (
+            _normalize_model_name(model_used)
+            if source == "gemini"
+            else str(model_used).strip()
+        )
+    elif source == "gemini":
+        resolved_model = _resolve_primary_model()
+    elif source == "local_vlm":
+        resolved_model = _resolve_local_vlm_model()
+    else:
+        resolved_model = None
+
     cat = normalize_inspector_category(str(payload.get("category") or ""))
     sub_range = payload.get("sub_range")
     if isinstance(sub_range, str):
@@ -1942,9 +1958,646 @@ def _build_result_from_gemini_payload(
         grounded=grounded,
         cached=cached,
         size_guide=size_guide,
-        source="gemini",
+        source=source,
         model_used=resolved_model,
     )
+
+
+def _build_result_from_gemini_payload(
+    payload: dict[str, Any],
+    *,
+    price: Optional[float] = None,
+    image_url: Optional[str] = None,
+    matched_url: Optional[str] = None,
+    grounded: bool = False,
+    cached: bool = False,
+    size_guide: Optional[BrandSizeGuide] = None,
+    model_used: Optional[str] = None,
+) -> GarmentInspectionResult:
+    return _build_result_from_payload(
+        payload,
+        source="gemini",
+        price=price,
+        image_url=image_url,
+        matched_url=matched_url,
+        grounded=grounded,
+        cached=cached,
+        size_guide=size_guide,
+        model_used=model_used,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Free Local Web Search & Scrape Helper (DuckDuckGo HTML + ingestor.py)
+# ---------------------------------------------------------------------------
+_SKIP_WEB_LOOKUP_DOMAINS: frozenset[str] = frozenset(
+    {
+        "duckduckgo.com",
+        "youtube.com",
+        "youtu.be",
+        "pinterest.com",
+        "pinterest.co.uk",
+        "tiktok.com",
+        "instagram.com",
+        "facebook.com",
+        "twitter.com",
+        "x.com",
+        "reddit.com",
+        "wikipedia.org",
+        "ebay.com",
+        "ebay.co.uk",
+        "vinted.co.uk",
+        "vinted.com",
+        "depop.com",
+        "poshmark.com",
+    }
+)
+
+_FABRIC_LINE_KEYWORDS: tuple[str, ...] = (
+    "cotton",
+    "wool",
+    "merino",
+    "cashmere",
+    "polyester",
+    "nylon",
+    "polyamide",
+    "elastane",
+    "spandex",
+    "lycra",
+    "viscose",
+    "modal",
+    "tencel",
+    "lyocell",
+    "linen",
+    "acrylic",
+    "fleece",
+    "twill",
+    "pique",
+    "poplin",
+    "oxford",
+    "corduroy",
+    "jersey",
+    "composition",
+    "material",
+    "fabric",
+    "lining",
+    "shell",
+    "outer:",
+)
+
+
+def _decode_ddg_href(href: Optional[str]) -> Optional[str]:
+    if not isinstance(href, str):
+        return None
+    raw = href.strip()
+    if not raw:
+        return None
+    if raw.startswith("//"):
+        raw = f"https:{raw}"
+    parsed = urlparse(raw)
+    if "duckduckgo.com" in parsed.netloc.lower():
+        if "y.js" in parsed.path.lower() or "ad_provider=" in parsed.query.lower():
+            return None
+        qs = parse_qs(parsed.query)
+        target_list = qs.get("uddg")
+        if target_list:
+            return _normalize_http_url(unquote(target_list[0]))
+        return None
+    return _normalize_http_url(raw)
+
+
+def _extract_fabric_excerpt(html_text: str, max_chars: int = 1600) -> str:
+    if not html_text:
+        return ""
+    soup = BeautifulSoup(html_text, "html.parser")
+    for tag in soup(["script", "style", "noscript", "svg", "nav", "footer"]):
+        tag.decompose()
+    raw_lines = [
+        re.sub(r"\s+", " ", line).strip()
+        for line in soup.get_text("\n").splitlines()
+    ]
+    selected: list[str] = []
+    seen: set[str] = set()
+    for line in raw_lines:
+        if len(line) < 4 or len(line) > 320:
+            continue
+        low = line.lower()
+        has_pct_fabric = bool(re.search(r"\b\d{1,3}\s*%\s*[a-z]{3,}", low))
+        if not has_pct_fabric and not any(kw in low for kw in _FABRIC_LINE_KEYWORDS):
+            continue
+        if low in seen:
+            continue
+        seen.add(low)
+        selected.append(line)
+        if sum(len(s) + 3 for s in selected) >= max_chars:
+            break
+    return " | ".join(selected)[:max_chars]
+
+
+def _make_lookup_source(url: str, cfg: SourcesConfig) -> Source:
+    dom = domain_of(url)
+    matched = next(
+        (
+            s
+            for s in cfg.whitelisted_sources
+            if s.domain == dom or dom.endswith("." + s.domain) or s.domain.endswith("." + dom)
+        ),
+        None,
+    )
+    if matched is not None:
+        return matched
+    return Source(
+        name=dom or "Web Search",
+        url=f"https://{dom or 'example.com'}",
+        type="crawl4ai",
+        tier="high_street",
+    )
+
+
+def _free_web_product_lookup(
+    brand: str,
+    title: str,
+    *,
+    category: Optional[str] = None,
+    sources_cfg: Optional[SourcesConfig] = None,
+    timeout: float = 5.0,
+    max_results: int = 3,
+    use_cache: bool = True,
+    cache_path: Optional[Path] = None,
+    http_client: Optional[httpx.Client] = None,
+) -> Optional[dict[str, Any]]:
+    """Zero-cost product lookup using DuckDuckGo HTML + app/ingestor.py extraction."""
+    clean_brand = (brand or "").strip()
+    clean_title = (title or "").strip()
+    if not clean_brand and not clean_title:
+        return None
+
+    if use_cache:
+        cached = InspectorCache(cache_path).get_web_lookup(clean_brand, clean_title)
+        if cached is not None:
+            return cached
+
+    cfg = sources_cfg or load_sources()
+    cat_hint = (
+        normalize_inspector_category(category).replace("_", " ")
+        if isinstance(category, str) and category.strip()
+        else ""
+    )
+    query_parts = [clean_brand, clean_title]
+    if cat_hint and cat_hint not in clean_title.lower():
+        query_parts.append(cat_hint)
+    query_parts.append("mens fabric composition")
+    query = " ".join(p for p in query_parts if p).strip()
+
+    own_client: Optional[httpx.Client] = None
+    active_http = http_client
+    if active_http is None:
+        own_client = httpx.Client(
+            headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
+            timeout=timeout,
+            follow_redirects=True,
+        )
+        active_http = own_client
+
+    try:
+        try:
+            ddg_resp = active_http.get(DUCKDUCKGO_HTML_URL, params={"q": query})
+        except httpx.HTTPError as exc:
+            log.debug("DuckDuckGo HTML search failed: %s", exc)
+            return None
+
+        if ddg_resp.status_code != 200 or not ddg_resp.text:
+            return None
+        ddg_low = ddg_resp.text.lower()
+        if any(tok in ddg_low for tok in ("anomaly.js", "g-recaptcha", "cf-turnstile")):
+            log.debug("DuckDuckGo returned challenge page; skipping web lookup cleanly")
+            return None
+
+        soup = BeautifulSoup(ddg_resp.text, "html.parser")
+        raw_hits: list[tuple[str, str, str]] = []
+        seen_urls: set[str] = set()
+
+        for res_div in soup.select(".result"):
+            cls_str = " ".join(res_div.get("class") or []).lower()
+            if "result--ad" in cls_str or "ad" in cls_str.split():
+                continue
+            link = res_div.select_one("a.result__a") or res_div.find("a", href=True)
+            if link is None:
+                continue
+            url = _decode_ddg_href(link.get("href"))
+            if not url or url in seen_urls:
+                continue
+            res_title = re.sub(r"\s+", " ", link.get_text(" ", strip=True))
+            snip_el = res_div.select_one(".result__snippet")
+            snippet = re.sub(r"\s+", " ", snip_el.get_text(" ", strip=True)) if snip_el else ""
+            seen_urls.add(url)
+            raw_hits.append((url, res_title, snippet))
+
+        if not raw_hits:
+            for link in soup.find_all("a", href=True):
+                href = str(link.get("href") or "")
+                if "uddg=" not in href:
+                    continue
+                url = _decode_ddg_href(href)
+                if not url or url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                raw_hits.append((url, re.sub(r"\s+", " ", link.get_text(" ", strip=True)), ""))
+
+        brand_tokens = [
+            tok for tok in re.split(r"[^a-z0-9]+", normalize_brand_key(clean_brand) or clean_brand.lower())
+            if len(tok) >= 3
+        ]
+        brand_compact = re.sub(r"[^a-z0-9]+", "", clean_brand.lower())
+        whitelisted_domains = {s.domain.lower() for s in cfg.whitelisted_sources}
+
+        filtered_hits: list[tuple[int, str, str, str]] = []
+        for idx, (url, r_title, snippet) in enumerate(raw_hits):
+            dom = domain_of(url).lower()
+            if not dom:
+                continue
+            if any(dom == sd or dom.endswith("." + sd) for sd in _SKIP_WEB_LOOKUP_DOMAINS):
+                continue
+            if is_blocked_domain(url, cfg.blocked_domains):
+                continue
+            rank = 0
+            dom_compact = re.sub(r"[^a-z0-9]+", "", dom)
+            if brand_compact and brand_compact in dom_compact:
+                rank += 10
+            elif brand_tokens and any(tok in dom_compact for tok in brand_tokens):
+                rank += 6
+            if any(dom == wd or dom.endswith("." + wd) for wd in whitelisted_domains):
+                rank += 4
+            if "/p/" in url or "/products/" in url:
+                rank += 2
+            filtered_hits.append((-rank, idx, url, r_title + (" — " + snippet if snippet else "")))
+
+        if not filtered_hits:
+            return None
+
+        filtered_hits.sort(key=lambda item: (item[0], item[1]))
+        candidates = filtered_hits[: max(1, int(max_results))]
+        snippets_list = [c[3][:350] for c in candidates if c[3]]
+
+        chosen_url: Optional[str] = candidates[0][2]
+        scraped_prod: Optional[ScrapedProduct] = None
+        page_fabric_detail: Optional[str] = None
+        page_excerpt: str = ""
+
+        for _neg_rank, _idx, cand_url, _hit_text in candidates:
+            source = _make_lookup_source(cand_url, cfg)
+            # Check Shopify JSON when using default live client
+            if http_client is None:
+                try:
+                    scraped_cand = _sync_scrape_product_url(cand_url, cfg, timeout=timeout)
+                except SourceBlocked:
+                    continue
+                if scraped_cand is not None:
+                    scraped_prod = scraped_cand
+                    chosen_url = cand_url
+                    if scraped_cand.fabric or scraped_cand.description:
+                        break
+                    continue
+
+            try:
+                page_resp = active_http.get(cand_url)
+            except httpx.HTTPError:
+                continue
+            if page_resp.status_code >= 400 or not page_resp.text:
+                continue
+            try:
+                _check_block(page_resp.status_code, page_resp.text, None)
+            except SourceBlocked:
+                continue
+
+            cand_prod = _extract_single_product_from_html(page_resp.text, source, cand_url)
+            cand_detail_fab = extract_detail_fabric(page_resp.text)
+            cand_excerpt = _extract_fabric_excerpt(page_resp.text)
+            if cand_prod is not None or cand_detail_fab or cand_excerpt:
+                chosen_url = cand_url
+                scraped_prod = cand_prod
+                page_fabric_detail = cand_detail_fab
+                page_excerpt = cand_excerpt
+                if (cand_prod and cand_prod.fabric) or cand_detail_fab:
+                    break
+
+        snippet_fabric = extract_fabric(" ".join(snippets_list))
+        resolved_fabric = (
+            (scraped_prod.fabric if scraped_prod else None)
+            or page_fabric_detail
+            or snippet_fabric
+        )
+        out_data: dict[str, Any] = {
+            "query": query,
+            "matched_url": _normalize_http_url((scraped_prod.url if scraped_prod else None) or chosen_url),
+            "scraped_title": scraped_prod.title if scraped_prod else None,
+            "scraped_brand": scraped_prod.brand if scraped_prod else None,
+            "fabric": resolved_fabric,
+            "description": scraped_prod.description if scraped_prod else None,
+            "price": scraped_prod.current_price if scraped_prod else None,
+            "image_url": scraped_prod.image_url if scraped_prod else None,
+            "category": scraped_prod.category if scraped_prod else None,
+            "snippets": snippets_list[:3],
+            "page_excerpt": page_excerpt,
+        }
+        has_signal = bool(
+            out_data["matched_url"]
+            and (out_data["fabric"] or out_data["description"] or out_data["page_excerpt"] or out_data["snippets"])
+        )
+        if not has_signal:
+            return None
+        if use_cache:
+            InspectorCache(cache_path).set_web_lookup(clean_brand, clean_title, out_data)
+        return out_data
+    finally:
+        if own_client is not None:
+            own_client.close()
+
+
+# ---------------------------------------------------------------------------
+# Lazy-Loaded Apple Silicon Local VLM (mlx-vlm / Qwen2.5-VL-3B-Instruct-4bit)
+# ---------------------------------------------------------------------------
+_LOCAL_VLM_LOCK = threading.Lock()
+_LOCAL_VLM_CACHE: dict[str, tuple[Any, Any, Any]] = {}
+_LOCAL_VLM_BG_THREADS: set[str] = set()
+
+
+def _resolve_local_vlm_model(model_id: Optional[str] = None) -> str:
+    if isinstance(model_id, str) and model_id.strip():
+        return model_id.strip()
+    env_val = os.environ.get("LOCAL_VLM_MODEL", "").strip()
+    return env_val or DEFAULT_LOCAL_VLM_MODEL
+
+
+def _is_apple_silicon() -> bool:
+    return sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
+
+
+def _is_mlx_vlm_installed() -> bool:
+    if "mlx_vlm" in sys.modules:
+        return sys.modules["mlx_vlm"] is not None
+    try:
+        return importlib.util.find_spec("mlx_vlm") is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
+
+
+def _is_local_vlm_cached(model_id: Optional[str] = None) -> bool:
+    target = _resolve_local_vlm_model(model_id)
+    if target in _LOCAL_VLM_CACHE:
+        return True
+    try:
+        local_dir = Path(target)
+        if local_dir.is_dir() and (local_dir / "config.json").is_file():
+            return True
+    except OSError:
+        pass
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        hit = try_to_load_from_cache(target, "config.json")
+        return isinstance(hit, str) and bool(hit)
+    except Exception:
+        return False
+
+
+def reset_local_vlm_cache() -> None:
+    """Clear in-memory loaded MLX VLM model handles (primarily for isolated tests)."""
+    with _LOCAL_VLM_LOCK:
+        _LOCAL_VLM_CACHE.clear()
+        _LOCAL_VLM_BG_THREADS.clear()
+
+
+def _load_local_mlx_vlm(
+    model_id: Optional[str] = None,
+    *,
+    allow_download: bool = False,
+) -> Optional[tuple[Any, Any, Any]]:
+    """Lazy-load Apple Silicon MLX VLM without blocking on downloads unless permitted."""
+    target = _resolve_local_vlm_model(model_id)
+    with _LOCAL_VLM_LOCK:
+        cached = _LOCAL_VLM_CACHE.get(target)
+        if cached is not None:
+            return cached
+
+    if not _is_mlx_vlm_installed():
+        return None
+    if not allow_download and not _is_local_vlm_cached(target):
+        return None
+
+    try:
+        import mlx_vlm
+        from mlx_vlm.utils import load_config
+    except ImportError:
+        return None
+
+    with _LOCAL_VLM_LOCK:
+        cached = _LOCAL_VLM_CACHE.get(target)
+        if cached is not None:
+            return cached
+        try:
+            model, processor = mlx_vlm.load(target)
+            try:
+                config = load_config(target)
+            except Exception:
+                config = getattr(model, "config", {})
+            bundle = (model, processor, config)
+            _LOCAL_VLM_CACHE[target] = bundle
+            return bundle
+        except Exception as exc:
+            log.warning("Local MLX VLM load failed for %s: %s", target, exc)
+            return None
+
+
+def _trigger_local_vlm_background_download(model_id: Optional[str] = None) -> bool:
+    """Kick off background download/load of the Apple Silicon MLX VLM without blocking HTTP."""
+    target = _resolve_local_vlm_model(model_id)
+    if not _is_apple_silicon() or not _is_mlx_vlm_installed():
+        return False
+    if _is_local_vlm_cached(target):
+        return False
+    with _LOCAL_VLM_LOCK:
+        if target in _LOCAL_VLM_BG_THREADS or target in _LOCAL_VLM_CACHE:
+            return False
+        _LOCAL_VLM_BG_THREADS.add(target)
+
+    def _worker() -> None:
+        try:
+            log.info("Starting background warm-up of local Apple Silicon VLM: %s", target)
+            _load_local_mlx_vlm(target, allow_download=True)
+        finally:
+            with _LOCAL_VLM_LOCK:
+                _LOCAL_VLM_BG_THREADS.discard(target)
+
+    thread = threading.Thread(target=_worker, name=f"warmup-{target}", daemon=True)
+    thread.start()
+    return True
+
+
+def warmup_local_vlm(model_id: Optional[str] = None) -> tuple[Any, Any, Any]:
+    """Synchronously download and warm up the local Apple Silicon MLX VLM."""
+    target = _resolve_local_vlm_model(model_id)
+    if not _is_mlx_vlm_installed():
+        raise RuntimeError(
+            "mlx-vlm is not installed in this environment (Apple Silicon macOS arm64 required)."
+        )
+    loaded = _load_local_mlx_vlm(target, allow_download=True)
+    if loaded is None:
+        raise RuntimeError(f"Failed to download or load local MLX VLM '{target}'.")
+    return loaded
+
+
+def _run_mlx_vlm_generation(
+    loaded: tuple[Any, Any, Any],
+    prompt: str,
+    *,
+    image_path: Optional[str] = None,
+    max_tokens: int = 512,
+) -> dict[str, Any]:
+    import mlx_vlm
+    try:
+        from mlx_vlm.prompt_utils import apply_chat_template
+    except ImportError:
+        prompt_utils = getattr(mlx_vlm, "prompt_utils", None)
+        if prompt_utils is None:
+            raise
+        apply_chat_template = prompt_utils.apply_chat_template
+
+    model, processor, config = loaded
+    num_images = 1 if image_path else 0
+    formatted_prompt = apply_chat_template(
+        processor,
+        config,
+        prompt,
+        num_images=num_images,
+    )
+    if not isinstance(formatted_prompt, str):
+        formatted_prompt = str(formatted_prompt)
+
+    image_arg = [image_path] if image_path else None
+    try:
+        output = mlx_vlm.generate(
+            model,
+            processor,
+            formatted_prompt,
+            image=image_arg,
+            max_tokens=max_tokens,
+            temperature=0.1,
+            verbose=False,
+        )
+    except TypeError:
+        output = mlx_vlm.generate(
+            model,
+            processor,
+            formatted_prompt,
+            image=image_arg,
+            max_tokens=max_tokens,
+            verbose=False,
+        )
+    raw_text = getattr(output, "text", None)
+    if raw_text is None:
+        raw_text = str(output)
+    return _extract_response_payload(SimpleNamespace(text=raw_text))
+
+
+def _inspect_with_local_mlx_vlm(
+    image_bytes: bytes,
+    filename: str = "",
+    *,
+    model_id: Optional[str] = None,
+    allow_download: bool = False,
+    trigger_bg_download: bool = False,
+    max_tokens: int = 512,
+) -> Optional[GarmentInspectionResult]:
+    """Tier-3 local Apple Silicon MLX VLM (Qwen2.5-VL-3B-Instruct-4bit) garment extractor."""
+    if not image_bytes:
+        return None
+    target = _resolve_local_vlm_model(model_id)
+    loaded = _load_local_mlx_vlm(target, allow_download=allow_download)
+    if loaded is None:
+        if trigger_bg_download and LOCAL_VLM_AUTO_DOWNLOAD:
+            _trigger_local_vlm_background_download(target)
+        return None
+
+    safe_hint = (
+        "uploaded_garment"
+        if is_screenshot_filename(filename)
+        else (Path(filename).name if filename else "garment_photo")
+    )
+    prompt = (
+        f"{_IMAGE_PROMPT}\n"
+        f"Filename hint (may be generic): {safe_hint}\n"
+        "Output ONLY a single valid JSON object matching those exact keys."
+    )
+    jpeg_bytes = _prepare_image_for_gemini(image_bytes)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+            tmp.write(jpeg_bytes)
+            tmp_path = tmp.name
+        payload = _run_mlx_vlm_generation(
+            loaded,
+            prompt,
+            image_path=tmp_path,
+            max_tokens=max_tokens,
+        )
+        res = _build_result_from_payload(
+            payload,
+            source="local_vlm",
+            model_used=target,
+            grounded=False,
+            cached=False,
+        )
+        if not res.reasoning_notes:
+            res = res.model_copy(
+                update={"reasoning_notes": f"Analyzed locally on Apple Silicon via {target}."}
+            )
+        return res
+    except Exception as exc:
+        log.warning("Local MLX VLM image inspection failed; falling back to FashionSigLIP: %s", exc)
+        return None
+    finally:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _summarize_text_with_local_mlx_vlm(
+    prompt: str,
+    *,
+    image_bytes: Optional[bytes] = None,
+    model_id: Optional[str] = None,
+    max_tokens: int = 400,
+) -> Optional[dict[str, Any]]:
+    """Use already-cached local Apple Silicon MLX VLM to summarize web-scraped product text."""
+    target = _resolve_local_vlm_model(model_id)
+    loaded = _load_local_mlx_vlm(target, allow_download=False)
+    if loaded is None:
+        return None
+    tmp_path: Optional[str] = None
+    try:
+        if image_bytes:
+            jpeg_bytes = _prepare_image_for_gemini(image_bytes)
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                tmp.write(jpeg_bytes)
+                tmp_path = tmp.name
+        return _run_mlx_vlm_generation(
+            loaded,
+            prompt,
+            image_path=tmp_path,
+            max_tokens=max_tokens,
+        )
+    except Exception as exc:
+        log.warning("Local MLX VLM text summarization failed: %s", exc)
+        return None
+    finally:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -2402,7 +3055,7 @@ def resolve_brand_size_guide(
     cache_path: Optional[Path] = None,
     use_cache: bool = True,
 ) -> Optional[BrandSizeGuide]:
-    """Resolve brand-specific measurements (cm & inches) via cache, built-in charts, or Gemini Search."""
+    """Resolve brand-specific measurements (cm & inches) via cache, built-in charts, or pure Gemini JSON."""
     raw_brand = (brand or "").strip()
     raw_size = (size_label or "").strip()
     raw_cat = (category or "").strip()
@@ -2428,6 +3081,8 @@ def resolve_brand_size_guide(
 
     if not allow_gemini or not raw_brand:
         return None
+    if is_gemini_in_cooldown():
+        return None
 
     key = _resolve_api_key(api_key)
     if client is None and not key:
@@ -2436,7 +3091,7 @@ def resolve_brand_size_guide(
     brand_disp = canonical_brand_display(raw_brand)
     prompt = (
         "You are a menswear & apparel sizing specialist.\n"
-        "Look up the official menswear size guide measurements for:\n"
+        "Provide the official menswear size guide measurements for:\n"
         f"- Brand: {brand_disp}\n"
         f"- Garment Category: {norm_cat or 'menswear'}\n"
         f"- Size Label: {raw_size}\n\n"
@@ -2449,7 +3104,7 @@ def resolve_brand_size_guide(
         "measurement_basis ('body' or 'garment'), notes."
     )
     try:
-        payload, _used_model, was_grounded, _grounding_url = _call_gemini_grounded(
+        payload, _used_model = _call_gemini_structured(
             [prompt],
             api_key=key,
             client=client,
@@ -2478,7 +3133,7 @@ def resolve_brand_size_guide(
                     payload.get("back_length_in_min"), payload.get("back_length_in_max")
                 ),
                 measurement_basis=basis,
-                source="gemini_grounded" if was_grounded else "gemini",
+                source="gemini",
                 notes=str(payload.get("notes") or "").strip(),
             )
         )
@@ -2505,6 +3160,8 @@ def resolve_brand_size_guide(
             )
         return guide
     except Exception as exc:
+        if _is_rate_limit_error(exc):
+            record_gemini_cooldown()
         log.debug("Gemini brand size guide lookup failed for %s %s: %s", raw_brand, raw_size, exc)
         return None
 
@@ -2535,6 +3192,109 @@ def _attach_size_guide_if_present(
     return result.model_copy(update={"size_guide": guide})
 
 
+def _finalize_enrichment_payload(
+    payload: dict[str, Any],
+    *,
+    clean_brand: str,
+    clean_title: str,
+    clean_cat: str,
+    clean_size: str,
+    web_lookup: Optional[dict[str, Any]],
+    source: Literal["gemini", "local_vlm"],
+    model_used: Optional[str],
+    use_cache: bool,
+    cache_path: Optional[Path],
+) -> GarmentInspectionResult:
+    web_url = _normalize_http_url(web_lookup.get("matched_url")) if web_lookup else None
+    web_fabric = str(web_lookup.get("fabric") or "").strip() if web_lookup else ""
+    web_desc = str(web_lookup.get("description") or "").strip() if web_lookup else ""
+    web_price = web_lookup.get("price") if web_lookup else None
+    web_image_url = _normalize_http_url(web_lookup.get("image_url")) if web_lookup else None
+    has_web_hit = bool(
+        web_lookup and (web_url or web_fabric or web_lookup.get("snippets") or web_lookup.get("page_excerpt"))
+    )
+
+    payload_brand = str(payload.get("brand") or "").strip()
+    out_brand = clean_brand or payload_brand
+    sub_range_raw = payload.get("sub_range")
+    sub_range = sub_range_raw.strip() or None if isinstance(sub_range_raw, str) else None
+    if (
+        clean_brand
+        and payload_brand
+        and payload_brand.lower() not in clean_brand.lower()
+        and clean_brand.lower() not in payload_brand.lower()
+    ):
+        sub_range = None
+
+    payload_title = str(payload.get("title") or "").strip()
+    out_title = clean_title or payload_title or "Inspected Garment"
+
+    raw_cat = str(payload.get("category") or clean_cat or "").strip()
+    out_cat = normalize_inspector_category(raw_cat)
+    matched_url = web_url or _normalize_http_url(payload.get("matched_url"))
+
+    fab_comp = str(payload.get("fabric_composition") or "").strip() or web_fabric
+    fab_summary = str(payload.get("fabric_summary") or "").strip()
+    desc = str(payload.get("description") or "").strip() or web_desc[:220]
+    notes = str(payload.get("reasoning_notes") or "").strip()
+    if has_web_hit:
+        web_note = (
+            f"Verified via free web product lookup ({matched_url})."
+            if matched_url
+            else "Verified via free web product lookup."
+        )
+        if "web product lookup" not in notes.lower():
+            notes = f"{web_note} {notes}".strip()
+    elif not notes:
+        engine_label = "local M3 VLM" if source == "local_vlm" else "free-tier Gemini Flash"
+        notes = f"Enriched via {engine_label}."
+
+    default_brand_conf = 88 if clean_brand else 75
+    brand_conf = _clamp_conf(payload.get("brand_confidence"), default_brand_conf)
+    if clean_brand:
+        brand_conf = max(brand_conf, 85 if has_web_hit else 80)
+
+    res = GarmentInspectionResult(
+        title=out_title,
+        brand=out_brand,
+        sub_range=sub_range,
+        category=out_cat,
+        estimated_size=clean_size,
+        fabric_composition=fab_comp,
+        description=desc,
+        fabric_summary=fab_summary,
+        title_confidence=_clamp_conf(payload.get("title_confidence"), 88 if has_web_hit else 80),
+        brand_confidence=brand_conf,
+        category_confidence=_clamp_conf(payload.get("category_confidence"), 86 if has_web_hit else 78),
+        size_confidence=0,
+        fabric_confidence=_clamp_conf(payload.get("fabric_confidence"), 86 if has_web_hit else 72),
+        reasoning_notes=notes,
+        price=float(web_price) if isinstance(web_price, (int, float)) else None,
+        image_url=web_image_url,
+        matched_url=matched_url,
+        grounded=has_web_hit,
+        cached=False,
+        source=source,
+        model_used=(
+            _normalize_model_name(model_used) or _resolve_primary_model()
+            if source == "gemini"
+            else (model_used or _resolve_local_vlm_model())
+        ),
+    )
+    res = _attach_size_guide_if_present(
+        res,
+        size_override=clean_size or None,
+        use_cache=use_cache,
+        cache_path=cache_path,
+    )
+    if use_cache:
+        cache = InspectorCache(cache_path)
+        cache.set_enrichment_result(clean_brand, clean_title, res)
+        if (out_brand, out_title) != (clean_brand, clean_title):
+            cache.set_enrichment_result(out_brand, out_title, res)
+    return res
+
+
 def enrich_garment_from_details(
     brand: str,
     title: str,
@@ -2547,8 +3307,11 @@ def enrich_garment_from_details(
     preferred_model: Optional[str] = None,
     use_cache: bool = True,
     cache_path: Optional[Path] = None,
+    allow_web_lookup: bool = True,
+    http_client: Optional[httpx.Client] = None,
+    use_local_vlm: bool = True,
 ) -> GarmentInspectionResult:
-    """Look up real product listing details via SQLite cache or Gemini Google Search grounding."""
+    """Enrich product details via SQLite cache + free DuckDuckGo/HTML scrape + pure Gemini or Local VLM."""
     clean_brand = (brand or "").strip()
     clean_title = (title or "").strip()
     clean_cat = category.strip() if isinstance(category, str) and category.strip() else ""
@@ -2567,29 +3330,64 @@ def enrich_garment_from_details(
                 cache_path=cache_path,
             )
 
+    web_lookup: Optional[dict[str, Any]] = None
+    if allow_web_lookup:
+        try:
+            web_lookup = _free_web_product_lookup(
+                clean_brand,
+                clean_title,
+                category=clean_cat or None,
+                use_cache=use_cache,
+                cache_path=cache_path,
+                http_client=http_client,
+            )
+        except Exception as exc:
+            log.debug("Free web product lookup failed cleanly: %s", exc)
+            web_lookup = None
+
+    cat_hint = normalize_inspector_category(clean_cat) if clean_cat else "auto"
+    public_web_block = (
+        json.dumps(
+            {
+                "matched_url": web_lookup.get("matched_url"),
+                "scraped_title": web_lookup.get("scraped_title"),
+                "scraped_brand": web_lookup.get("scraped_brand"),
+                "fabric": web_lookup.get("fabric"),
+                "description": (web_lookup.get("description") or "")[:900],
+                "snippets": web_lookup.get("snippets") or [],
+                "page_excerpt": (web_lookup.get("page_excerpt") or "")[:1200],
+            },
+            ensure_ascii=False,
+        )
+        if web_lookup
+        else "{}"
+    )
+
+    prompt = (
+        "You are a menswear & apparel product research specialist.\n"
+        "Synthesize accurate retail details ONLY from the product identity and fetched public web listing metadata below:\n"
+        f"- Brand: {clean_brand or '(unspecified)'}\n"
+        f"- Item Title: {clean_title or '(unspecified)'}\n"
+        f"- Category Hint: {cat_hint}\n"
+        f"- Fetched Public Product Listing Data JSON:\n{public_web_block}\n\n"
+        "Rules:\n"
+        "- Keep the user's supplied brand and product identity intact rather than substituting another brand.\n"
+        "- Extract the retail fabric/material composition and weave/construction summary from the fetched public listing data (or visual/garment clues if unavailable).\n"
+        "- Output ONLY a single valid JSON object (no surrounding prose) with keys:\n"
+        "  title, brand, sub_range (or null), category (one of: knitwear_top, smart_trousers, "
+        "track_pants, footwear, outerwear, shirts, jeans, shorts, hoodie_sweatshirt, accessories), "
+        "fabric_composition, fabric_summary, description, matched_url (fetched product URL or null), "
+        "title_confidence (0-100), brand_confidence (0-100), category_confidence (0-100), "
+        "fabric_confidence (0-100), reasoning_notes."
+    )
+
     key = _resolve_api_key(api_key)
-    if client is not None or key:
+    gemini_err_reason: Optional[str] = None
+    if is_gemini_in_cooldown():
+        gemini_err_reason = f"Gemini Flash in 5-min 429 cooldown ({int(round(gemini_cooldown_remaining()))}s left)"
+    elif client is not None or key:
         from google.genai import types
 
-        query_label = " ".join(part for part in (clean_brand, clean_title) if part)
-        cat_hint = normalize_inspector_category(clean_cat) if clean_cat else "auto"
-        prompt = (
-            "You are a menswear & apparel product research specialist.\n"
-            "Search online for the real official brand or retailer product listing matching:\n"
-            f"- Brand: {clean_brand or '(unspecified)'}\n"
-            f"- Item Title: {clean_title or '(unspecified)'}\n"
-            f"- Category Hint: {cat_hint}\n"
-            f"- Search Query Target: \"{query_label}\"\n\n"
-            "Rules:\n"
-            "- Keep the user's supplied brand and product identity intact rather than substituting another brand.\n"
-            "- Extract the real retail fabric/material composition and weave/construction summary.\n"
-            "- Output ONLY a single valid JSON object (no surrounding prose) with keys:\n"
-            "  title, brand, sub_range (or null), category (one of: knitwear_top, smart_trousers, "
-            "track_pants, footwear, outerwear, shirts, jeans, shorts, hoodie_sweatshirt, accessories), "
-            "fabric_composition, fabric_summary, description, matched_url (exact verified product URL or null), "
-            "title_confidence (0-100), brand_confidence (0-100), category_confidence (0-100), "
-            "fabric_confidence (0-100), reasoning_notes."
-        )
         contents: list[Any] = []
         if image_bytes:
             gemini_bytes = _prepare_image_for_gemini(image_bytes)
@@ -2597,119 +3395,91 @@ def enrich_garment_from_details(
         contents.append(prompt)
 
         try:
-            payload, used_model, was_grounded, grounding_url = _call_gemini_grounded(
+            payload, used_model = _call_gemini_structured(
                 contents,
                 api_key=key,
                 client=client,
                 preferred_model=preferred_model,
                 response_schema=_GeminiEnrichmentSchema,
             )
-            payload_brand = str(payload.get("brand") or "").strip()
-            out_brand = clean_brand or payload_brand
-            sub_range_raw = payload.get("sub_range")
-            sub_range = (
-                sub_range_raw.strip() or None
-                if isinstance(sub_range_raw, str)
-                else None
-            )
-            if (
-                clean_brand
-                and payload_brand
-                and payload_brand.lower() not in clean_brand.lower()
-                and clean_brand.lower() not in payload_brand.lower()
-            ):
-                # Do not adopt a sub_range belonging to a different rejected brand
-                sub_range = None
-
-            payload_title = str(payload.get("title") or "").strip()
-            out_title = clean_title or payload_title or "Inspected Garment"
-
-            raw_cat = str(payload.get("category") or clean_cat or "").strip()
-            out_cat = normalize_inspector_category(raw_cat)
-            matched_url = _normalize_http_url(payload.get("matched_url")) or grounding_url
-
-            fab_comp = str(payload.get("fabric_composition") or "").strip()
-            fab_summary = str(payload.get("fabric_summary") or "").strip()
-            desc = str(payload.get("description") or "").strip()
-            notes = str(payload.get("reasoning_notes") or "").strip()
-            if was_grounded:
-                if "ground" not in notes.lower() and "search" not in notes.lower():
-                    ground_note = (
-                        f"Verified via Google Search grounding ({matched_url})."
-                        if matched_url
-                        else "Verified via Google Search grounding."
-                    )
-                    notes = f"{ground_note} {notes}".strip()
-            elif "grounding" not in notes.lower():
-                fallback_note = "Search grounding unavailable — enriched via standard Gemini knowledge."
-                notes = f"{fallback_note} {notes}".strip()
-
-            default_brand_conf = 88 if clean_brand else 75
-            brand_conf = _clamp_conf(payload.get("brand_confidence"), default_brand_conf)
-            if clean_brand:
-                brand_conf = max(brand_conf, 85 if was_grounded else 80)
-
-            res = GarmentInspectionResult(
-                title=out_title,
-                brand=out_brand,
-                sub_range=sub_range,
-                category=out_cat,
-                estimated_size=clean_size,
-                fabric_composition=fab_comp,
-                description=desc,
-                fabric_summary=fab_summary,
-                title_confidence=_clamp_conf(
-                    payload.get("title_confidence"), 88 if was_grounded else 80
-                ),
-                brand_confidence=brand_conf,
-                category_confidence=_clamp_conf(
-                    payload.get("category_confidence"), 86 if was_grounded else 78
-                ),
-                size_confidence=0,
-                fabric_confidence=_clamp_conf(
-                    payload.get("fabric_confidence"), 88 if was_grounded else 72
-                ),
-                reasoning_notes=notes,
-                matched_url=matched_url,
-                grounded=was_grounded,
-                cached=False,
+            return _finalize_enrichment_payload(
+                payload,
+                clean_brand=clean_brand,
+                clean_title=clean_title,
+                clean_cat=clean_cat,
+                clean_size=clean_size,
+                web_lookup=web_lookup,
                 source="gemini",
-                model_used=_normalize_model_name(used_model) or _resolve_primary_model(),
-            )
-            res = _attach_size_guide_if_present(
-                res,
-                size_override=clean_size or None,
+                model_used=used_model,
                 use_cache=use_cache,
                 cache_path=cache_path,
             )
-            if use_cache and res.source == "gemini":
-                cache = InspectorCache(cache_path)
-                cache.set_enrichment_result(clean_brand, clean_title, res)
-                if (out_brand, out_title) != (clean_brand, clean_title):
-                    cache.set_enrichment_result(out_brand, out_title, res)
-            return res
         except Exception as exc:
+            if _is_rate_limit_error(exc):
+                record_gemini_cooldown()
             err_detail = str(exc).strip() or type(exc).__name__
-            log.warning("Gemini grounded enrichment failed; using local fallback: %s", err_detail)
-            fb_res = fallback_enrich_garment_fast(
-                clean_brand,
-                clean_title,
-                category=clean_cat or None,
-                fallback_reason=f"Gemini API error: {err_detail[:320]}",
-            )
-            return _attach_size_guide_if_present(
-                fb_res,
-                size_override=clean_size or None,
+            log.warning("Gemini enrichment failed; trying local VLM / web heuristics: %s", err_detail)
+            gemini_err_reason = f"Gemini API error: {err_detail[:320]}"
+    else:
+        gemini_err_reason = NO_API_KEY_MESSAGE
+
+    # Tier 3: Summarize fetched web listing via already-cached local Apple Silicon MLX VLM
+    if use_local_vlm:
+        vlm_payload = _summarize_text_with_local_mlx_vlm(prompt, image_bytes=image_bytes)
+        if vlm_payload is not None:
+            return _finalize_enrichment_payload(
+                vlm_payload,
+                clean_brand=clean_brand,
+                clean_title=clean_title,
+                clean_cat=clean_cat,
+                clean_size=clean_size,
+                web_lookup=web_lookup,
+                source="local_vlm",
+                model_used=_resolve_local_vlm_model(),
                 use_cache=use_cache,
                 cache_path=cache_path,
             )
 
+    # Tier 4: Free web-scraped metadata + deterministic heuristics
     fb_res = fallback_enrich_garment_fast(
         clean_brand,
         clean_title,
-        category=clean_cat or None,
-        fallback_reason=NO_API_KEY_MESSAGE,
+        category=clean_cat or (web_lookup.get("category") if web_lookup else None),
+        fallback_reason=gemini_err_reason,
     )
+    if web_lookup:
+        w_url = _normalize_http_url(web_lookup.get("matched_url"))
+        w_fab = str(web_lookup.get("fabric") or "").strip() or extract_fabric(
+            str(web_lookup.get("page_excerpt") or ""),
+            " ".join(web_lookup.get("snippets") or []),
+        )
+        w_desc = str(web_lookup.get("description") or "").strip()
+        w_price = web_lookup.get("price")
+        w_img = _normalize_http_url(web_lookup.get("image_url"))
+        has_hit = bool(w_url and (w_fab or w_desc or web_lookup.get("page_excerpt") or web_lookup.get("snippets")))
+        updates: dict[str, Any] = {
+            "matched_url": w_url,
+            "grounded": has_hit,
+            "price": float(w_price) if isinstance(w_price, (int, float)) else fb_res.price,
+            "image_url": w_img or fb_res.image_url,
+            "estimated_size": clean_size,
+        }
+        if w_fab:
+            updates["fabric_composition"] = w_fab
+            updates["fabric_summary"] = f"{w_fab} — {w_desc[:120]}" if w_desc else w_fab
+            updates["fabric_confidence"] = max(fb_res.fabric_confidence, 82)
+        if w_desc:
+            updates["description"] = w_desc[:220]
+        if has_hit:
+            updates["reasoning_notes"] = (
+                f"Verified via free web product lookup ({w_url}). {fb_res.reasoning_notes}"
+            ).strip()
+        fb_res = fb_res.model_copy(update=updates)
+        if use_cache and has_hit and clean_brand and clean_title:
+            InspectorCache(cache_path).set_enrichment_result(clean_brand, clean_title, fb_res)
+    elif clean_size:
+        fb_res = fb_res.model_copy(update={"estimated_size": clean_size})
+
     return _attach_size_guide_if_present(
         fb_res,
         size_override=clean_size or None,
@@ -2729,11 +3499,16 @@ def inspect_garment_image(
     auto_enrich: bool = True,
     use_cache: bool = True,
     cache_path: Optional[Path] = None,
+    use_local_vlm: bool = True,
+    allow_vlm_download: bool = False,
+    trigger_vlm_bg_download: Optional[bool] = None,
 ) -> GarmentInspectionResult:
-    """Single-pass Gemini inspection + Google Search grounding with SHA-256 SQLite cache & local fallback."""
+    """3-Tier Zero-Billing Hybrid Inspector: Cache -> Pure Gemini Flash -> Local M3 VLM -> FashionSigLIP."""
+    del auto_enrich
     if not image_bytes:
         raise ValueError("Empty image upload")
 
+    # Tier 1: Persistent SQLite SHA-256 Cache (0ms)
     image_sha256 = hashlib.sha256(image_bytes).hexdigest()
     if use_cache:
         cached_hit = InspectorCache(cache_path).get_image_result(image_sha256)
@@ -2746,8 +3521,13 @@ def inspect_garment_image(
             )
 
     key = _resolve_api_key(api_key)
+    tier_note: Optional[str] = None
 
-    if client is not None or key:
+    # Tier 2: Pure Gemini Flash Vision (NO paid google_search tools) with 5-min 429 cooldown
+    if is_gemini_in_cooldown():
+        rem = int(max(1, round(gemini_cooldown_remaining())))
+        tier_note = f"Gemini Flash skipped (5-min 429 cooldown active, {rem}s remaining)"
+    elif client is not None or key:
         from google import genai
         from google.genai import types
 
@@ -2771,51 +3551,19 @@ def inspect_garment_image(
             )
             active_client = local_client
         try:
-            if auto_enrich:
-                payload, used_model, was_grounded, grounding_url = _call_gemini_grounded(
-                    contents,
-                    api_key=key,
-                    client=active_client,
-                    response_schema=_GeminiExtractionSchema,
-                )
-            else:
-                call_out = _call_gemini_structured(contents, api_key=key, client=active_client)
-                if isinstance(call_out, tuple):
-                    payload, used_model = call_out
-                else:
-                    payload, used_model = call_out, _resolve_primary_model()
-                was_grounded, grounding_url = False, None
-
-            initial = _build_result_from_gemini_payload(
+            payload, used_model = _call_gemini_structured(
+                contents,
+                api_key=key,
+                client=active_client,
+                response_schema=_GeminiExtractionSchema,
+            )
+            final_res = _build_result_from_payload(
                 payload,
-                matched_url=grounding_url,
+                source="gemini",
+                matched_url=None,
                 grounded=False,
                 cached=False,
                 model_used=used_model,
-            )
-
-            identified_brand = initial.brand_display or initial.brand
-            has_confident_identity = (
-                bool(identified_brand)
-                and bool(initial.title)
-                and initial.title not in ("Uploaded Garment", "Inspected Garment")
-                and initial.brand_confidence >= 55
-                and initial.title_confidence >= 55
-            )
-
-            if auto_enrich and has_confident_identity and was_grounded:
-                resolved_url = initial.matched_url or grounding_url
-                is_grounded = True
-            else:
-                resolved_url = None
-                is_grounded = False
-
-            final_res = initial.model_copy(
-                update={
-                    "matched_url": resolved_url,
-                    "grounded": is_grounded,
-                    "cached": False,
-                }
             )
             final_res = _attach_size_guide_if_present(
                 final_res,
@@ -2823,43 +3571,59 @@ def inspect_garment_image(
                 cache_path=cache_path,
             )
 
-            if use_cache and final_res.source == "gemini":
-                cache = InspectorCache(cache_path)
-                cache.set_image_result(image_sha256, final_res)
-                if has_confident_identity:
-                    cache.set_enrichment_result(identified_brand, final_res.title, final_res)
+            if use_cache:
+                InspectorCache(cache_path).set_image_result(image_sha256, final_res)
 
             return final_res
         except Exception as exc:
+            if _is_rate_limit_error(exc):
+                record_gemini_cooldown()
             err_detail = str(exc).strip() or type(exc).__name__
-            log.warning("Gemini image inspection failed; using local fallback: %s", err_detail)
-            pil_img = _decode_rgb_image(image_bytes)
-            fb_res = _fallback_inspect_image(
-                pil_img,
-                filename=filename,
-                use_vision_hints=use_vision_hints,
-                vision_engine=vision_engine,
-                fallback_reason=f"Gemini API error: {err_detail[:320]}",
-            )
-            return _attach_size_guide_if_present(
-                fb_res,
-                use_cache=use_cache,
-                cache_path=cache_path,
-            )
+            log.warning("Gemini image inspection failed; routing to Tier 3/4: %s", err_detail)
+            tier_note = f"Gemini API error: {err_detail[:320]}"
         finally:
             if local_client is not None and hasattr(local_client, "close"):
                 try:
                     local_client.close()
                 except Exception:
                     pass
+    else:
+        tier_note = NO_API_KEY_MESSAGE
 
+    # Tier 3: Unlimited Local Apple Silicon VLM (Qwen2.5-VL-3B via mlx-vlm)
+    if use_local_vlm:
+        should_bg = (
+            LOCAL_VLM_AUTO_DOWNLOAD
+            if trigger_vlm_bg_download is None
+            else bool(trigger_vlm_bg_download)
+        )
+        vlm_res = _inspect_with_local_mlx_vlm(
+            image_bytes,
+            filename,
+            allow_download=allow_vlm_download,
+            trigger_bg_download=should_bg,
+        )
+        if vlm_res is not None:
+            if tier_note and tier_note not in vlm_res.reasoning_notes:
+                vlm_notes = f"{tier_note}; {vlm_res.reasoning_notes}".strip("; ")
+                vlm_res = vlm_res.model_copy(update={"reasoning_notes": vlm_notes})
+            vlm_res = _attach_size_guide_if_present(
+                vlm_res,
+                use_cache=use_cache,
+                cache_path=cache_path,
+            )
+            if use_cache:
+                InspectorCache(cache_path).set_image_result(image_sha256, vlm_res)
+            return vlm_res
+
+    # Tier 4: Graceful Local Marqo-FashionSigLIP + Filename/Colour Heuristics
     pil_img = _decode_rgb_image(image_bytes)
     fb_res = _fallback_inspect_image(
         pil_img,
         filename=filename,
         use_vision_hints=use_vision_hints,
         vision_engine=vision_engine,
-        fallback_reason=NO_API_KEY_MESSAGE,
+        fallback_reason=tier_note,
     )
     return _attach_size_guide_if_present(
         fb_res,
@@ -2896,7 +3660,11 @@ def inspect_garment_url(
         resolved_scraped = _sync_scrape_product_url(raw_url, cfg, timeout=timeout)
 
     key = _resolve_api_key(api_key)
-    if client is not None or key:
+    fallback_note = NO_API_KEY_MESSAGE
+    if is_gemini_in_cooldown():
+        rem = int(max(1, round(gemini_cooldown_remaining())))
+        fallback_note = f"Gemini Flash skipped (5-min 429 cooldown active, {rem}s remaining)"
+    elif client is not None or key:
         # Strict privacy boundary: send ONLY anonymized public product metadata & URL
         meta: dict[str, Any] = {"url": canon}
         if resolved_scraped is not None:
@@ -2933,8 +3701,9 @@ def inspect_garment_url(
                 payload, used_model = call_out
             else:
                 payload, used_model = call_out, _resolve_primary_model()
-            res = _build_result_from_gemini_payload(
+            res = _build_result_from_payload(
                 payload,
+                source="gemini",
                 price=resolved_scraped.current_price if resolved_scraped else None,
                 image_url=resolved_scraped.image_url if resolved_scraped else None,
                 model_used=used_model,
@@ -2945,28 +3714,43 @@ def inspect_garment_url(
                 cache_path=cache_path,
             )
         except Exception as exc:
+            if _is_rate_limit_error(exc):
+                record_gemini_cooldown()
             err_detail = str(exc).strip() or type(exc).__name__
             log.warning("Gemini URL inspection failed; using local fallback: %s", err_detail)
-            fb_res = _fallback_inspect_url(
-                canon,
-                scraped=resolved_scraped,
-                sources_cfg=cfg,
-                fallback_reason=f"Gemini API error: {err_detail[:320]}",
-            )
-            return _attach_size_guide_if_present(
-                fb_res,
-                use_cache=use_cache,
-                cache_path=cache_path,
-            )
+            fallback_note = f"Gemini API error: {err_detail[:320]}"
 
     fb_res = _fallback_inspect_url(
         canon,
         scraped=resolved_scraped,
         sources_cfg=cfg,
-        fallback_reason=NO_API_KEY_MESSAGE,
+        fallback_reason=fallback_note,
     )
     return _attach_size_guide_if_present(
         fb_res,
         use_cache=use_cache,
         cache_path=cache_path,
     )
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Wardrobe Scout AI Inspector utilities")
+    parser.add_argument(
+        "--warmup-vlm",
+        action="store_true",
+        help="Download and warm up local Apple Silicon MLX VLM",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Override LOCAL_VLM_MODEL repository id",
+    )
+    args = parser.parse_args()
+    if args.warmup_vlm:
+        target = _resolve_local_vlm_model(args.model)
+        print(f"Warming up local MLX VLM: {target} ...")
+        warmup_local_vlm(target)
+        print("Local MLX VLM ready.")

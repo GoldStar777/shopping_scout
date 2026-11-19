@@ -227,12 +227,15 @@ def _():
 
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
     orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
+    orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     try:
         with tempfile.TemporaryDirectory() as td:
             temp_cache = Path(td) / ".gemini_model_cache.json"
             ai_inspector.GEMINI_MODEL_CACHE_PATH = temp_cache
             ai_inspector.INSPECTOR_CACHE_PATH = Path(td) / "inspector_cache.sqlite"
+            ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            ai_inspector.reset_gemini_cooldown()
             reset_gemini_model_cache(clear_disk=True)
 
             # 1) Default model ("gemini-3.5-flash-lite") succeeds without hitting models.list()
@@ -438,9 +441,11 @@ def _():
             for term in forbidden_terms:
                 assert term.lower() not in url_prompts_text, f"Privacy leak in URL prompt: {term}"
     finally:
+        ai_inspector.reset_gemini_cooldown()
         reset_gemini_model_cache(clear_disk=False)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
         ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
+        ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:
@@ -463,10 +468,13 @@ def _():
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
     orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
+    orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
     try:
         with tempfile.TemporaryDirectory() as td:
             ai_inspector.GEMINI_MODEL_CACHE_PATH = Path(td) / ".gemini_model_cache.json"
             ai_inspector.INSPECTOR_CACHE_PATH = Path(td) / "inspector_cache.sqlite"
+            ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            ai_inspector.reset_gemini_cooldown()
             reset_gemini_model_cache(clear_disk=True)
 
             # 1) Descriptive filename + offline mode
@@ -474,6 +482,7 @@ def _():
                 img_bytes,
                 "hollister_brushed_fleece_hoodie_m.png",
                 api_key="",
+                use_local_vlm=False,
             )
             assert res_named.source == "local_fallback"
             assert res_named.brand == "Hollister"
@@ -489,6 +498,7 @@ def _():
                 "IMG_4821.png",
                 api_key="",
                 use_vision_hints=True,
+                use_local_vlm=False,
             )
             assert res_generic.source == "local_fallback"
             assert res_generic.category in VALID_INSPECTOR_CATEGORIES
@@ -503,6 +513,7 @@ def _():
                     no_size_fn,
                     api_key="",
                     use_vision_hints=True,
+                    use_local_vlm=False,
                 )
                 assert res_no_sz.estimated_size == "", (no_size_fn, res_no_sz.estimated_size)
                 assert res_no_sz.size_confidence == 0
@@ -520,6 +531,7 @@ def _():
                 "castore_woven_track_pants_l.png",
                 api_key="fake-key",
                 client=failing_client,
+                use_local_vlm=False,
             )
             assert res_err.source == "local_fallback"
             assert [c["model"] for c in failing_client.models.calls] == [
@@ -532,8 +544,9 @@ def _():
             assert res_err.category == "track_pants"
             assert res_err.estimated_size == "L"
 
-            # Transient 429 retries once against gemini-3.8-flash without calling models.list(), then falls back cleanly
+            # Transient 429 retries once against gemini-3.8-flash without calling models.list(), then sets 5-min cooldown
             reset_gemini_model_cache(clear_disk=True)
+            ai_inspector.reset_gemini_cooldown()
             rate_limit_client = _FakeGeminiClient(
                 {},
                 fail_with=RuntimeError("429 RESOURCE_EXHAUSTED"),
@@ -544,6 +557,7 @@ def _():
                 api_key="fake-key",
                 client=rate_limit_client,
                 use_cache=False,
+                use_local_vlm=False,
             )
             assert res_429.source == "local_fallback"
             assert [c["model"] for c in rate_limit_client.models.calls] == [
@@ -552,8 +566,10 @@ def _():
             ]
             assert rate_limit_client.models.list_calls == 0
             assert "429 RESOURCE_EXHAUSTED" in res_429.reasoning_notes
+            assert ai_inspector.is_gemini_in_cooldown()
 
             # Non-404, non-transient errors (e.g. 403) skip retries & models.list() and fall back immediately
+            ai_inspector.reset_gemini_cooldown()
             reset_gemini_model_cache(clear_disk=True)
             perm_client = _FakeGeminiClient(
                 {},
@@ -565,6 +581,7 @@ def _():
                 api_key="fake-key",
                 client=perm_client,
                 use_cache=False,
+                use_local_vlm=False,
             )
             assert res_403.source == "local_fallback"
             assert [c["model"] for c in perm_client.models.calls] == ["gemini-3.5-flash-lite"]
@@ -599,9 +616,11 @@ def _():
             except SourceBlocked:
                 pass
     finally:
+        ai_inspector.reset_gemini_cooldown()
         reset_gemini_model_cache(clear_disk=False)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
         ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
+        ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:
@@ -956,11 +975,14 @@ def _():
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
     orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
-    orig_grounded_fn = ai_inspector._call_gemini_grounded
+    orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
+    orig_structured_fn = ai_inspector._call_gemini_structured
     try:
         with tempfile.TemporaryDirectory() as td:
             ai_inspector.GEMINI_MODEL_CACHE_PATH = Path(td) / ".gemini_model_cache.json"
             ai_inspector.INSPECTOR_CACHE_PATH = Path(td) / "inspector_cache.sqlite"
+            ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            ai_inspector.reset_gemini_cooldown()
             reset_gemini_model_cache(clear_disk=True)
             paths = _copy_workspace_to_temp(Path(td))
             with _ScopedAppWorkspace(paths):
@@ -982,6 +1004,10 @@ def _():
                     assert 'name="fit_notes"' not in w_page.text
                     assert 'name="use_as_visual_anchor"' not in w_page.text
                     assert "/toggle-anchor" not in w_page.text
+                    assert "⚡ Cached" in w_page.text
+                    assert "☁️ Gemini Flash (Free Tier)" in w_page.text
+                    assert "🖥️ Local M3 VLM (Qwen2.5-VL-3B)" in w_page.text
+                    assert "🧭 Local FashionSigLIP" in w_page.text
                     size_input_m = re.search(r'<input[^>]*name="size_label"[^>]*>', w_page.text)
                     assert size_input_m is not None and 'value="M"' not in size_input_m.group(0)
 
@@ -1014,10 +1040,10 @@ def _():
                         == 400
                     )
 
-                    # 3) POST /api/inspect/image mocked single-pass grounded Gemini JSON
+                    # 3) POST /api/inspect/image mocked pure Gemini Flash Vision JSON
                     os.environ["GEMINI_API_KEY"] = "test-mock-key"
 
-                    def _mock_gemini_grounded(
+                    def _mock_gemini_structured(
                         contents,
                         *,
                         api_key,
@@ -1036,7 +1062,6 @@ def _():
                                 "fabric_composition": "Heavy cotton pique",
                                 "fabric_summary": "Heavy cotton pique",
                                 "description": "Breathable heavyweight cotton pique knit.",
-                                "matched_url": "https://www.crewclothing.co.uk/p/pique-polo",
                                 "title_confidence": 94,
                                 "brand_confidence": 96,
                                 "category_confidence": 92,
@@ -1045,11 +1070,9 @@ def _():
                                 "reasoning_notes": "Embroidered crossed-oars crest and pique weave visible.",
                             },
                             "gemini-3.5-flash-lite",
-                            True,
-                            "https://www.crewclothing.co.uk/p/pique-polo",
                         )
 
-                    ai_inspector._call_gemini_grounded = _mock_gemini_grounded
+                    ai_inspector._call_gemini_structured = _mock_gemini_structured
                     r_gem = client.post(
                         "/api/inspect/image",
                         files={"file": ("photo.png", img_bytes, "image/png")},
@@ -1058,7 +1081,8 @@ def _():
                     d_gem = r_gem.json()
                     assert d_gem["source"] == "gemini"
                     assert d_gem["model_used"] == "gemini-3.5-flash-lite"
-                    assert d_gem["grounded"] is True
+                    assert d_gem["engine_badge"] == "☁️ Gemini Flash (Free Tier)"
+                    assert d_gem["grounded"] is False
                     assert d_gem["brand_display"] == "Crew Clothing"
                     assert d_gem["brand_confidence"] == 96
                     assert d_gem["size_confidence"] == 62
@@ -1068,7 +1092,7 @@ def _():
 
                     # 4) POST /api/inspect/url (both offline & mocked Gemini, form & JSON, blocked/invalid)
                     os.environ.pop("GEMINI_API_KEY", None)
-                    ai_inspector._call_gemini_grounded = orig_grounded_fn
+                    ai_inspector._call_gemini_structured = orig_structured_fn
 
                     local_url = f"http://127.0.0.1:{server.server_port}/hollister/relaxed-fleece-hoodie"
                     r_url_form = client.post("/api/inspect/url", data={"url": local_url})
@@ -1192,10 +1216,12 @@ def _():
                         assert saved_p.fabric == "100% Extra-Fine Merino"
                         assert saved_p.sizes_available == ["M"]
     finally:
+        ai_inspector.reset_gemini_cooldown()
         reset_gemini_model_cache(clear_disk=False)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
         ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
-        ai_inspector._call_gemini_grounded = orig_grounded_fn
+        ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
+        ai_inspector._call_gemini_structured = orig_structured_fn
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:

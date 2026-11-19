@@ -38,19 +38,28 @@ from app.ai_inspector import (  # noqa: E402
     DEFAULT_GEMINI_FALLBACK_MODEL,
     DEFAULT_GEMINI_LITE_MODEL,
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_LOCAL_VLM_MODEL,
     GEMINI_HTTP_TIMEOUT_MS,
     GEMINI_MODEL,
+    GEMINI_RATE_LIMIT_COOLDOWN_SECONDS,
     INSPECTOR_CACHE_PATH,
     NO_API_KEY_MESSAGE,
     InspectorCache,
+    _free_web_product_lookup,
+    _inspect_with_local_mlx_vlm,
     _prepare_image_for_gemini,
     discover_best_flash_model,
     enrich_garment_from_details,
+    gemini_cooldown_remaining,
     inspect_garment_image,
     inspect_garment_url,
+    is_gemini_in_cooldown,
     is_screenshot_filename,
+    record_gemini_cooldown,
+    reset_gemini_cooldown,
     reset_gemini_model_cache,
     reset_inspector_cache,
+    reset_local_vlm_cache,
     resolve_brand_size_guide,
 )
 from app.config_loader import CONFIG_DIR, ProfileConfig, load_all_configs  # noqa: E402
@@ -429,6 +438,7 @@ def _():
     orig_client_cls = real_genai.Client
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
     orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
+    orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
 
     class _SpyClient:
@@ -491,11 +501,13 @@ def _():
         with tempfile.TemporaryDirectory() as td:
             ai_inspector.GEMINI_MODEL_CACHE_PATH = Path(td) / ".gemini_model_cache.json"
             ai_inspector.INSPECTOR_CACHE_PATH = Path(td) / "inspector_cache.sqlite"
+            ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            reset_gemini_cooldown()
             reset_gemini_model_cache(clear_disk=True)
 
             real_genai.Client = _SpyClient  # type: ignore[misc]
             res_spy = inspect_garment_image(
-                img_bytes, "reiss_merino.png", api_key="spy-key", auto_enrich=False, use_cache=False
+                img_bytes, "reiss_merino.png", api_key="spy-key", auto_enrich=False, use_cache=False, use_local_vlm=False
             )
             assert res_spy.source == "gemini"
             assert res_spy.model_used == "gemini-3.5-flash-lite"
@@ -512,15 +524,18 @@ def _():
                 client=healing_client,
                 auto_enrich=False,
                 use_cache=False,
+                use_local_vlm=False,
             )
             assert res_heal.source == "gemini"
             assert res_heal.model_used == "gemini-3.9-flash"
             assert healing_client.calls == ["gemini-3.5-flash-lite", "gemini-3.9-flash"]
             assert healing_client.list_calls == 1
     finally:
+        reset_gemini_cooldown()
         reset_gemini_model_cache(clear_disk=False)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
         ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
+        ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:
@@ -540,6 +555,7 @@ def _():
             api_key="",
             vision_engine=vis,
             use_cache=False,
+            use_local_vlm=False,
         )
         elapsed = time.monotonic() - t0
         assert elapsed < 1.0, f"No-key fallback took {elapsed:.2f}s"
@@ -555,7 +571,9 @@ def _():
             "Screenshot_20261118_120000.jpg",
         ):
             assert is_screenshot_filename(s_fn)
-            r_s = inspect_garment_image(img_bytes, s_fn, api_key="", use_vision_hints=False, use_cache=False)
+            r_s = inspect_garment_image(
+                img_bytes, s_fn, api_key="", use_vision_hints=False, use_cache=False, use_local_vlm=False
+            )
             assert r_s.title == "Uploaded Garment", (s_fn, r_s.title)
 
         res_url_nokey = inspect_garment_url(
@@ -577,6 +595,7 @@ def _():
         time.sleep(0.35)
         kwargs.setdefault("api_key", "")
         kwargs.setdefault("use_cache", False)
+        kwargs.setdefault("use_local_vlm", False)
         return orig_img_fn(*args, **kwargs)
 
     def _slow_url(*args, **kwargs):
@@ -875,6 +894,7 @@ def _():
 
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
     orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
+    orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -882,6 +902,8 @@ def _():
             cache_path = td_path / ".gemini_model_cache.json"
             ai_inspector.GEMINI_MODEL_CACHE_PATH = cache_path
             ai_inspector.INSPECTOR_CACHE_PATH = td_path / "inspector_cache.sqlite"
+            ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            reset_gemini_cooldown()
             reset_gemini_model_cache(clear_disk=True)
 
             # Inspect 2400x3000 RGBA PNG -> Gemini receives compressed <=1024px JPEG Part
@@ -1064,6 +1086,7 @@ def _():
                 use_vision_hints=False,
                 client=client_both_503,
                 use_cache=False,
+                use_local_vlm=False,
             )
             assert res_both_fail.source == "local_fallback"
             assert client_both_503.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
@@ -1071,9 +1094,11 @@ def _():
             assert "gemini-3.5-flash-lite" in res_both_fail.reasoning_notes
             assert "gemini-3.8-flash" in res_both_fail.reasoning_notes
     finally:
+        reset_gemini_cooldown()
         reset_gemini_model_cache(clear_disk=True)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
         ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
+        ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:
@@ -1226,21 +1251,58 @@ def _():
 
 
 # ------------------------------------------------------------------ Check 7
-@check("Grounded online product lookup, fallback cascade, auto-enrich & POST /api/inspect/enrich")
+@check("Free DuckDuckGo + ingestor web lookup, pure Gemini Vision (no google_search), cooldown & POST /api/inspect/enrich")
 def _():
     import google.genai as real_genai
-    from google.genai.errors import ClientError
+    from urllib.parse import quote_plus
 
     cfg = load_all_configs()
     img_bytes = _png_bytes((24, 38, 72), (225, 225, 225))
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
     orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
+    orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
+    orig_web_lookup_fn = ai_inspector._free_web_product_lookup
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     prev_key = os.environ.pop("GEMINI_API_KEY", None)
 
-    class _GroundedSpyClient:
+    hollister_url = "https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie"
+    ddg_html = (
+        "<html><body>"
+        '<div class="result result--ad"><a class="result__a" href="https://duckduckgo.com/y.js?u3=ad">Ad</a></div>'
+        '<div class="result"><a class="result__a" href="https://www.pinterest.com/pin/123">Pinterest Pin</a></div>'
+        f'<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg={quote_plus(hollister_url)}">'
+        "Hollister Heavyweight Fleece Hoodie</a>"
+        '<a class="result__snippet">80% Cotton, 20% Recycled Polyester heavyweight brushed fleece.</a></div>'
+        "</body></html>"
+    )
+    product_html = (
+        "<html><head>"
+        '<script type="application/ld+json">'
+        '{"@context":"https://schema.org","@type":"Product",'
+        '"name":"Hollister Heavyweight Fleece Hoodie",'
+        '"brand":{"@type":"Brand","name":"Hollister"},'
+        '"description":"Soft brushed fleece pullover hoodie — 80% Cotton, 20% Recycled Polyester.",'
+        '"offers":{"@type":"Offer","price":"45.00","priceCurrency":"GBP"}}'
+        "</script></head><body>"
+        "<h1>Hollister Heavyweight Fleece Hoodie</h1>"
+        "<p>Material composition: 80% Cotton, 20% Recycled Polyester heavyweight fleece.</p>"
+        "</body></html>"
+    )
+
+    transport_calls: list[str] = []
+
+    def _mock_transport_handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        transport_calls.append(url_str)
+        if url_str.startswith(ai_inspector.DUCKDUCKGO_HTML_URL):
+            return httpx.Response(200, text=ddg_html)
+        if url_str == hollister_url:
+            return httpx.Response(200, text=product_html)
+        return httpx.Response(404, text="Not found")
+
+    class _PureGeminiSpyClient:
         init_count = 0
-        instances: list["_GroundedSpyClient"] = []
+        instances: list["_PureGeminiSpyClient"] = []
 
         def __init__(self, *, api_key=None, http_options=None, **kwargs):
             del api_key, http_options, kwargs
@@ -1250,149 +1312,32 @@ def _():
             self.models = SimpleNamespace(generate_content=self._generate_content)
 
         def _generate_content(self, *, model, contents, config):
+            assert getattr(config, "tools", None) is None, "Must NEVER send paid google_search tools!"
             self.calls.append({"model": model, "contents": contents, "config": config})
-            tools = getattr(config, "tools", None)
-            if tools:
-                return SimpleNamespace(
-                    text=json.dumps(
-                        {
-                            "title": "Hollister Heavyweight Fleece Hoodie",
-                            "brand": "Hollister",
-                            "sub_range": None,
-                            "category": "hoodie_sweatshirt",
-                            "estimated_size": "M",
-                            "fabric_composition": "70% Cotton, 30% Recycled Polyester",
-                            "fabric_summary": "70% Cotton / 30% Recycled Polyester heavyweight fleece",
-                            "description": "Soft brushed fleece pullover hoodie with double-lined hood.",
-                            "matched_url": "https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie",
-                            "title_confidence": 93,
-                            "brand_confidence": 96,
-                            "category_confidence": 95,
-                            "size_confidence": 88,
-                            "fabric_confidence": 94,
-                            "reasoning_notes": "Verified from Hollister product specification.",
-                        }
-                    ),
-                    candidates=[
-                        SimpleNamespace(
-                            grounding_metadata=SimpleNamespace(
-                                grounding_chunks=[
-                                    SimpleNamespace(
-                                        web=SimpleNamespace(
-                                            uri="https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie"
-                                        )
-                                    )
-                                ]
-                            )
-                        )
-                    ],
-                )
             return SimpleNamespace(
                 text=json.dumps(
                     {
-                        "title": "Hollister Hoodie",
+                        "title": "Hollister Heavyweight Fleece Hoodie",
                         "brand": "Hollister",
                         "sub_range": None,
                         "category": "hoodie_sweatshirt",
                         "estimated_size": "M",
-                        "fabric_composition": "Cotton blend fleece",
-                        "description": "Dark navy pullover hoodie.",
-                        "title_confidence": 82,
-                        "brand_confidence": 85,
-                        "category_confidence": 90,
+                        "fabric_composition": "80% Cotton, 20% Recycled Polyester",
+                        "fabric_summary": "80% Cotton / 20% Recycled Polyester heavyweight fleece",
+                        "description": "Soft brushed fleece pullover hoodie with double-lined hood.",
+                        "matched_url": hollister_url,
+                        "title_confidence": 93,
+                        "brand_confidence": 96,
+                        "category_confidence": 95,
                         "size_confidence": 88,
-                        "fabric_confidence": 65,
-                        "reasoning_notes": "Chest emblem visible.",
+                        "fabric_confidence": 94,
+                        "reasoning_notes": "Pure Gemini Flash Vision + free DuckDuckGo web product scrape.",
                     }
                 )
             )
 
         def close(self):
             return None
-
-    class _ToolsConflictSpyClient:
-        def __init__(self):
-            self.calls: list[dict] = []
-            self.models = SimpleNamespace(generate_content=self._generate_content)
-
-        def _generate_content(self, *, model, contents, config):
-            del model, contents
-            tools = getattr(config, "tools", None)
-            mime = getattr(config, "response_mime_type", None)
-            self.calls.append({"tools": tools, "mime": mime})
-            if tools and mime == "application/json":
-                raise ClientError(
-                    400,
-                    {
-                        "error": {
-                            "code": 400,
-                            "status": "INVALID_ARGUMENT",
-                            "message": "Tool use with a response mime type: 'application/json' is unsupported",
-                        }
-                    },
-                )
-            return SimpleNamespace(
-                text='Here is the verified product:\n```json\n'
-                '{"title":"Merino Half-Zip","brand":"Crew Clothing","sub_range":null,'
-                '"category":"knitwear_top","fabric_composition":"100% Extra-Fine Merino Wool",'
-                '"fabric_summary":"100% Extra-Fine Merino Wool fine knit",'
-                '"description":"Soft fine-gauge merino wool jumper.",'
-                '"title_confidence":90,"brand_confidence":95,"category_confidence":94,'
-                '"fabric_confidence":92,"reasoning_notes":"Matched official listing."}\n```',
-                candidates=[
-                    SimpleNamespace(
-                        grounding_metadata=SimpleNamespace(
-                            grounding_chunks=[
-                                SimpleNamespace(
-                                    web=SimpleNamespace(
-                                        uri="https://www.crewclothing.co.uk/p/merino-half-zip"
-                                    )
-                                )
-                            ]
-                        )
-                    )
-                ],
-            )
-
-    class _NoGroundingSpyClient:
-        def __init__(self):
-            self.calls: list[dict] = []
-            self.models = SimpleNamespace(generate_content=self._generate_content)
-
-        def _generate_content(self, *, model, contents, config):
-            del model, contents
-            tools = getattr(config, "tools", None)
-            self.calls.append({"tools": tools})
-            if tools:
-                raise ClientError(
-                    400,
-                    {
-                        "error": {
-                            "code": 400,
-                            "status": "INVALID_ARGUMENT",
-                            "message": "Google Search grounding is not supported on this model",
-                        }
-                    },
-                )
-            return SimpleNamespace(
-                text=json.dumps(
-                    {
-                        "title": "Merino Quarter-Zip",
-                        "brand": "Reiss",
-                        "sub_range": None,
-                        "category": "knitwear_top",
-                        "fabric_composition": "100% Merino Wool",
-                        "fabric_summary": "100% Merino Wool fine knit",
-                        "description": "Breathable fine merino knit.",
-                        "matched_url": None,
-                        "title_confidence": 85,
-                        "brand_confidence": 90,
-                        "category_confidence": 90,
-                        "fabric_confidence": 78,
-                        "reasoning_notes": "Standard structured generation used.",
-                    }
-                )
-            )
 
     class _LowConfImageClient:
         def __init__(self):
@@ -1401,6 +1346,7 @@ def _():
 
         def _generate_content(self, *, model, contents, config):
             del model, contents
+            assert getattr(config, "tools", None) is None
             self.calls.append({"tools": getattr(config, "tools", None)})
             return SimpleNamespace(
                 text=json.dumps(
@@ -1428,108 +1374,119 @@ def _():
             td_path = Path(td)
             ai_inspector.GEMINI_MODEL_CACHE_PATH = td_path / ".gemini_model_cache.json"
             ai_inspector.INSPECTOR_CACHE_PATH = td_path / "inspector_cache.sqlite"
+            ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            reset_gemini_cooldown()
             reset_gemini_model_cache(clear_disk=True)
-
-            # 1) Direct enrich_garment_from_details uses tools=[{"google_search": {}}] and returns grounded fields
-            direct_client = _GroundedSpyClient()
-            res_direct = enrich_garment_from_details(
-                "Hollister",
-                "Heavyweight Fleece Hoodie",
-                category="hoodie_sweatshirt",
-                image_bytes=img_bytes,
-                api_key="fake-key",
-                client=direct_client,
-                use_cache=False,
-            )
-            assert res_direct.source == "gemini"
-            assert res_direct.grounded is True
-            assert res_direct.brand == "Hollister"
-            assert res_direct.fabric_composition == "70% Cotton, 30% Recycled Polyester"
-            assert res_direct.fabric_confidence == 94
-            assert res_direct.matched_url == "https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie"
-            tools_sent = getattr(direct_client.calls[0]["config"], "tools", None)
-            assert tools_sent and hasattr(tools_sent[0], "google_search")
-
-            # Strict privacy check on enrich prompt
-            prompt_str = " ".join(
-                p for p in direct_client.calls[0]["contents"] if isinstance(p, str)
-            ).lower()
-            for term in (
-                str(int(cfg.profile.user.height_cm)),
-                str(int(cfg.profile.user.weight_kg)),
-                "height_cm",
-                "weight_kg",
-                "waist_inches",
-                "benchmark_garments",
-            ):
-                assert term.lower() not in prompt_str
-
-            # 2) Tools+JSON conflict falls back to grounded plain-text + extracts grounding_chunks URL
-            conflict_client = _ToolsConflictSpyClient()
-            res_conflict = enrich_garment_from_details(
-                "Crew Clothing",
-                "Merino Half-Zip",
-                api_key="fake-key",
-                client=conflict_client,
-                use_cache=False,
-            )
-            assert res_conflict.grounded is True
-            assert res_conflict.matched_url == "https://www.crewclothing.co.uk/p/merino-half-zip"
-            assert "100% Extra-Fine Merino Wool" in res_conflict.fabric_composition
-            assert len(conflict_client.calls) == 2
-
-            # 3) Unsupported grounding falls back cleanly to standard structured generation
-            noground_client = _NoGroundingSpyClient()
-            res_noground = enrich_garment_from_details(
-                "Reiss",
-                "Merino Quarter-Zip",
-                api_key="fake-key",
-                client=noground_client,
-                use_cache=False,
-            )
-            assert res_noground.source == "gemini"
-            assert res_noground.grounded is False
-            assert res_noground.fabric_composition == "100% Merino Wool"
-            assert len(noground_client.calls) == 2
-            assert noground_client.calls[0]["tools"] is not None
-            assert noground_client.calls[1]["tools"] is None
-
-            # 4) inspect_garment_image performs ONE single unified grounded call when brand+title >= 55%
             reset_inspector_cache()
-            _GroundedSpyClient.init_count = 0
-            _GroundedSpyClient.instances.clear()
-            real_genai.Client = _GroundedSpyClient  # type: ignore[misc]
+
+            mock_http = httpx.Client(transport=httpx.MockTransport(_mock_transport_handler))
+            try:
+                # 1) Direct _free_web_product_lookup parses DuckDuckGo HTML redirect, skips ads/pinterest, caches SQLite
+                w1 = _free_web_product_lookup("Hollister", "Heavyweight Fleece Hoodie", http_client=mock_http)
+                assert w1 is not None
+                assert w1["matched_url"] == hollister_url
+                assert "80% Cotton, 20% Recycled Polyester" in (w1["fabric"] or "")
+                assert len(transport_calls) == 2
+
+                w2 = _free_web_product_lookup("Hollister", "Heavyweight Fleece Hoodie", http_client=mock_http)
+                assert w2 is not None and w2["matched_url"] == hollister_url
+                assert len(transport_calls) == 2, "2nd lookup must hit SQLite web_lookup_cache"
+
+                # 2) enrich_garment_from_details uses free web lookup + pure Gemini (tools=None) & strict privacy
+                direct_client = _PureGeminiSpyClient()
+                res_direct = enrich_garment_from_details(
+                    "Hollister",
+                    "Heavyweight Fleece Hoodie",
+                    category="hoodie_sweatshirt",
+                    image_bytes=img_bytes,
+                    api_key="fake-key",
+                    client=direct_client,
+                    http_client=mock_http,
+                    use_cache=False,
+                )
+                assert res_direct.source == "gemini"
+                assert res_direct.grounded is True
+                assert res_direct.matched_url == hollister_url
+                assert res_direct.fabric_composition == "80% Cotton, 20% Recycled Polyester"
+                assert getattr(direct_client.calls[0]["config"], "tools", None) is None
+
+                prompt_str = " ".join(
+                    p for p in direct_client.calls[0]["contents"] if isinstance(p, str)
+                ).lower()
+                for term in (
+                    str(int(cfg.profile.user.height_cm)),
+                    str(int(cfg.profile.user.weight_kg)),
+                    "height_cm",
+                    "weight_kg",
+                    "waist_inches",
+                    "benchmark_garments",
+                ):
+                    assert term.lower() not in prompt_str
+
+                # 3) Free web lookup enriches even offline / during 429 cooldown with web-scraped fabric
+                res_offline_web = enrich_garment_from_details(
+                    "Hollister",
+                    "Heavyweight Fleece Hoodie",
+                    category="hoodie_sweatshirt",
+                    api_key="",
+                    http_client=mock_http,
+                    use_cache=True,
+                    use_local_vlm=False,
+                )
+                assert res_offline_web.grounded is True
+                assert res_offline_web.matched_url == hollister_url
+                assert "80% Cotton" in res_offline_web.fabric_composition
+                assert res_offline_web.fabric_confidence >= 80
+            finally:
+                mock_http.close()
+
+            # 4) inspect_garment_image performs ONE pure Gemini Vision call (tools=None) & exposes engine_badge
+            reset_inspector_cache()
+            _PureGeminiSpyClient.init_count = 0
+            _PureGeminiSpyClient.instances.clear()
+            real_genai.Client = _PureGeminiSpyClient  # type: ignore[misc]
             res_auto = inspect_garment_image(img_bytes, "hollister_hoodie.png", api_key="fake-key")
-            assert _GroundedSpyClient.init_count == 1
-            assert len(_GroundedSpyClient.instances[-1].calls) == 1
+            assert _PureGeminiSpyClient.init_count == 1
+            assert len(_PureGeminiSpyClient.instances[-1].calls) == 1
+            assert getattr(_PureGeminiSpyClient.instances[-1].calls[0]["config"], "tools", None) is None
             assert res_auto.source == "gemini"
             assert res_auto.model_used == "gemini-3.5-flash-lite"
-            assert res_auto.grounded is True
+            assert res_auto.engine_badge == "☁️ Gemini Flash (Free Tier)"
             assert res_auto.cached is False
             assert res_auto.estimated_size == "M"
             assert res_auto.size_confidence == 88
-            assert res_auto.fabric_composition == "70% Cotton, 30% Recycled Polyester"
-            assert res_auto.fabric_confidence == 94
-            assert res_auto.matched_url == "https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie"
+            assert res_auto.fabric_composition == "80% Cotton, 20% Recycled Polyester"
             assert res_auto.size_guide is not None
             assert "Hollister Size M" in res_auto.size_guide.display_summary
             real_genai.Client = orig_client_cls  # type: ignore[misc]
 
-            # 5) Low-confidence / generic image disables grounding fields cleanly (only 1 call)
+            # 5) Low-confidence / generic image (tools=None, only 1 call)
             reset_inspector_cache()
             low_client = _LowConfImageClient()
             res_low = inspect_garment_image(
-                img_bytes, "photo.png", api_key="fake-key", client=low_client
+                img_bytes, "photo.png", api_key="fake-key", client=low_client, use_local_vlm=False
             )
             assert len(low_client.calls) == 1
+            assert low_client.calls[0]["tools"] is None
             assert res_low.grounded is False
-            assert res_low.matched_url is None
 
-            # 6) POST /api/inspect/enrich endpoint (form, JSON, item_id photo attachment, 400 blank)
+            # 6) POST /api/inspect/enrich endpoint using mocked _free_web_product_lookup + pure Gemini Flash
             reset_inspector_cache()
+            ai_inspector._free_web_product_lookup = lambda *a, **kw: {
+                "matched_url": hollister_url,
+                "scraped_title": "Hollister Heavyweight Fleece Hoodie",
+                "scraped_brand": "Hollister",
+                "fabric": "80% Cotton, 20% Recycled Polyester",
+                "description": "Soft brushed fleece pullover hoodie.",
+                "price": 45.0,
+                "image_url": None,
+                "category": "hoodie_sweatshirt",
+                "snippets": ["80% Cotton, 20% Recycled Polyester heavyweight fleece"],
+                "page_excerpt": "80% Cotton, 20% Recycled Polyester",
+            }
             paths = _copy_workspace_to_temp(td_path / "ws")
             os.environ["GEMINI_API_KEY"] = "fake-key"
-            real_genai.Client = _GroundedSpyClient  # type: ignore[misc]
+            real_genai.Client = _PureGeminiSpyClient  # type: ignore[misc]
             with _ScopedAppWorkspace(paths):
                 with TestClient(app) as client:
                     r_form = client.post(
@@ -1544,10 +1501,10 @@ def _():
                     j_form = r_form.json()
                     assert j_form["grounded"] is True
                     assert j_form["brand"] == "Hollister"
-                    assert "70% Cotton" in j_form["fabric_composition"]
-                    assert j_form["matched_url"] == "https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie"
+                    assert "80% Cotton" in j_form["fabric_composition"]
+                    assert j_form["matched_url"] == hollister_url
+                    assert j_form["engine_badge"] == "☁️ Gemini Flash (Free Tier)"
 
-                    # Attach existing wardrobe item photo via item_id
                     with Session(app.state.engine) as s:
                         wi_with_photo = s.execute(
                             select(WardrobeItem).where(WardrobeItem.image_path.is_not(None))
@@ -1572,9 +1529,12 @@ def _():
                     )
                     assert r_blank.status_code == 400
     finally:
+        reset_gemini_cooldown()
         reset_gemini_model_cache(clear_disk=True)
+        ai_inspector._free_web_product_lookup = orig_web_lookup_fn
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
         ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
+        ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
         real_genai.Client = orig_client_cls  # type: ignore[misc]
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
@@ -1585,7 +1545,7 @@ def _():
         else:
             os.environ.pop("GEMINI_API_KEY", None)
 
-    return "Google Search grounding, fallback cascade, auto-enrich & /api/inspect/enrich OK"
+    return "Free DuckDuckGo+ingestor web lookup, pure Gemini Vision (no google_search) & /api/inspect/enrich OK"
 
 
 # ------------------------------------------------------------------ Check 8
@@ -1689,8 +1649,10 @@ def _():
 
 
 # ------------------------------------------------------------------ Check 9
-@check("Single-pass grounded inspection, SQLite SHA-256 cache, 429 failover & brand size guide resolution into fit_engine")
+@check("3-Tier Hybrid AI Pipeline: Cache, Pure Gemini + 5-min 429 cooldown, MLX VLM Tier-3, Free Web Lookup & Brand Size Guides")
 def _():
+    import types as py_types
+    from urllib.parse import quote_plus
     import google.genai as real_genai
     from google.genai.errors import ClientError
 
@@ -1698,12 +1660,17 @@ def _():
     orig_client_cls = real_genai.Client
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
     orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
+    orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
+    orig_vlm_cached_fn = ai_inspector._is_local_vlm_cached
+    orig_sys_mlx = sys.modules.get("mlx_vlm", ...)
+    orig_sys_mlx_prompt = sys.modules.get("mlx_vlm.prompt_utils", ...)
+    orig_sys_mlx_utils = sys.modules.get("mlx_vlm.utils", ...)
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     prev_key = os.environ.pop("GEMINI_API_KEY", None)
 
-    class _SinglePassGroundedSpy:
+    class _PureVisionSpy:
         init_count = 0
-        instances: list["_SinglePassGroundedSpy"] = []
+        instances: list["_PureVisionSpy"] = []
 
         def __init__(self, *, api_key=None, http_options=None, **kwargs):
             del api_key, http_options, kwargs
@@ -1713,10 +1680,8 @@ def _():
             self.models = SimpleNamespace(generate_content=self._generate_content)
 
         def _generate_content(self, *, model, contents, config):
+            assert getattr(config, "tools", None) is None, "Must NEVER send paid google_search tools!"
             self.calls.append({"model": model, "contents": contents, "config": config})
-            tools = getattr(config, "tools", None)
-            if not tools:
-                raise AssertionError("Expected google_search grounding tool in single-pass inspect call")
             return SimpleNamespace(
                 text=json.dumps(
                     {
@@ -1728,35 +1693,22 @@ def _():
                         "fabric_composition": "100% Cotton Twill shell, Cotton Tartan lining",
                         "fabric_summary": "100% Cotton Twill shell — durable water-repellent weave",
                         "description": "Classic navy Harrington jacket with funnel collar and golden eagle crest.",
-                        "matched_url": "https://www.lyleandscott.com/uk/harrington-jacket-navy",
                         "title_confidence": 92,
                         "brand_confidence": 95,
                         "category_confidence": 94,
                         "size_confidence": 90,
                         "fabric_confidence": 91,
-                        "reasoning_notes": "Golden eagle crest and funnel neck matched via Google Search.",
+                        "reasoning_notes": "Golden eagle crest and funnel collar identified visually.",
                     }
-                ),
-                candidates=[
-                    SimpleNamespace(
-                        grounding_metadata=SimpleNamespace(
-                            grounding_chunks=[
-                                SimpleNamespace(
-                                    web=SimpleNamespace(
-                                        uri="https://www.lyleandscott.com/uk/harrington-jacket-navy"
-                                    )
-                                )
-                            ]
-                        )
-                    )
-                ],
+                )
             )
 
         def close(self):
             return None
 
     class _RateLimitFailoverSpy:
-        def __init__(self):
+        def __init__(self, *, fail_both: bool = False):
+            self.fail_both = fail_both
             self.calls: list[str] = []
             self.list_calls = 0
             self.models = SimpleNamespace(
@@ -1769,9 +1721,10 @@ def _():
             return []
 
         def _generate_content(self, *, model, contents, config):
-            del contents, config
+            del contents
+            assert getattr(config, "tools", None) is None
             self.calls.append(model)
-            if model == "gemini-3.5-flash-lite":
+            if model == "gemini-3.5-flash-lite" or self.fail_both:
                 raise ClientError(
                     429,
                     {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Free-tier RPM quota exceeded"}},
@@ -1787,7 +1740,6 @@ def _():
                         "fabric_composition": "100% Waxed Cotton",
                         "fabric_summary": "100% Waxed Cotton canvas",
                         "description": "Navy waxed cotton field jacket.",
-                        "matched_url": "https://www.crewclothing.co.uk/p/waxed-jacket",
                         "title_confidence": 90,
                         "brand_confidence": 92,
                         "category_confidence": 93,
@@ -1795,18 +1747,7 @@ def _():
                         "fabric_confidence": 88,
                         "reasoning_notes": "Recovered via gemini-3.8-flash failover.",
                     }
-                ),
-                candidates=[
-                    SimpleNamespace(
-                        grounding_metadata=SimpleNamespace(
-                            grounding_chunks=[
-                                SimpleNamespace(
-                                    web=SimpleNamespace(uri="https://www.crewclothing.co.uk/p/waxed-jacket")
-                                )
-                            ]
-                        )
-                    )
-                ],
+                )
             )
 
     class _UnknownBrandSizeGuideClient:
@@ -1815,6 +1756,7 @@ def _():
             self.models = SimpleNamespace(generate_content=self._generate_content)
 
         def _generate_content(self, *, model, contents, config):
+            assert getattr(config, "tools", None) is None
             self.calls.append({"model": model, "contents": contents, "config": config})
             return SimpleNamespace(
                 text=json.dumps(
@@ -1852,85 +1794,277 @@ def _():
             inspector_cache_db = td_path / "inspector_cache.sqlite"
             ai_inspector.GEMINI_MODEL_CACHE_PATH = cache_model_path
             ai_inspector.INSPECTOR_CACHE_PATH = inspector_cache_db
+            ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            reset_gemini_cooldown()
+            reset_local_vlm_cache()
             reset_gemini_model_cache(clear_disk=True)
             reset_inspector_cache()
 
             lyle_img = _png_bytes((22, 34, 58), (210, 175, 65))
             other_img = _png_bytes((40, 62, 48), (225, 225, 225))
+            vlm_img = _png_bytes((18, 52, 84), (215, 195, 110))
+            fallback_img = _png_bytes((85, 25, 35), (220, 220, 220))
 
-            # (a) Single-pass unified inspection + SQLite SHA-256 cache hit on repeat upload
-            single_spy = _SinglePassGroundedSpy()
+            # (a) Tier-1 cache hit & Tier-2 pure Gemini Vision (no google_search tools)
+            assert 'tools=[{"google_search"' not in (ROOT / "app" / "ai_inspector.py").read_text(encoding="utf-8")
+            pure_spy = _PureVisionSpy()
             res1 = inspect_garment_image(
                 lyle_img,
                 "IMG_9901.png",
                 api_key="fake-key",
-                client=single_spy,
+                client=pure_spy,
+                use_local_vlm=False,
             )
-            assert len(single_spy.calls) == 1, f"Expected 1 unified API call, got {len(single_spy.calls)}"
-            assert single_spy.calls[0]["model"] == "gemini-3.5-flash-lite"
+            assert len(pure_spy.calls) == 1
+            assert getattr(pure_spy.calls[0]["config"], "tools", None) is None
+            assert pure_spy.calls[0]["model"] == "gemini-3.5-flash-lite"
             assert res1.source == "gemini"
             assert res1.model_used == "gemini-3.5-flash-lite"
-            assert res1.grounded is True
+            assert res1.engine_badge == "☁️ Gemini Flash (Free Tier)"
+            assert res1.grounded is False
             assert res1.cached is False
             assert res1.brand == "Lyle & Scott"
             assert res1.estimated_size == "M"
-            assert res1.matched_url == "https://www.lyleandscott.com/uk/harrington-jacket-navy"
             assert res1.size_guide is not None
             assert 'Lyle & Scott Size M → Chest 96–101cm / 38–40"' in res1.size_guide.display_summary
 
-            # Repeat upload of exact same image bytes -> 0 new API calls, cached=True
+            # Repeat upload hits Tier-1 SHA-256 SQLite cache with 0 API calls
             res2 = inspect_garment_image(
                 lyle_img,
                 "renamed_harrington.png",
                 api_key="fake-key",
-                client=single_spy,
+                client=pure_spy,
+                use_local_vlm=False,
             )
-            assert len(single_spy.calls) == 1, "Repeat upload must hit SHA-256 SQLite cache with 0 API calls"
+            assert len(pure_spy.calls) == 1, "Repeat upload must hit Tier-1 SHA-256 cache with 0 API calls"
             assert res2.cached is True
+            assert res2.engine_badge == "⚡ Cached"
             assert res2.source == "gemini"
             assert res2.title == res1.title
-            assert res2.matched_url == res1.matched_url
             assert res2.size_guide is not None
-
-            # Re-enrich lookup for cached (brand, title) -> 0 new API calls
-            res_enr = enrich_garment_from_details(
-                "Lyle & Scott",
-                "Harrington Jacket",
-                category="outerwear",
-                size_label="M",
-                api_key="fake-key",
-                client=single_spy,
-            )
-            assert len(single_spy.calls) == 1, "(brand, title) enrich lookup must hit SQLite cache with 0 API calls"
-            assert res_enr.cached is True
-            assert res_enr.size_guide is not None
 
             assert inspector_cache_db.is_file()
             c_conn = sqlite3.connect(inspector_cache_db)
             try:
                 img_cnt = c_conn.execute("SELECT COUNT(*) FROM image_inspection_cache").fetchone()[0]
-                enr_cnt = c_conn.execute("SELECT COUNT(*) FROM product_enrichment_cache").fetchone()[0]
             finally:
                 c_conn.close()
-            assert img_cnt >= 1 and enr_cnt >= 1
+            assert img_cnt >= 1
 
-            # (b) 429 RESOURCE_EXHAUSTED failover from gemini-3.5-flash-lite -> gemini-3.8-flash
-            failover_client = _RateLimitFailoverSpy()
+            # (b) Tier-2 429 failover (3.5-flash-lite -> 3.8-flash) + 5-min cooldown when both hit 429
+            failover_client = _RateLimitFailoverSpy(fail_both=False)
             res_429 = inspect_garment_image(
                 other_img,
                 "crew_jacket.png",
                 api_key="fake-key",
                 client=failover_client,
                 use_cache=False,
+                use_local_vlm=False,
             )
             assert res_429.source == "gemini"
             assert res_429.model_used == "gemini-3.8-flash"
-            assert res_429.grounded is True
             assert failover_client.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
-            assert failover_client.list_calls == 0
+            assert not is_gemini_in_cooldown()
             assert not cache_model_path.exists()
 
-            # (c) Brand-specific size guide resolution & fit_engine.py integration
+            # Exhaust both models with 429 -> records 5-minute cooldown
+            double_429_client = _RateLimitFailoverSpy(fail_both=True)
+            res_cool = inspect_garment_image(
+                fallback_img,
+                "mens_navy_jumper.png",
+                api_key="fake-key",
+                client=double_429_client,
+                use_cache=False,
+                use_local_vlm=False,
+            )
+            assert res_cool.source == "local_fallback"
+            assert res_cool.engine_badge == "🧭 Local FashionSigLIP"
+            assert double_429_client.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+            assert is_gemini_in_cooldown()
+            assert (GEMINI_RATE_LIMIT_COOLDOWN_SECONDS - 10) <= gemini_cooldown_remaining() <= GEMINI_RATE_LIMIT_COOLDOWN_SECONDS
+
+            # During active cooldown, Tier 2 is skipped completely (0 Gemini calls!)
+            skipped_spy = _PureVisionSpy()
+            res_skipped = inspect_garment_image(
+                fallback_img,
+                "mens_navy_jumper.png",
+                api_key="fake-key",
+                client=skipped_spy,
+                use_cache=False,
+                use_local_vlm=False,
+            )
+            assert len(skipped_spy.calls) == 0, "Cooldown must skip Tier-2 Gemini calls completely!"
+            assert res_skipped.source == "local_fallback"
+            assert "cooldown" in res_skipped.reasoning_notes.lower()
+
+            # (c) Tier-3 mocked mlx-vlm (Qwen2.5-VL-3B-Instruct-4bit) parsing & cooldown routing
+            vlm_calls: list[dict] = []
+            fake_mlx_vlm = py_types.ModuleType("mlx_vlm")
+            fake_mlx_prompt = py_types.ModuleType("mlx_vlm.prompt_utils")
+            fake_mlx_utils = py_types.ModuleType("mlx_vlm.utils")
+
+            fake_mlx_vlm.load = lambda repo_id, **kw: (SimpleNamespace(repo=repo_id), SimpleNamespace(tok="proc"))  # type: ignore[attr-defined]
+            fake_mlx_utils.load_config = lambda repo_id, **kw: {"model_type": "qwen2_5_vl"}  # type: ignore[attr-defined]
+            fake_mlx_prompt.apply_chat_template = (  # type: ignore[attr-defined]
+                lambda processor, config, prompt, num_images=1, **kw: f"<|im_start|>{prompt}<|im_end|>"
+            )
+
+            def _fake_mlx_generate(model, processor, prompt, *, image=None, max_tokens=512, verbose=False, **kw):
+                del processor, verbose, kw
+                vlm_calls.append({"repo": model.repo, "image": list(image or []), "max_tokens": max_tokens, "prompt": prompt})
+                assert image and Path(image[0]).is_file(), "Expected readable temp JPEG image for mlx_vlm.generate"
+                return SimpleNamespace(
+                    text=json.dumps(
+                        {
+                            "title": "Lyle & Scott Harrington Jacket",
+                            "brand": "Lyle & Scott",
+                            "sub_range": None,
+                            "category": "outerwear",
+                            "estimated_size": "M",
+                            "fabric_composition": "100% Cotton Twill shell, Tartan lining",
+                            "fabric_summary": "100% Cotton Twill shell — durable water-repellent weave",
+                            "description": "Classic navy Harrington jacket identified locally.",
+                            "title_confidence": 89,
+                            "brand_confidence": 92,
+                            "category_confidence": 91,
+                            "size_confidence": 84,
+                            "fabric_confidence": 86,
+                            "reasoning_notes": "Parsed on Apple Silicon MLX VLM.",
+                        }
+                    )
+                )
+
+            fake_mlx_vlm.generate = _fake_mlx_generate  # type: ignore[attr-defined]
+            sys.modules["mlx_vlm"] = fake_mlx_vlm
+            sys.modules["mlx_vlm.prompt_utils"] = fake_mlx_prompt
+            sys.modules["mlx_vlm.utils"] = fake_mlx_utils
+            ai_inspector._is_local_vlm_cached = lambda *a, **kw: True  # type: ignore[assignment]
+            reset_local_vlm_cache()
+
+            direct_vlm = _inspect_with_local_mlx_vlm(vlm_img, "IMG_4411.png")
+            assert direct_vlm is not None
+            assert direct_vlm.source == "local_vlm"
+            assert direct_vlm.model_used == DEFAULT_LOCAL_VLM_MODEL
+            assert direct_vlm.engine_badge == "🖥️ Local M3 VLM (Qwen2.5-VL-3B)"
+            assert direct_vlm.brand == "Lyle & Scott"
+            assert direct_vlm.estimated_size == "M"
+            assert len(vlm_calls) == 1
+
+            # During active 429 cooldown, inspect_garment_image skips Tier 2 and runs Tier 3 MLX VLM, then caches in Tier 1!
+            tier3_res = inspect_garment_image(
+                vlm_img,
+                "IMG_4411.png",
+                api_key="fake-key",
+                client=skipped_spy,
+                use_local_vlm=True,
+            )
+            assert len(skipped_spy.calls) == 0
+            assert tier3_res.source == "local_vlm"
+            assert tier3_res.cached is False
+            assert tier3_res.engine_badge == "🖥️ Local M3 VLM (Qwen2.5-VL-3B)"
+            assert tier3_res.size_guide is not None
+            assert 'Lyle & Scott Size M → Chest 96–101cm / 38–40"' in tier3_res.size_guide.display_summary
+            assert len(vlm_calls) == 2
+
+            # Repeat upload of Tier-3 VLM image now hits Tier-1 SQLite cache (0 VLM & 0 Gemini calls!)
+            tier1_from_vlm = inspect_garment_image(
+                vlm_img,
+                "IMG_4411_copy.png",
+                api_key="fake-key",
+                client=skipped_spy,
+                use_local_vlm=True,
+            )
+            assert tier1_from_vlm.cached is True
+            assert tier1_from_vlm.engine_badge == "⚡ Cached"
+            assert len(vlm_calls) == 2
+
+            # Restore real module references before running web/size-guide checks
+            reset_local_vlm_cache()
+            ai_inspector._is_local_vlm_cached = orig_vlm_cached_fn  # type: ignore[assignment]
+            for mod_name, orig_mod in (
+                ("mlx_vlm", orig_sys_mlx),
+                ("mlx_vlm.prompt_utils", orig_sys_mlx_prompt),
+                ("mlx_vlm.utils", orig_sys_mlx_utils),
+            ):
+                if orig_mod is ...:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = orig_mod
+
+            # (d) Free _free_web_product_lookup enrichment without google_search (works even during cooldown)
+            lyle_url = "https://www.lyleandscott.com/uk/harrington-jacket-navy"
+            ddg_lyle_html = (
+                "<html><body>"
+                f'<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg={quote_plus(lyle_url)}">'
+                "Lyle &amp; Scott Harrington Jacket Navy</a>"
+                '<a class="result__snippet">Shell: 100% Cotton Twill with signature tartan lining.</a></div>'
+                "</body></html>"
+            )
+            lyle_prod_html = (
+                "<html><head>"
+                '<script type="application/ld+json">'
+                '{"@context":"https://schema.org","@type":"Product",'
+                '"name":"Lyle & Scott Harrington Jacket",'
+                '"brand":{"@type":"Brand","name":"Lyle & Scott"},'
+                '"description":"Classic navy Harrington jacket in 100% Cotton Twill.",'
+                '"offers":{"@type":"Offer","price":"115.00","priceCurrency":"GBP"}}'
+                "</script></head><body>"
+                "<h1>Lyle &amp; Scott Harrington Jacket</h1>"
+                "<p>Fabric composition: 100% Cotton Twill shell, Cotton Tartan lining.</p>"
+                "</body></html>"
+            )
+            mock_web_http = httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, text=ddg_lyle_html)
+                    if str(req.url).startswith(ai_inspector.DUCKDUCKGO_HTML_URL)
+                    else (httpx.Response(200, text=lyle_prod_html) if str(req.url) == lyle_url else httpx.Response(404))
+                )
+            )
+            try:
+                res_web_enr = enrich_garment_from_details(
+                    "Lyle & Scott",
+                    "Harrington Jacket",
+                    category="outerwear",
+                    size_label="M",
+                    api_key="fake-key",
+                    client=skipped_spy,
+                    http_client=mock_web_http,
+                    use_local_vlm=False,
+                    use_cache=True,
+                )
+                assert len(skipped_spy.calls) == 0, "Enrichment must respect cooldown and still succeed via free web scrape!"
+                assert res_web_enr.grounded is True
+                assert res_web_enr.matched_url == lyle_url
+                assert "100% Cotton" in res_web_enr.fabric_composition
+                assert res_web_enr.size_guide is not None
+
+                # Repeat enrich hits (brand, title) cache with 0 HTTP & 0 Gemini calls
+                res_web_cached = enrich_garment_from_details(
+                    "Lyle & Scott",
+                    "Harrington Jacket",
+                    category="outerwear",
+                    size_label="M",
+                    api_key="fake-key",
+                    client=skipped_spy,
+                    http_client=None,
+                    allow_web_lookup=False,
+                )
+                assert res_web_cached.cached is True
+                assert res_web_cached.engine_badge == "⚡ Cached"
+                c_conn2 = sqlite3.connect(inspector_cache_db)
+                try:
+                    enr_cnt = c_conn2.execute("SELECT COUNT(*) FROM product_enrichment_cache").fetchone()[0]
+                    web_cnt = c_conn2.execute("SELECT COUNT(*) FROM web_lookup_cache").fetchone()[0]
+                finally:
+                    c_conn2.close()
+                assert enr_cnt >= 1 and web_cnt >= 1
+            finally:
+                mock_web_http.close()
+
+            # Reset cooldown before brand size guide + FastAPI endpoint checks
+            reset_gemini_cooldown()
+
+            # Brand-specific size guide resolution & fit_engine.py integration
             expected_9 = [
                 "Lyle & Scott",
                 "Crew Clothing",
@@ -1963,14 +2097,14 @@ def _():
             assert g_ms.inseam_in == (30.0, 30.0)
             assert 'M&S Autograph Size 32x30 → Waist 81.3cm / 32"' in g_ms.display_summary
 
-            # Unknown brand lookup -> 1 Gemini call then SQLite cache hit (0 API calls)
+            # Unknown brand lookup -> 1 pure Gemini JSON call (tools=None) then SQLite cache hit (0 API calls)
             barbour_spy = _UnknownBrandSizeGuideClient()
             g_barbour_1 = resolve_brand_size_guide(
                 "Barbour", "outerwear", "M", allow_gemini=True, api_key="fake-key", client=barbour_spy
             )
             assert g_barbour_1 is not None
             assert len(barbour_spy.calls) == 1
-            assert g_barbour_1.source in ("gemini", "gemini_grounded")
+            assert g_barbour_1.source == "gemini"
             assert g_barbour_1.chest_cm == (99.0, 104.0)
             g_barbour_2 = resolve_brand_size_guide(
                 "Barbour", "outerwear", "M", allow_gemini=False, api_key=""
@@ -2066,9 +2200,10 @@ def _():
             ws_paths = _copy_workspace_to_temp(td_path / "ws")
             os.environ["GEMINI_API_KEY"] = "fake-key"
             reset_inspector_cache()
-            _SinglePassGroundedSpy.init_count = 0
-            _SinglePassGroundedSpy.instances.clear()
-            real_genai.Client = _SinglePassGroundedSpy  # type: ignore[misc]
+            reset_gemini_cooldown()
+            _PureVisionSpy.init_count = 0
+            _PureVisionSpy.instances.clear()
+            real_genai.Client = _PureVisionSpy  # type: ignore[misc]
             with _ScopedAppWorkspace(ws_paths):
                 with TestClient(app) as client:
                     # 1) GET /api/size-guide
@@ -2081,7 +2216,7 @@ def _():
                     assert sg_json["resolved"] is True
                     assert 'Lyle & Scott Size M → Chest 96–101cm / 38–40"' in sg_json["display"]
 
-                    # 2) POST /api/inspect/image single pass + repeat SHA-256 cache hit
+                    # 2) POST /api/inspect/image pure vision + repeat SHA-256 cache hit
                     api_img = _png_bytes((15, 25, 45), (200, 170, 60))
                     r_up1 = client.post(
                         "/api/inspect/image",
@@ -2090,11 +2225,12 @@ def _():
                     assert r_up1.status_code == 200, r_up1.text
                     j_up1 = r_up1.json()
                     assert j_up1["cached"] is False
-                    assert j_up1["grounded"] is True
+                    assert j_up1["grounded"] is False
                     assert j_up1["model_used"] == "gemini-3.5-flash-lite"
+                    assert j_up1["engine_badge"] == "☁️ Gemini Flash (Free Tier)"
                     assert j_up1["size_guide"] is not None
-                    assert _SinglePassGroundedSpy.init_count == 1
-                    assert len(_SinglePassGroundedSpy.instances[-1].calls) == 1
+                    assert _PureVisionSpy.init_count == 1
+                    assert len(_PureVisionSpy.instances[-1].calls) == 1
 
                     r_up2 = client.post(
                         "/api/inspect/image",
@@ -2103,8 +2239,9 @@ def _():
                     assert r_up2.status_code == 200, r_up2.text
                     j_up2 = r_up2.json()
                     assert j_up2["cached"] is True
+                    assert j_up2["engine_badge"] == "⚡ Cached"
                     assert j_up2["title"] == j_up1["title"]
-                    assert _SinglePassGroundedSpy.init_count == 1
+                    assert _PureVisionSpy.init_count == 1
 
                     # 3) POST /api/wardrobe/upload persists size_guide, updates measurements & OOB fit panel
                     real_genai.Client = orig_client_cls  # type: ignore[misc]
@@ -2161,9 +2298,22 @@ def _():
                         assert edited_lyle.measurements["chest"]["min"] == 45.0
                         assert edited_lyle.measurements["chest"]["max"] == 47.0
     finally:
+        reset_gemini_cooldown()
+        reset_local_vlm_cache()
         reset_gemini_model_cache(clear_disk=True)
+        ai_inspector._is_local_vlm_cached = orig_vlm_cached_fn  # type: ignore[assignment]
+        for mod_name, orig_mod in (
+            ("mlx_vlm", orig_sys_mlx),
+            ("mlx_vlm.prompt_utils", orig_sys_mlx_prompt),
+            ("mlx_vlm.utils", orig_sys_mlx_utils),
+        ):
+            if orig_mod is ...:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = orig_mod
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
         ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
+        ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
         real_genai.Client = orig_client_cls  # type: ignore[misc]
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
@@ -2174,7 +2324,7 @@ def _():
         else:
             os.environ.pop("GEMINI_API_KEY", None)
 
-    return "Single-pass grounded inspection, SQLite SHA-256 cache, 429 failover & brand size guide resolution OK"
+    return "3-Tier Hybrid AI (Cache, Pure Gemini+Cooldown, Mocked MLX VLM, Free Web Lookup & Brand Size Guides) OK"
 
 
 if __name__ == "__main__":

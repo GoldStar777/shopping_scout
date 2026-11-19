@@ -22,7 +22,8 @@ open_clip_torch>=2.24
 pillow>=10.0
 numpy>=1.26
 scikit-learn>=1.4
-google-genai>=1.0        # optional; regex fallback when no API key
+google-genai>=1.0        # optional; free-tier Gemini Vision + local fallback when no API key
+mlx-vlm>=0.3.0; sys_platform == "darwin" and platform_machine == "arm64"  # optional Apple Silicon local VLM fallback
 
 # Milestone 4 — web app
 fastapi>=0.110

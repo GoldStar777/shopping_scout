@@ -315,13 +315,26 @@
     const matchedWrap = banner.querySelector("[data-ai-matched-url-wrap]");
     const matchedLink = banner.querySelector("[data-ai-matched-url-link]");
 
-    banner.classList.remove("hidden", "bg-rose-50", "border-rose-200", "bg-indigo-50/70", "border-indigo-200", "bg-slate-50", "border-slate-200");
+    banner.classList.remove(
+      "hidden",
+      "bg-rose-50",
+      "border-rose-200",
+      "bg-indigo-50/70",
+      "border-indigo-200",
+      "bg-emerald-50/70",
+      "border-emerald-200",
+      "bg-sky-50/70",
+      "border-sky-200",
+      "bg-slate-50",
+      "border-slate-200"
+    );
 
     if (options.error) {
       banner.classList.add("bg-rose-50", "border-rose-200");
       if (sourceBadge) {
         sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-800 border border-rose-200";
         sourceBadge.textContent = "Inspector Notice";
+        sourceBadge.removeAttribute("title");
       }
       if (notesEl) notesEl.textContent = options.error;
       if (urlThumbWrap) urlThumbWrap.classList.add("hidden");
@@ -331,19 +344,39 @@
       return;
     }
 
+    const isCached = Boolean(options.cached);
     const isGemini = options.source === "gemini";
-    banner.classList.add(isGemini ? "bg-indigo-50/70" : "bg-slate-50", isGemini ? "border-indigo-200" : "border-slate-200");
+    const isLocalVlm = options.source === "local_vlm";
+
+    if (isCached) {
+      banner.classList.add("bg-emerald-50/70", "border-emerald-200");
+    } else if (isGemini) {
+      banner.classList.add("bg-indigo-50/70", "border-indigo-200");
+    } else if (isLocalVlm) {
+      banner.classList.add("bg-sky-50/70", "border-sky-200");
+    } else {
+      banner.classList.add("bg-slate-50", "border-slate-200");
+    }
+
     if (sourceBadge) {
-      sourceBadge.className = isGemini
-        ? "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white"
-        : "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-200";
-      if (isGemini) {
-        let label = options.modelUsed ? "Gemini · " + options.modelUsed : "Gemini Flash";
-        if (options.grounded) label += " · Grounded";
-        if (options.cached) label += " · Cached";
-        sourceBadge.textContent = label;
+      if (isCached) {
+        sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-600 text-white";
+        sourceBadge.textContent = "⚡ Cached";
+        sourceBadge.title = options.modelUsed ? "Cached result (" + options.modelUsed + ")" : "Cached in SQLite";
+      } else if (isGemini) {
+        sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white";
+        sourceBadge.textContent = options.grounded
+          ? "☁️ Gemini Flash (Free Tier) · Web Verified"
+          : "☁️ Gemini Flash (Free Tier)";
+        sourceBadge.title = options.modelUsed || "";
+      } else if (isLocalVlm) {
+        sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-700 text-white";
+        sourceBadge.textContent = options.engineBadge || "🖥️ Local M3 VLM (Qwen2.5-VL-3B)";
+        sourceBadge.title = options.modelUsed || "";
       } else {
-        sourceBadge.textContent = "Offline Fallback";
+        sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-200";
+        sourceBadge.textContent = options.engineBadge || "🧭 Local FashionSigLIP";
+        sourceBadge.removeAttribute("title");
       }
     }
     if (notesEl) {
@@ -447,6 +480,7 @@
     setBanner(form, {
       source: data.source,
       modelUsed: data.model_used || null,
+      engineBadge: data.engine_badge || null,
       grounded: Boolean(data.grounded),
       cached: Boolean(data.cached),
       matchedUrl: data.matched_url || null,
@@ -726,16 +760,24 @@
       }
 
       if (statusEl) {
-        if (payload.source === "gemini") {
-          let msg = payload.grounded
-            ? "✓ Verified via Google Search"
-            : "✓ Enriched via Gemini";
-          if (payload.cached) msg += " (cached)";
-          statusEl.textContent = msg;
+        if (payload.cached) {
+          statusEl.textContent = "⚡ Cached";
           statusEl.className = "text-[10px] text-emerald-700 font-medium";
+        } else if (payload.source === "gemini") {
+          statusEl.textContent = payload.grounded
+            ? "✓ Verified via Web + ☁️ Gemini Flash (Free Tier)"
+            : "✓ Enriched via ☁️ Gemini Flash (Free Tier)";
+          statusEl.className = "text-[10px] text-emerald-700 font-medium";
+        } else if (payload.source === "local_vlm") {
+          statusEl.textContent = payload.engine_badge || "✓ 🖥️ Local M3 VLM (Qwen2.5-VL-3B)";
+          statusEl.className = "text-[10px] text-sky-700 font-medium";
         } else {
-          statusEl.textContent = payload.reasoning_notes || "Offline fallback used.";
-          statusEl.className = "text-[10px] text-amber-800";
+          statusEl.textContent = payload.grounded
+            ? "✓ Verified via Free Web Lookup"
+            : (payload.reasoning_notes || "🧭 Local FashionSigLIP fallback used.");
+          statusEl.className = payload.grounded
+            ? "text-[10px] text-emerald-700 font-medium"
+            : "text-[10px] text-amber-800";
         }
       }
     } catch (err) {
