@@ -3,7 +3,7 @@
   if (window.__wsAiAutofillInitialized) return;
   window.__wsAiAutofillInitialized = true;
 
-  const CLIENT_INSPECT_TIMEOUT_MS = 28000;
+  const CLIENT_INSPECT_TIMEOUT_MS = 50000;
 
   function applyConfidenceBadge(badgeEl, rawConf, zeroHint) {
     if (!badgeEl) return;

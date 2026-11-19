@@ -95,7 +95,7 @@ GEMINI_MODEL: str = (
     _normalize_model_name(os.environ.get("GEMINI_MODEL", "")) or DEFAULT_GEMINI_MODEL
 )
 GEMINI_MODELS: tuple[str, ...] = (GEMINI_MODEL,)
-GEMINI_HTTP_TIMEOUT_MS = 12_000
+GEMINI_HTTP_TIMEOUT_MS = 6_000
 GEMINI_IMAGE_MAX_EDGE_PX: int = 1024
 GEMINI_IMAGE_JPEG_QUALITY: int = 85
 GEMINI_MODEL_CACHE_PATH: Path = PROJECT_ROOT / "data" / ".gemini_model_cache.json"
@@ -1608,13 +1608,13 @@ def _is_transient_gemini_error(exc: Exception) -> bool:
         code = getattr(err, "code", None)
         status_code = getattr(err, "status_code", None)
         resp_code = getattr(getattr(err, "response", None), "status_code", None)
-        if code in (429, 503) or status_code in (429, 503) or resp_code in (429, 503):
+        if code in (429, 503, 504) or status_code in (429, 503, 504) or resp_code in (429, 503, 504):
             return True
         status = str(getattr(err, "status", "") or "").upper()
         if status in ("UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED"):
             return True
         text = str(err)
-        if re.search(r"\b(?:503|429)\b", text):
+        if re.search(r"\b(?:503|504|429)\b", text):
             return True
         upper = text.upper()
         if any(marker in upper for marker in _TRANSIENT_ERROR_SUBSTRINGS):
@@ -1693,6 +1693,7 @@ def _invoke_with_failover(
     config: Any,
     *,
     primary_model: Optional[str] = None,
+    skip_transient_retry: bool = False,
 ) -> tuple[Any, str]:
     resolved_primary = _normalize_model_name(primary_model) or _resolve_primary_model()
     try:
@@ -1738,6 +1739,14 @@ def _invoke_with_failover(
                 raise RuntimeError(err_msg[:450]) from retry_exc
 
         if _is_transient_gemini_error(exc):
+            if skip_transient_retry:
+                log.warning(
+                    "Gemini model %s hit transient error (%s); skipping second Gemini retry because local VLM is cached",
+                    resolved_primary,
+                    exc,
+                )
+                raise RuntimeError(first_err[:450]) from exc
+
             primary_tokens = set(re.split(r"[^a-z0-9]+", resolved_primary.lower()))
             primary_is_lite = "lite" in primary_tokens
             if primary_is_lite:
@@ -1839,6 +1848,7 @@ def _call_gemini(
     client: Any = None,
     preferred_model: Optional[str] = None,
     response_schema: Any = _GeminiExtractionSchema,
+    skip_transient_retry: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """Call pure Gemini Flash structured JSON (zero paid grounding tools)."""
     from google import genai
@@ -1864,6 +1874,7 @@ def _call_gemini(
             contents,
             config,
             primary_model=preferred_model,
+            skip_transient_retry=skip_transient_retry,
         )
         return _extract_response_payload(response), used_model
     finally:
@@ -1881,6 +1892,7 @@ def _call_gemini_structured(
     client: Any = None,
     preferred_model: Optional[str] = None,
     response_schema: Any = _GeminiExtractionSchema,
+    skip_transient_retry: bool = False,
 ) -> tuple[dict[str, Any], str]:
     return _call_gemini(
         contents,
@@ -1888,6 +1900,7 @@ def _call_gemini_structured(
         client=client,
         preferred_model=preferred_model,
         response_schema=response_schema,
+        skip_transient_retry=skip_transient_retry,
     )
 
 
@@ -2441,7 +2454,30 @@ def warmup_local_vlm(model_id: Optional[str] = None) -> tuple[Any, Any, Any]:
         raise RuntimeError(
             "mlx-vlm is not installed in this environment (Apple Silicon macOS arm64 required)."
         )
-    loaded = _load_local_mlx_vlm(target, allow_download=True)
+    prev_hf_offline = os.environ.get("HF_HUB_OFFLINE")
+    hf_const_mod = sys.modules.get("huggingface_hub.constants")
+    has_hf_const = hf_const_mod is not None and hasattr(hf_const_mod, "HF_HUB_OFFLINE")
+    prev_hf_const = getattr(hf_const_mod, "HF_HUB_OFFLINE", None) if has_hf_const else None
+    os.environ["HF_HUB_OFFLINE"] = "0"
+    if has_hf_const:
+        hf_const_mod.HF_HUB_OFFLINE = False  # type: ignore[attr-defined]
+    try:
+        loaded = _load_local_mlx_vlm(target, allow_download=True)
+    finally:
+        if prev_hf_offline is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = prev_hf_offline
+        hf_const_after = sys.modules.get("huggingface_hub.constants")
+        if hf_const_after is not None and hasattr(hf_const_after, "HF_HUB_OFFLINE"):
+            if has_hf_const:
+                hf_const_after.HF_HUB_OFFLINE = prev_hf_const  # type: ignore[attr-defined]
+            elif prev_hf_offline is not None:
+                hf_const_after.HF_HUB_OFFLINE = (  # type: ignore[attr-defined]
+                    prev_hf_offline.strip().lower() in ("1", "true", "yes", "on")
+                )
+            else:
+                hf_const_after.HF_HUB_OFFLINE = False  # type: ignore[attr-defined]
     if loaded is None:
         raise RuntimeError(f"Failed to download or load local MLX VLM '{target}'.")
     return loaded
@@ -2638,105 +2674,116 @@ def _prepare_image(image_bytes: bytes) -> tuple[Image.Image, bytes, str]:
 
 
 def _fallback_inspect_image(
-    pil_img: Image.Image,
+    pil_img: Image.Image | bytes,
     filename: str = "",
     *,
     use_vision_hints: bool = True,
     vision_engine: Optional[FashionSigLIPEngine] = None,
     fallback_reason: Optional[str] = None,
 ) -> GarmentInspectionResult:
-    stem = Path(filename).stem if filename else ""
-    clean_stem = re.sub(r"[_\-]+", " ", stem).strip()
-    is_screenshot = is_screenshot_filename(filename)
-    is_generic_name = is_screenshot or not clean_stem or bool(_GENERIC_FILENAME_RE.match(stem.strip()))
-
-    if is_generic_name:
-        brand, sub_range, brand_conf = "", None, 0
-        text_cat: Optional[InspectorCategory] = None
+    owned_pil: Optional[Image.Image] = None
+    if isinstance(pil_img, (bytes, bytearray)):
+        owned_pil = _decode_rgb_image(bytes(pil_img))
+        img = owned_pil
     else:
-        brand, sub_range, brand_conf = _detect_brand_and_subrange(clean_stem)
-        raw_cls = classify_category(clean_stem)
-        text_cat = normalize_inspector_category(raw_cls) if raw_cls != "other" else None
+        img = pil_img
 
-    vision_cat: Optional[InspectorCategory] = None
-    vision_conf = 0
-    if use_vision_hints:
-        try:
-            vision_cat, vision_conf, _ = _vision_category_hint(
-                pil_img, vision_engine=vision_engine
+    try:
+        stem = Path(filename).stem if filename else ""
+        clean_stem = re.sub(r"[_\-]+", " ", stem).strip()
+        is_screenshot = is_screenshot_filename(filename)
+        is_generic_name = is_screenshot or not clean_stem or bool(_GENERIC_FILENAME_RE.match(stem.strip()))
+
+        if is_generic_name:
+            brand, sub_range, brand_conf = "", None, 0
+            text_cat: Optional[InspectorCategory] = None
+        else:
+            brand, sub_range, brand_conf = _detect_brand_and_subrange(clean_stem)
+            raw_cls = classify_category(clean_stem)
+            text_cat = normalize_inspector_category(raw_cls) if raw_cls != "other" else None
+
+        vision_cat: Optional[InspectorCategory] = None
+        vision_conf = 0
+        if use_vision_hints:
+            try:
+                vision_cat, vision_conf, _ = _vision_category_hint(
+                    img, vision_engine=vision_engine
+                )
+            except Exception as exc:
+                log.debug("FashionSigLIP category hint unavailable: %s", exc)
+
+        if text_cat is not None:
+            category = text_cat
+            category_conf = 82 if (vision_cat == text_cat) else 72
+        elif vision_cat is not None:
+            category = vision_cat
+            category_conf = vision_conf
+        else:
+            category = "knitwear_top"
+            category_conf = 30
+
+        colour_hint = _dominant_colour_hint(img)
+
+        if not is_generic_name and len(clean_stem) >= 3:
+            title = clean_stem.title()[:120]
+            title_conf = 72
+        elif is_screenshot:
+            title = "Uploaded Garment"
+            title_conf = 25
+        else:
+            cat_label = category.replace("_", " ").title()
+            prefix = f"{brand} " if brand else ""
+            title = f"{prefix}{colour_hint} {cat_label}".strip()
+            title_conf = 42
+
+        if is_generic_name:
+            est_size, size_conf = "", 0
+            parsed_fabric = None
+        else:
+            est_size, size_conf = _extract_size_from_text(clean_stem, category)
+            parsed_fabric = extract_fabric(clean_stem) if clean_stem else None
+
+        typical_comp, typical_desc = _CATEGORY_TYPICAL_FABRIC[category]
+        if parsed_fabric:
+            fabric_comp = parsed_fabric
+            fabric_conf = 72
+            desc = f"{colour_hint} {category.replace('_', ' ')} featuring {parsed_fabric}."
+        else:
+            fabric_comp = typical_comp
+            fabric_conf = 28
+            desc = f"{colour_hint} {category.replace('_', ' ')} — {typical_desc.lower()}."
+
+        notes_parts = [_format_fallback_note(fallback_reason)]
+        if text_cat is not None and vision_cat is not None:
+            notes_parts.append(
+                f"Filename matched '{text_cat}' and FashionSigLIP visual hint suggested '{vision_cat}'."
             )
-        except Exception as exc:
-            log.debug("FashionSigLIP category hint unavailable: %s", exc)
+        elif vision_cat is not None:
+            notes_parts.append(f"Category inferred via local FashionSigLIP image-text match ('{vision_cat}').")
+        if not est_size:
+            notes_parts.append("No size tag parsed from filename; enter size manually.")
+        elif size_conf < 50:
+            notes_parts.append("Low size certainty; please confirm size.")
 
-    if text_cat is not None:
-        category = text_cat
-        category_conf = 82 if (vision_cat == text_cat) else 72
-    elif vision_cat is not None:
-        category = vision_cat
-        category_conf = vision_conf
-    else:
-        category = "knitwear_top"
-        category_conf = 30
-
-    colour_hint = _dominant_colour_hint(pil_img)
-
-    if not is_generic_name and len(clean_stem) >= 3:
-        title = clean_stem.title()[:120]
-        title_conf = 72
-    elif is_screenshot:
-        title = "Uploaded Garment"
-        title_conf = 25
-    else:
-        cat_label = category.replace("_", " ").title()
-        prefix = f"{brand} " if brand else ""
-        title = f"{prefix}{colour_hint} {cat_label}".strip()
-        title_conf = 42
-
-    if is_generic_name:
-        est_size, size_conf = "", 0
-        parsed_fabric = None
-    else:
-        est_size, size_conf = _extract_size_from_text(clean_stem, category)
-        parsed_fabric = extract_fabric(clean_stem) if clean_stem else None
-
-    typical_comp, typical_desc = _CATEGORY_TYPICAL_FABRIC[category]
-    if parsed_fabric:
-        fabric_comp = parsed_fabric
-        fabric_conf = 72
-        desc = f"{colour_hint} {category.replace('_', ' ')} featuring {parsed_fabric}."
-    else:
-        fabric_comp = typical_comp
-        fabric_conf = 28
-        desc = f"{colour_hint} {category.replace('_', ' ')} — {typical_desc.lower()}."
-
-    notes_parts = [_format_fallback_note(fallback_reason)]
-    if text_cat is not None and vision_cat is not None:
-        notes_parts.append(
-            f"Filename matched '{text_cat}' and FashionSigLIP visual hint suggested '{vision_cat}'."
+        return GarmentInspectionResult(
+            title=title,
+            brand=brand,
+            sub_range=sub_range,
+            category=category,
+            estimated_size=est_size,
+            fabric_composition=fabric_comp,
+            description=desc,
+            title_confidence=title_conf,
+            brand_confidence=brand_conf,
+            category_confidence=category_conf,
+            size_confidence=size_conf,
+            fabric_confidence=fabric_conf,
+            reasoning_notes=" ".join(notes_parts),
+            source="local_fallback",
         )
-    elif vision_cat is not None:
-        notes_parts.append(f"Category inferred via local FashionSigLIP image-text match ('{vision_cat}').")
-    if not est_size:
-        notes_parts.append("No size tag parsed from filename; enter size manually.")
-    elif size_conf < 50:
-        notes_parts.append("Low size certainty; please confirm size.")
-
-    return GarmentInspectionResult(
-        title=title,
-        brand=brand,
-        sub_range=sub_range,
-        category=category,
-        estimated_size=est_size,
-        fabric_composition=fabric_comp,
-        description=desc,
-        title_confidence=title_conf,
-        brand_confidence=brand_conf,
-        category_confidence=category_conf,
-        size_confidence=size_conf,
-        fabric_confidence=fabric_conf,
-        reasoning_notes=" ".join(notes_parts),
-        source="local_fallback",
-    )
+    finally:
+        if owned_pil is not None:
+            owned_pil.close()
 
 
 def _sync_scrape_product_url(
@@ -3395,13 +3442,15 @@ def enrich_garment_from_details(
         contents.append(prompt)
 
         try:
-            payload, used_model = _call_gemini_structured(
-                contents,
-                api_key=key,
-                client=client,
-                preferred_model=preferred_model,
-                response_schema=_GeminiEnrichmentSchema,
-            )
+            gemini_kwargs: dict[str, Any] = {
+                "api_key": key,
+                "client": client,
+                "preferred_model": preferred_model,
+                "response_schema": _GeminiEnrichmentSchema,
+            }
+            if use_local_vlm and _is_local_vlm_cached():
+                gemini_kwargs["skip_transient_retry"] = True
+            payload, used_model = _call_gemini_structured(contents, **gemini_kwargs)
             return _finalize_enrichment_payload(
                 payload,
                 clean_brand=clean_brand,
@@ -3551,12 +3600,14 @@ def inspect_garment_image(
             )
             active_client = local_client
         try:
-            payload, used_model = _call_gemini_structured(
-                contents,
-                api_key=key,
-                client=active_client,
-                response_schema=_GeminiExtractionSchema,
-            )
+            gemini_kwargs: dict[str, Any] = {
+                "api_key": key,
+                "client": active_client,
+                "response_schema": _GeminiExtractionSchema,
+            }
+            if use_local_vlm and _is_local_vlm_cached():
+                gemini_kwargs["skip_transient_retry"] = True
+            payload, used_model = _call_gemini_structured(contents, **gemini_kwargs)
             final_res = _build_result_from_payload(
                 payload,
                 source="gemini",

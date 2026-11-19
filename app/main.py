@@ -32,9 +32,9 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.ai_inspector import (
     VALID_INSPECTOR_CATEGORIES,
+    _fallback_inspect_image,
     enrich_garment_from_details,
     fallback_enrich_garment_fast,
-    fallback_inspect_image_fast,
     fallback_inspect_url_fast,
     inspect_garment_image,
     inspect_garment_url,
@@ -135,7 +135,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 DEFAULT_WISHLIST_DIR = PROJECT_ROOT / "data" / "wishlist_images"
-INSPECT_ENDPOINT_TIMEOUT_SECONDS = 25.0
+INSPECT_ENDPOINT_TIMEOUT_SECONDS = 45.0
 
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
@@ -1063,15 +1063,17 @@ async def api_inspect_image(
             ),
             timeout=INSPECT_ENDPOINT_TIMEOUT_SECONDS,
         )
-    except TimeoutError:
+    except asyncio.TimeoutError:
         log.warning(
-            "Image inspection timed out after %ss; returning fast local fallback",
+            "Image inspection timed out after %ss; falling back to local FashionSigLIP classifier",
             INSPECT_ENDPOINT_TIMEOUT_SECONDS,
         )
         try:
-            result = fallback_inspect_image_fast(
+            result = await asyncio.to_thread(
+                _fallback_inspect_image,
                 raw,
                 file.filename or "",
+                use_vision_hints=True,
                 fallback_reason=(
                     f"AI inspection timed out after {INSPECT_ENDPOINT_TIMEOUT_SECONDS:g}s"
                     " — used local classifier"

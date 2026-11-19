@@ -976,12 +976,15 @@ def _():
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
     orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
     orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
+    orig_vlm_cached_fn = ai_inspector._is_local_vlm_cached
     orig_structured_fn = ai_inspector._call_gemini_structured
     try:
         with tempfile.TemporaryDirectory() as td:
             ai_inspector.GEMINI_MODEL_CACHE_PATH = Path(td) / ".gemini_model_cache.json"
             ai_inspector.INSPECTOR_CACHE_PATH = Path(td) / "inspector_cache.sqlite"
             ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            ai_inspector._is_local_vlm_cached = lambda *a, **kw: False  # type: ignore[assignment]
+            ai_inspector.reset_local_vlm_cache()
             ai_inspector.reset_gemini_cooldown()
             reset_gemini_model_cache(clear_disk=True)
             paths = _copy_workspace_to_temp(Path(td))
@@ -1217,10 +1220,12 @@ def _():
                         assert saved_p.sizes_available == ["M"]
     finally:
         ai_inspector.reset_gemini_cooldown()
+        ai_inspector.reset_local_vlm_cache()
         reset_gemini_model_cache(clear_disk=False)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
         ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
         ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
+        ai_inspector._is_local_vlm_cached = orig_vlm_cached_fn  # type: ignore[assignment]
         ai_inspector._call_gemini_structured = orig_structured_fn
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env

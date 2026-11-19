@@ -61,6 +61,7 @@ from app.ai_inspector import (  # noqa: E402
     reset_inspector_cache,
     reset_local_vlm_cache,
     resolve_brand_size_guide,
+    warmup_local_vlm,
 )
 from app.config_loader import CONFIG_DIR, ProfileConfig, load_all_configs  # noqa: E402
 from app.database import (  # noqa: E402
@@ -427,10 +428,14 @@ def _():
     assert DEFAULT_GEMINI_FALLBACK_MODEL == "gemini-3.8-flash"
     assert DEFAULT_GEMINI_LITE_MODEL == "gemini-3.5-flash-lite"
     assert GEMINI_MODEL == "gemini-3.5-flash-lite"
-    assert GEMINI_HTTP_TIMEOUT_MS == 12_000
-    assert main_mod.INSPECT_ENDPOINT_TIMEOUT_SECONDS == 25.0
+    assert GEMINI_HTTP_TIMEOUT_MS == 6_000
+    assert main_mod.INSPECT_ENDPOINT_TIMEOUT_SECONDS == 45.0
+    autofill_js = (ROOT / "app" / "templates" / "partials" / "ai_autofill_script.html").read_text(
+        encoding="utf-8"
+    )
+    assert "const CLIENT_INSPECT_TIMEOUT_MS = 50000;" in autofill_js
 
-    # Verify HttpOptions(timeout=12_000) is passed to genai.Client and ClientError(404) triggers discovery + retry
+    # Verify HttpOptions(timeout=6_000) is passed to genai.Client and ClientError(404) triggers discovery + retry
     import google.genai as real_genai
     from google.genai.errors import ClientError
 
@@ -513,7 +518,7 @@ def _():
             assert res_spy.model_used == "gemini-3.5-flash-lite"
             assert len(captured_clients) == 1
             opts = captured_clients[0]["http_options"]
-            assert opts is not None and opts.timeout == 12_000
+            assert opts is not None and opts.timeout == 6_000
 
             real_genai.Client = orig_client_cls  # type: ignore[misc]
             healing_client = _SelfHealingSpyClient()
@@ -624,6 +629,44 @@ def _():
                     assert j_img["source"] == "local_fallback"
                     assert j_img["title"] == "Uploaded Garment"
                     assert "timed out" in j_img["reasoning_notes"].lower()
+                    assert "fashionsiglip" in j_img["reasoning_notes"].lower()
+
+                    shoe_anchor = paths["anchor_dir"] / "anchor_05_asics_gel_resolution_x.png"
+                    if shoe_anchor.is_file():
+                        r_shoe_to = client.post(
+                            "/api/inspect/image",
+                            files={
+                                "file": (
+                                    "Screenshot 2026-11-19 at 15.00.00.png",
+                                    shoe_anchor.read_bytes(),
+                                    "image/png",
+                                )
+                            },
+                        )
+                        assert r_shoe_to.status_code == 200
+                        j_shoe = r_shoe_to.json()
+                        assert j_shoe["source"] == "local_fallback"
+                        assert j_shoe["category"] == "footwear", j_shoe
+                        assert j_shoe["category"] != "knitwear_top"
+                        assert "timed out" in j_shoe["reasoning_notes"].lower()
+                        assert "fashionsiglip" in j_shoe["reasoning_notes"].lower()
+
+                    orig_vision_hint = ai_inspector._vision_category_hint
+                    try:
+                        ai_inspector._vision_category_hint = lambda *a, **kw: ("footwear", 64, 0.31)
+                        r_shoe_mock = client.post(
+                            "/api/inspect/image",
+                            files={"file": ("Screenshot 2026-11-19 at 15.05.00.png", img_bytes, "image/png")},
+                        )
+                        assert r_shoe_mock.status_code == 200
+                        j_shoe_mock = r_shoe_mock.json()
+                        assert j_shoe_mock["source"] == "local_fallback"
+                        assert j_shoe_mock["category"] == "footwear"
+                        assert j_shoe_mock["category"] != "knitwear_top"
+                        assert "timed out" in j_shoe_mock["reasoning_notes"].lower()
+                        assert "fashionsiglip" in j_shoe_mock["reasoning_notes"].lower()
+                    finally:
+                        ai_inspector._vision_category_hint = orig_vision_hint
 
                     t_url = time.monotonic()
                     r_url_to = client.post(
@@ -641,7 +684,7 @@ def _():
         main_mod.inspect_garment_image = orig_img_fn
         main_mod.inspect_garment_url = orig_url_fn
 
-    return "Gemini models/HttpOptions(12s/25s), no-key fast fallback, endpoint timeout & screenshot cleanup OK"
+    return "Gemini models/HttpOptions(6s/45s/50s), no-key fast fallback, FashionSigLIP timeout fallback & screenshot cleanup OK"
 
 
 # ------------------------------------------------------------------ Check 4
@@ -895,6 +938,7 @@ def _():
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
     orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
     orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
+    orig_vlm_cached_fn = ai_inspector._is_local_vlm_cached
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -903,6 +947,8 @@ def _():
             ai_inspector.GEMINI_MODEL_CACHE_PATH = cache_path
             ai_inspector.INSPECTOR_CACHE_PATH = td_path / "inspector_cache.sqlite"
             ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            ai_inspector._is_local_vlm_cached = lambda *a, **kw: False  # type: ignore[assignment]
+            reset_local_vlm_cache()
             reset_gemini_cooldown()
             reset_gemini_model_cache(clear_disk=True)
 
@@ -1095,10 +1141,12 @@ def _():
             assert "gemini-3.8-flash" in res_both_fail.reasoning_notes
     finally:
         reset_gemini_cooldown()
+        reset_local_vlm_cache()
         reset_gemini_model_cache(clear_disk=True)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
         ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
         ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
+        ai_inspector._is_local_vlm_cached = orig_vlm_cached_fn  # type: ignore[assignment]
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:
@@ -1654,7 +1702,7 @@ def _():
     import types as py_types
     from urllib.parse import quote_plus
     import google.genai as real_genai
-    from google.genai.errors import ClientError
+    from google.genai.errors import ClientError, ServerError
 
     cfg = load_all_configs()
     orig_client_cls = real_genai.Client
@@ -1977,6 +2025,117 @@ def _():
             assert tier1_from_vlm.cached is True
             assert tier1_from_vlm.engine_badge == "⚡ Cached"
             assert len(vlm_calls) == 2
+
+            # Fast failover to Tier-3 local VLM when cached: skip 2nd slow Gemini retry on ReadTimeout / 503 / 429
+            class _SingleFailSpy:
+                def __init__(self, exc: Exception):
+                    self.exc = exc
+                    self.calls: list[str] = []
+                    self.models = SimpleNamespace(generate_content=self._generate_content)
+
+                def _generate_content(self, *, model, contents, config):
+                    del contents, config
+                    self.calls.append(model)
+                    raise self.exc
+
+            reset_gemini_cooldown()
+            to_fast_spy = _SingleFailSpy(httpx.ReadTimeout("slow gemini read"))
+            res_fast_to = inspect_garment_image(
+                vlm_img,
+                "IMG_fast_to.png",
+                api_key="fake-key",
+                client=to_fast_spy,
+                use_cache=False,
+                use_local_vlm=True,
+            )
+            assert to_fast_spy.calls == ["gemini-3.5-flash-lite"], to_fast_spy.calls
+            assert res_fast_to.source == "local_vlm"
+            assert res_fast_to.engine_badge == "🖥️ Local M3 VLM (Qwen2.5-VL-3B)"
+            assert not is_gemini_in_cooldown()
+
+            unavail_fast_spy = _SingleFailSpy(
+                ServerError(
+                    503,
+                    {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Overloaded"}},
+                )
+            )
+            res_fast_503 = inspect_garment_image(
+                vlm_img,
+                "IMG_fast_503.png",
+                api_key="fake-key",
+                client=unavail_fast_spy,
+                use_cache=False,
+                use_local_vlm=True,
+            )
+            assert unavail_fast_spy.calls == ["gemini-3.5-flash-lite"], unavail_fast_spy.calls
+            assert res_fast_503.source == "local_vlm"
+
+            rl_fast_spy = _RateLimitFailoverSpy(fail_both=True)
+            res_fast_429 = inspect_garment_image(
+                vlm_img,
+                "IMG_fast_429.png",
+                api_key="fake-key",
+                client=rl_fast_spy,
+                use_cache=False,
+                use_local_vlm=True,
+            )
+            assert rl_fast_spy.calls == ["gemini-3.5-flash-lite"], rl_fast_spy.calls
+            assert is_gemini_in_cooldown()
+            assert res_fast_429.source == "local_vlm"
+            assert res_fast_429.engine_badge == "🖥️ Local M3 VLM (Qwen2.5-VL-3B)"
+
+            # warmup_local_vlm temporarily sets HF_HUB_OFFLINE="0" and restores previous value in finally
+            prev_hf_env = os.environ.get("HF_HUB_OFFLINE")
+            hf_const_mod = sys.modules.get("huggingface_hub.constants")
+            prev_hf_const = getattr(hf_const_mod, "HF_HUB_OFFLINE", None) if hf_const_mod else None
+            observed_warmup_env: list[Optional[str]] = []
+            observed_warmup_const: list[Optional[bool]] = []
+            orig_fake_load = fake_mlx_vlm.load  # type: ignore[attr-defined]
+            try:
+                os.environ["HF_HUB_OFFLINE"] = "1"
+                if hf_const_mod is not None and hasattr(hf_const_mod, "HF_HUB_OFFLINE"):
+                    hf_const_mod.HF_HUB_OFFLINE = True  # type: ignore[attr-defined]
+
+                def _spy_load_ok(repo_id, **kw):
+                    observed_warmup_env.append(os.environ.get("HF_HUB_OFFLINE"))
+                    if hf_const_mod is not None and hasattr(hf_const_mod, "HF_HUB_OFFLINE"):
+                        observed_warmup_const.append(hf_const_mod.HF_HUB_OFFLINE)
+                    return orig_fake_load(repo_id, **kw)
+
+                fake_mlx_vlm.load = _spy_load_ok  # type: ignore[attr-defined]
+                reset_local_vlm_cache()
+                warmup_local_vlm()
+                assert observed_warmup_env == ["0"], observed_warmup_env
+                if observed_warmup_const:
+                    assert observed_warmup_const == [False], observed_warmup_const
+                assert os.environ.get("HF_HUB_OFFLINE") == "1"
+                if hf_const_mod is not None and hasattr(hf_const_mod, "HF_HUB_OFFLINE"):
+                    assert hf_const_mod.HF_HUB_OFFLINE is True
+
+                def _spy_load_err(repo_id, **kw):
+                    del repo_id, kw
+                    observed_warmup_env.append(os.environ.get("HF_HUB_OFFLINE"))
+                    raise RuntimeError("simulated warmup failure")
+
+                fake_mlx_vlm.load = _spy_load_err  # type: ignore[attr-defined]
+                reset_local_vlm_cache()
+                try:
+                    warmup_local_vlm()
+                    raise AssertionError("Expected warmup_local_vlm to raise on load error")
+                except RuntimeError:
+                    pass
+                assert observed_warmup_env == ["0", "0"]
+                assert os.environ.get("HF_HUB_OFFLINE") == "1"
+                if hf_const_mod is not None and hasattr(hf_const_mod, "HF_HUB_OFFLINE"):
+                    assert hf_const_mod.HF_HUB_OFFLINE is True
+            finally:
+                fake_mlx_vlm.load = orig_fake_load  # type: ignore[attr-defined]
+                if prev_hf_env is None:
+                    os.environ.pop("HF_HUB_OFFLINE", None)
+                else:
+                    os.environ["HF_HUB_OFFLINE"] = prev_hf_env
+                if hf_const_mod is not None and prev_hf_const is not None:
+                    hf_const_mod.HF_HUB_OFFLINE = prev_hf_const  # type: ignore[attr-defined]
 
             # Restore real module references before running web/size-guide checks
             reset_local_vlm_cache()
