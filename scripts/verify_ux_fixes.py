@@ -32,13 +32,14 @@ from sqlalchemy.orm import Session  # noqa: E402
 import app.ai_inspector as ai_inspector  # noqa: E402
 import app.main as main_mod  # noqa: E402
 from app.ai_inspector import (  # noqa: E402
+    DEFAULT_GEMINI_MODEL,
     GEMINI_HTTP_TIMEOUT_MS,
     GEMINI_MODEL,
-    GEMINI_MODELS,
     NO_API_KEY_MESSAGE,
     inspect_garment_image,
     inspect_garment_url,
     is_screenshot_filename,
+    reset_gemini_model_cache,
 )
 from app.config_loader import CONFIG_DIR, ProfileConfig, load_all_configs  # noqa: E402
 from app.database import DEFAULT_DB_PATH, LearnedWeights, Product, WardrobeItem, init_db  # noqa: E402
@@ -386,43 +387,109 @@ def _():
 
 
 # ------------------------------------------------------------------ Check 3
-@check("AI Inspector valid models, HttpOptions timeout, no-key fast fallback & screenshot cleanup")
+@check("AI Inspector self-healing discovery, HttpOptions timeout, no-key fast fallback & screenshot cleanup")
 def _():
-    assert GEMINI_MODELS == ("gemini-2.5-flash", "gemini-2.0-flash")
-    assert GEMINI_MODEL == "gemini-2.5-flash"
+    assert DEFAULT_GEMINI_MODEL == "gemini-3.8-flash"
+    assert GEMINI_MODEL == "gemini-3.8-flash"
     assert GEMINI_HTTP_TIMEOUT_MS == 10_000
 
-    # Verify HttpOptions(timeout=10_000) is passed to genai.Client when instantiated
+    # Verify HttpOptions(timeout=10_000) is passed to genai.Client and ClientError(404) triggers discovery + retry
     import google.genai as real_genai
+    from google.genai.errors import ClientError
 
     captured_clients: list[dict] = []
     orig_client_cls = real_genai.Client
+    orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    prev_model_env = os.environ.pop("GEMINI_MODEL", None)
 
     class _SpyClient:
         def __init__(self, *, api_key=None, http_options=None, **kwargs):
             captured_clients.append({"api_key": api_key, "http_options": http_options})
+            self.calls: list[str] = []
             self.models = SimpleNamespace(
-                generate_content=lambda **kw: SimpleNamespace(
-                    text='{"title":"Navy Knit","brand":"Reiss","sub_range":null,'
-                    '"category":"knitwear_top","estimated_size":"M",'
-                    '"fabric_composition":"Merino wool","description":"Fine merino knit.",'
-                    '"title_confidence":90,"brand_confidence":85,"category_confidence":95,'
-                    '"size_confidence":70,"fabric_confidence":80,"reasoning_notes":"OK"}'
-                )
+                generate_content=self._generate_content,
+            )
+
+        def _generate_content(self, *, model, contents, config):
+            del contents, config
+            self.calls.append(model)
+            return SimpleNamespace(
+                text='{"title":"Navy Knit","brand":"Reiss","sub_range":null,'
+                '"category":"knitwear_top","estimated_size":"M",'
+                '"fabric_composition":"Merino wool","description":"Fine merino knit.",'
+                '"title_confidence":90,"brand_confidence":85,"category_confidence":95,'
+                '"size_confidence":70,"fabric_confidence":80,"reasoning_notes":"OK"}'
             )
 
         def close(self):
             return None
 
+    class _SelfHealingSpyClient:
+        def __init__(self):
+            self.calls: list[str] = []
+            self.list_calls = 0
+            self.models = SimpleNamespace(
+                generate_content=self._generate_content,
+                list=self._list_models,
+            )
+
+        def _list_models(self):
+            self.list_calls += 1
+            return [
+                SimpleNamespace(name="models/gemini-4.0-flash-embedding", supported_actions=["embedContent"]),
+                SimpleNamespace(name="models/gemini-3.9-flash-lite", supported_actions=["generateContent"]),
+                SimpleNamespace(name="models/gemini-3.9-flash", supported_actions=["generateContent"]),
+            ]
+
+        def _generate_content(self, *, model, contents, config):
+            del contents, config
+            self.calls.append(model)
+            if model == "gemini-3.8-flash":
+                raise ClientError(
+                    404,
+                    {"error": {"code": 404, "status": "NOT_FOUND", "message": "Model not found"}},
+                )
+            return SimpleNamespace(
+                text='{"title":"Navy Knit","brand":"Reiss","sub_range":null,'
+                '"category":"knitwear_top","estimated_size":"M",'
+                '"fabric_composition":"Merino wool","description":"Fine merino knit.",'
+                '"title_confidence":90,"brand_confidence":85,"category_confidence":95,'
+                '"size_confidence":70,"fabric_confidence":80,"reasoning_notes":"Discovered active Flash"}'
+            )
+
     img_bytes = _png_bytes((24, 38, 72), (220, 220, 220))
     try:
-        real_genai.Client = _SpyClient  # type: ignore[misc]
-        res_spy = inspect_garment_image(img_bytes, "reiss_merino.png", api_key="spy-key")
-        assert res_spy.source == "gemini"
-        assert len(captured_clients) == 1
-        opts = captured_clients[0]["http_options"]
-        assert opts is not None and opts.timeout == 10_000
+        with tempfile.TemporaryDirectory() as td:
+            ai_inspector.GEMINI_MODEL_CACHE_PATH = Path(td) / ".gemini_model_cache.json"
+            reset_gemini_model_cache(clear_disk=True)
+
+            real_genai.Client = _SpyClient  # type: ignore[misc]
+            res_spy = inspect_garment_image(img_bytes, "reiss_merino.png", api_key="spy-key")
+            assert res_spy.source == "gemini"
+            assert res_spy.model_used == "gemini-3.8-flash"
+            assert len(captured_clients) == 1
+            opts = captured_clients[0]["http_options"]
+            assert opts is not None and opts.timeout == 10_000
+
+            real_genai.Client = orig_client_cls  # type: ignore[misc]
+            healing_client = _SelfHealingSpyClient()
+            res_heal = inspect_garment_image(
+                img_bytes,
+                "reiss_merino.png",
+                api_key="spy-key",
+                client=healing_client,
+            )
+            assert res_heal.source == "gemini"
+            assert res_heal.model_used == "gemini-3.9-flash"
+            assert healing_client.calls == ["gemini-3.8-flash", "gemini-3.9-flash"]
+            assert healing_client.list_calls == 1
     finally:
+        reset_gemini_model_cache(clear_disk=False)
+        ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        if prev_model_env is not None:
+            os.environ["GEMINI_MODEL"] = prev_model_env
+        else:
+            os.environ.pop("GEMINI_MODEL", None)
         real_genai.Client = orig_client_cls  # type: ignore[misc]
 
     # Warm vision engine once, then confirm missing/empty GEMINI_API_KEY skips network in < 1s

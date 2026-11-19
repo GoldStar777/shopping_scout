@@ -1,4 +1,4 @@
-"""AI Garment Inspector powered by Gemini Flash fallback chain with deterministic offline fallback.
+"""AI Garment Inspector powered by self-healing Gemini Flash model discovery with deterministic offline fallback.
 
 Extracts structured garment metadata (title, brand & sub-range, mapped category,
 estimated size, fabric composition & weave description, per-field confidence
@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import threading
+import time
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -60,12 +61,23 @@ ENV_PATH = PROJECT_ROOT / ".env"
 # Load .env via explicit absolute path (safe inside macOS launchd); override=False preserves test overrides.
 load_dotenv(dotenv_path=ENV_PATH, override=False)
 
-GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
+
+def _normalize_model_name(name: Optional[str]) -> str:
+    """Normalize a Gemini model identifier by trimming whitespace and any ``models/`` prefix."""
+    cleaned = name.strip() if isinstance(name, str) else ""
+    if cleaned.lower().startswith("models/"):
+        cleaned = cleaned[len("models/") :].strip()
+    return cleaned
+
+
+DEFAULT_GEMINI_MODEL: str = "gemini-3.8-flash"
+GEMINI_MODEL: str = (
+    _normalize_model_name(os.environ.get("GEMINI_MODEL", "")) or DEFAULT_GEMINI_MODEL
 )
-GEMINI_MODEL = GEMINI_MODELS[0]
+GEMINI_MODELS: tuple[str, ...] = (GEMINI_MODEL,)
 GEMINI_HTTP_TIMEOUT_MS = 10_000
+GEMINI_MODEL_CACHE_PATH: Path = PROJECT_ROOT / "data" / ".gemini_model_cache.json"
+GEMINI_MODEL_CACHE_TTL_SECONDS: int = 24 * 60 * 60
 NO_API_KEY_MESSAGE = "No GEMINI_API_KEY found in .env — used local classifier"
 
 VALID_INSPECTOR_CATEGORIES: tuple[str, ...] = (
@@ -745,7 +757,267 @@ def _extract_response_payload(response: Any) -> dict[str, Any]:
     return data
 
 
-def _call_gemini_structured(
+_MODEL_CACHE_LOCK = threading.Lock()
+_DISCOVERED_MODEL_MEM_CACHE: dict[str, tuple[str, float]] = {}
+
+_EXCLUDED_MODEL_TOKENS = frozenset(
+    {
+        "embedding",
+        "embed",
+        "audio",
+        "tts",
+        "live",
+        "image",
+        "imagen",
+        "veo",
+        "robotics",
+        "dialog",
+        "transcribe",
+        "transcription",
+    }
+)
+_EXCLUDED_MODEL_SUBSTRINGS: tuple[str, ...] = (
+    "embedding",
+    "audio",
+    "image-generation",
+    "computer-use",
+)
+
+
+def _resolve_model_override(model: Optional[str] = None) -> str:
+    if model is not None:
+        return _normalize_model_name(model)
+    return _normalize_model_name(os.environ.get("GEMINI_MODEL", ""))
+
+
+def reset_gemini_model_cache(
+    *,
+    clear_disk: bool = False,
+    cache_path: Optional[Path] = None,
+) -> None:
+    """Clear the in-memory (and optionally on-disk) discovered Gemini Flash model cache."""
+    resolved_path = cache_path if cache_path is not None else GEMINI_MODEL_CACHE_PATH
+    with _MODEL_CACHE_LOCK:
+        if cache_path is None:
+            _DISCOVERED_MODEL_MEM_CACHE.clear()
+        else:
+            _DISCOVERED_MODEL_MEM_CACHE.pop(str(resolved_path), None)
+        if clear_disk:
+            try:
+                resolved_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _read_cached_flash_model(
+    *,
+    cache_path: Optional[Path] = None,
+    ttl_seconds: float = GEMINI_MODEL_CACHE_TTL_SECONDS,
+) -> Optional[str]:
+    resolved_path = cache_path if cache_path is not None else GEMINI_MODEL_CACHE_PATH
+    cache_key = str(resolved_path)
+    with _MODEL_CACHE_LOCK:
+        now = time.time()
+        mem_hit = _DISCOVERED_MODEL_MEM_CACHE.get(cache_key)
+        if mem_hit is not None:
+            model_name, cached_at = mem_hit
+            if model_name and -60 <= (now - cached_at) < ttl_seconds:
+                return model_name
+            _DISCOVERED_MODEL_MEM_CACHE.pop(cache_key, None)
+
+        if resolved_path.is_file():
+            try:
+                data = json.loads(resolved_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    model_name = _normalize_model_name(data.get("model"))
+                    raw_ts = data.get("cached_at")
+                    if raw_ts is None:
+                        raw_ts = data.get("discovered_at")
+                    if raw_ts is None:
+                        raw_ts = data.get("timestamp")
+                    cached_at = float(raw_ts)
+                    if model_name and -60 <= (now - cached_at) < ttl_seconds:
+                        _DISCOVERED_MODEL_MEM_CACHE[cache_key] = (model_name, cached_at)
+                        return model_name
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+
+    return None
+
+
+def _write_cached_flash_model(
+    model_name: str,
+    *,
+    cache_path: Optional[Path] = None,
+) -> None:
+    clean = _normalize_model_name(model_name)
+    if not clean:
+        return
+    resolved_path = cache_path if cache_path is not None else GEMINI_MODEL_CACHE_PATH
+    cache_key = str(resolved_path)
+    with _MODEL_CACHE_LOCK:
+        now = time.time()
+        _DISCOVERED_MODEL_MEM_CACHE[cache_key] = (clean, now)
+        try:
+            resolved_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = resolved_path.with_suffix(".json.tmp")
+            tmp_path.write_text(
+                json.dumps({"model": clean, "cached_at": now}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, resolved_path)
+        except OSError as exc:
+            log.debug("Failed writing Gemini model cache %s: %s", resolved_path, exc)
+
+
+def _resolve_primary_model(*, cache_path: Optional[Path] = None) -> str:
+    override = _resolve_model_override()
+    if override:
+        return override
+    cached = _read_cached_flash_model(cache_path=cache_path)
+    if cached:
+        return cached
+    return DEFAULT_GEMINI_MODEL
+
+
+def _is_eligible_flash_model(model_obj: Any) -> Optional[str]:
+    if isinstance(model_obj, dict):
+        raw_name = model_obj.get("name")
+        deprecated = model_obj.get("deprecated")
+        state = model_obj.get("state")
+        actions = model_obj.get("supported_actions")
+        if actions is None:
+            actions = model_obj.get("supported_generation_methods")
+        if actions is None:
+            actions = model_obj.get("supportedGenerationMethods")
+    else:
+        raw_name = getattr(model_obj, "name", None)
+        deprecated = getattr(model_obj, "deprecated", None)
+        state = getattr(model_obj, "state", None)
+        actions = getattr(model_obj, "supported_actions", None)
+        if actions is None:
+            actions = getattr(model_obj, "supported_generation_methods", None)
+
+    name = _normalize_model_name(raw_name)
+    if not name:
+        return None
+    if deprecated:
+        return None
+    if state is not None:
+        state_str = (state.name if hasattr(state, "name") else str(state)).strip().upper()
+        if state_str and state_str not in ("ACTIVE", "STATE_UNSPECIFIED"):
+            return None
+
+    if not actions:
+        return None
+    action_set = {str(a).strip().lower() for a in actions}
+    if "generatecontent" not in action_set:
+        return None
+
+    low = name.lower()
+    if "flash" not in low:
+        return None
+    if any(sub in low for sub in _EXCLUDED_MODEL_SUBSTRINGS):
+        return None
+    tokens = set(re.split(r"[^a-z0-9]+", low))
+    if tokens & _EXCLUDED_MODEL_TOKENS:
+        return None
+    return name
+
+
+def _flash_model_sort_key(name: str) -> tuple:
+    low = _normalize_model_name(name).lower()
+    token_set = set(re.split(r"[^a-z0-9]+", low))
+
+    m_ver = re.search(r"(?:^|-)gemini-(\d+)(?:\.(\d+))?(?:\.(\d+))?(?=-|$)", low)
+    if m_ver is None:
+        m_ver = re.search(r"(?:^|-)(\d+)\.(\d+)(?:\.(\d+))?(?=-|$)", low)
+    if m_ver is not None:
+        major = int(m_ver.group(1))
+        minor = int(m_ver.group(2) or 0)
+        patch = int(m_ver.group(3) or 0)
+    else:
+        major, minor, patch = 0, 0, 0
+
+    is_standard_flash = 0 if "lite" in token_set else 1
+
+    if token_set & {"exp", "experimental", "alpha", "beta", "thinking"}:
+        stability_rank = 0
+    elif "preview" in token_set:
+        stability_rank = 1
+    else:
+        stability_rank = 2
+
+    is_canonical = (
+        1 if re.fullmatch(r"gemini-(?:\d+(?:\.\d+){0,2}-)?flash(?:-lite)?", low) else 0
+    )
+
+    revision_key = (0, 0, 0)
+    after_flash = low.split("flash", 1)[1] if "flash" in low else ""
+    if m_ymd := re.search(r"-(\d{4})-(\d{2})-(\d{2})(?:-|$)", after_flash):
+        revision_key = (int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3)))
+    elif m_my := re.search(r"-(\d{2})-(\d{4})(?:-|$)", after_flash):
+        revision_key = (int(m_my.group(2)), int(m_my.group(1)), 0)
+    elif m_md := re.search(r"-(\d{2})-(\d{2})(?:-|$)", after_flash):
+        revision_key = (0, int(m_md.group(1)), int(m_md.group(2)))
+    elif m_num := re.search(r"-(\d+)$", after_flash):
+        revision_key = (0, 0, int(m_num.group(1)))
+
+    return (
+        major,
+        minor,
+        patch,
+        is_standard_flash,
+        stability_rank,
+        is_canonical,
+        revision_key,
+        low,
+    )
+
+
+def discover_best_flash_model(
+    client: Any,
+    *,
+    force_refresh: bool = False,
+    exclude: Optional[set[str]] = None,
+    cache_path: Optional[Path] = None,
+    ttl_seconds: float = GEMINI_MODEL_CACHE_TTL_SECONDS,
+) -> Optional[str]:
+    """Discover the newest active Gemini Flash model supporting ``generateContent``."""
+    excluded = {_normalize_model_name(x).lower() for x in (exclude or ()) if x}
+    if not force_refresh:
+        cached = _read_cached_flash_model(cache_path=cache_path, ttl_seconds=ttl_seconds)
+        if cached and cached.lower() not in excluded:
+            return cached
+
+    candidates: list[str] = []
+    for model_obj in client.models.list():
+        eligible = _is_eligible_flash_model(model_obj)
+        if eligible and eligible.lower() not in excluded:
+            candidates.append(eligible)
+
+    if not candidates:
+        return None
+
+    best = max(set(candidates), key=_flash_model_sort_key)
+    _write_cached_flash_model(best, cache_path=cache_path)
+    return best
+
+
+def _is_not_found_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    status_code = getattr(exc, "status_code", None)
+    status = str(getattr(exc, "status", "") or "").upper()
+    if code == 404 or status_code == 404 or status == "NOT_FOUND":
+        return True
+    text = str(exc)
+    upper = text.upper()
+    if "NOT_FOUND" in upper or "NOT FOUND" in upper:
+        return True
+    return bool(re.search(r"\b404\b", text))
+
+
+def _call_gemini(
     contents: list[Any],
     *,
     api_key: str,
@@ -769,19 +1041,50 @@ def _call_gemini_structured(
             response_schema=_GeminiExtractionSchema,
             temperature=0.2,
         )
-        errors: list[str] = []
-        for model_name in GEMINI_MODELS:
+        primary_model = _resolve_primary_model()
+        try:
+            response = active_client.models.generate_content(
+                model=primary_model,
+                contents=contents,
+                config=config,
+            )
+            return _extract_response_payload(response), primary_model
+        except Exception as exc:
+            first_err = f"{primary_model}: {type(exc).__name__}: {exc}"
+            log.debug("Gemini model %s failed: %s", primary_model, exc)
+            if not _is_not_found_error(exc):
+                raise RuntimeError(first_err[:450]) from exc
+
+            if _read_cached_flash_model() == primary_model:
+                reset_gemini_model_cache(clear_disk=True)
+
+            discovered_model: Optional[str] = None
+            discovery_err: Optional[str] = None
             try:
-                response = active_client.models.generate_content(
-                    model=model_name,
+                discovered_model = discover_best_flash_model(
+                    active_client,
+                    force_refresh=True,
+                    exclude={primary_model},
+                )
+            except Exception as disc_exc:
+                discovery_err = f"models.list(): {type(disc_exc).__name__}: {disc_exc}"
+                log.debug("Gemini model discovery failed: %s", disc_exc)
+
+            if not discovered_model or discovered_model == primary_model:
+                detail = f"{first_err}; {discovery_err}" if discovery_err else first_err
+                raise RuntimeError(detail[:450]) from exc
+
+            try:
+                retry_response = active_client.models.generate_content(
+                    model=discovered_model,
                     contents=contents,
                     config=config,
                 )
-                return _extract_response_payload(response), model_name
-            except Exception as exc:
-                errors.append(f"{model_name}: {type(exc).__name__}: {exc}")
-                log.debug("Gemini model %s failed: %s", model_name, exc)
-        raise RuntimeError("; ".join(errors)[:450])
+                return _extract_response_payload(retry_response), discovered_model
+            except Exception as retry_exc:
+                log.debug("Gemini discovered model %s failed: %s", discovered_model, retry_exc)
+                err_msg = f"{first_err}; {discovered_model}: {type(retry_exc).__name__}: {retry_exc}"
+                raise RuntimeError(err_msg[:450]) from retry_exc
     finally:
         if local_client is not None and hasattr(local_client, "close"):
             try:
@@ -790,13 +1093,23 @@ def _call_gemini_structured(
                 pass
 
 
+def _call_gemini_structured(
+    contents: list[Any],
+    *,
+    api_key: str,
+    client: Any = None,
+) -> tuple[dict[str, Any], str]:
+    return _call_gemini(contents, api_key=api_key, client=client)
+
+
 def _build_result_from_gemini_payload(
     payload: dict[str, Any],
     *,
     price: Optional[float] = None,
     image_url: Optional[str] = None,
-    model_used: Optional[str] = GEMINI_MODEL,
+    model_used: Optional[str] = None,
 ) -> GarmentInspectionResult:
+    resolved_model = _normalize_model_name(model_used) or _resolve_primary_model()
     cat = normalize_inspector_category(str(payload.get("category") or ""))
     sub_range = payload.get("sub_range")
     if isinstance(sub_range, str):
@@ -833,7 +1146,7 @@ def _build_result_from_gemini_payload(
         price=price,
         image_url=image_url,
         source="gemini",
-        model_used=model_used,
+        model_used=resolved_model,
     )
 
 
@@ -1182,7 +1495,7 @@ def inspect_garment_image(
     vision_engine: Optional[FashionSigLIPEngine] = None,
     client: Any = None,
 ) -> GarmentInspectionResult:
-    """Inspect a garment image via Gemini Flash fallback chain, with deterministic local fallback."""
+    """Inspect a garment image via Gemini Flash (with self-healing discovery), falling back locally offline."""
     pil_img, normalized_bytes, mime_type = _prepare_image(image_bytes)
     key = _resolve_api_key(api_key)
 
@@ -1204,7 +1517,7 @@ def inspect_garment_image(
             if isinstance(call_out, tuple):
                 payload, used_model = call_out
             else:
-                payload, used_model = call_out, GEMINI_MODEL
+                payload, used_model = call_out, _resolve_primary_model()
             return _build_result_from_gemini_payload(payload, model_used=used_model)
         except Exception as exc:
             err_detail = str(exc).strip() or type(exc).__name__
@@ -1236,7 +1549,7 @@ def inspect_garment_url(
     timeout: float = 5.0,
     client: Any = None,
 ) -> GarmentInspectionResult:
-    """Inspect a product URL via public metadata + Gemini Flash fallback chain, with offline fallback."""
+    """Inspect a product URL via public metadata + Gemini Flash (with self-healing discovery), falling back offline."""
     raw_url = (url or "").strip()
     parsed = urlparse(raw_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -1288,7 +1601,7 @@ def inspect_garment_url(
             if isinstance(call_out, tuple):
                 payload, used_model = call_out
             else:
-                payload, used_model = call_out, GEMINI_MODEL
+                payload, used_model = call_out, _resolve_primary_model()
             return _build_result_from_gemini_payload(
                 payload,
                 price=resolved_scraped.current_price if resolved_scraped else None,
