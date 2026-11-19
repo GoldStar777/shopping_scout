@@ -517,7 +517,7 @@ def _():
             assert res_err.category == "track_pants"
             assert res_err.estimated_size == "L"
 
-            # Non-404 errors skip models.list() discovery and fall back immediately
+            # Transient 429 retries once against gemini-3.5-flash-lite without calling models.list(), then falls back cleanly
             reset_gemini_model_cache(clear_disk=True)
             rate_limit_client = _FakeGeminiClient(
                 {},
@@ -530,9 +530,29 @@ def _():
                 client=rate_limit_client,
             )
             assert res_429.source == "local_fallback"
-            assert [c["model"] for c in rate_limit_client.models.calls] == ["gemini-3.8-flash"]
+            assert [c["model"] for c in rate_limit_client.models.calls] == [
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+            ]
             assert rate_limit_client.models.list_calls == 0
             assert "429 RESOURCE_EXHAUSTED" in res_429.reasoning_notes
+
+            # Non-404, non-transient errors (e.g. 403) skip retries & models.list() and fall back immediately
+            reset_gemini_model_cache(clear_disk=True)
+            perm_client = _FakeGeminiClient(
+                {},
+                fail_with=RuntimeError("403 PERMISSION_DENIED"),
+            )
+            res_403 = inspect_garment_image(
+                img_bytes,
+                "castore_woven_track_pants_l.png",
+                api_key="fake-key",
+                client=perm_client,
+            )
+            assert res_403.source == "local_fallback"
+            assert [c["model"] for c in perm_client.models.calls] == ["gemini-3.8-flash"]
+            assert perm_client.models.list_calls == 0
+            assert "403 PERMISSION_DENIED" in res_403.reasoning_notes
 
             # 4) Offline URL fallback without network
             res_url = inspect_garment_url(

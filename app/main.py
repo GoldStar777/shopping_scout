@@ -131,7 +131,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 DEFAULT_WISHLIST_DIR = PROJECT_ROOT / "data" / "wishlist_images"
-INSPECT_ENDPOINT_TIMEOUT_SECONDS = 15.0
+INSPECT_ENDPOINT_TIMEOUT_SECONDS = 25.0
 
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 

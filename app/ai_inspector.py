@@ -71,11 +71,14 @@ def _normalize_model_name(name: Optional[str]) -> str:
 
 
 DEFAULT_GEMINI_MODEL: str = "gemini-3.8-flash"
+DEFAULT_GEMINI_LITE_MODEL: str = "gemini-3.5-flash-lite"
 GEMINI_MODEL: str = (
     _normalize_model_name(os.environ.get("GEMINI_MODEL", "")) or DEFAULT_GEMINI_MODEL
 )
 GEMINI_MODELS: tuple[str, ...] = (GEMINI_MODEL,)
-GEMINI_HTTP_TIMEOUT_MS = 10_000
+GEMINI_HTTP_TIMEOUT_MS = 12_000
+GEMINI_IMAGE_MAX_EDGE_PX: int = 1024
+GEMINI_IMAGE_JPEG_QUALITY: int = 85
 GEMINI_MODEL_CACHE_PATH: Path = PROJECT_ROOT / "data" / ".gemini_model_cache.json"
 GEMINI_MODEL_CACHE_TTL_SECONDS: int = 24 * 60 * 60
 NO_API_KEY_MESSAGE = "No GEMINI_API_KEY found in .env — used local classifier"
@@ -759,6 +762,7 @@ def _extract_response_payload(response: Any) -> dict[str, Any]:
 
 _MODEL_CACHE_LOCK = threading.Lock()
 _DISCOVERED_MODEL_MEM_CACHE: dict[str, tuple[str, float]] = {}
+_DISCOVERED_LITE_MODEL_MEM_CACHE: dict[str, tuple[str, float]] = {}
 
 _EXCLUDED_MODEL_TOKENS = frozenset(
     {
@@ -800,8 +804,10 @@ def reset_gemini_model_cache(
     with _MODEL_CACHE_LOCK:
         if cache_path is None:
             _DISCOVERED_MODEL_MEM_CACHE.clear()
+            _DISCOVERED_LITE_MODEL_MEM_CACHE.clear()
         else:
             _DISCOVERED_MODEL_MEM_CACHE.pop(str(resolved_path), None)
+            _DISCOVERED_LITE_MODEL_MEM_CACHE.pop(str(resolved_path), None)
         if clear_disk:
             try:
                 resolved_path.unlink(missing_ok=True)
@@ -809,15 +815,44 @@ def reset_gemini_model_cache(
                 pass
 
 
+def _clear_cached_lite_model(*, cache_path: Optional[Path] = None) -> None:
+    resolved_path = cache_path if cache_path is not None else GEMINI_MODEL_CACHE_PATH
+    with _MODEL_CACHE_LOCK:
+        _DISCOVERED_LITE_MODEL_MEM_CACHE.pop(str(resolved_path), None)
+
+
+def _write_cached_lite_model(
+    model_name: str,
+    *,
+    cache_path: Optional[Path] = None,
+) -> None:
+    clean = _normalize_model_name(model_name)
+    if not clean:
+        return
+    resolved_path = cache_path if cache_path is not None else GEMINI_MODEL_CACHE_PATH
+    with _MODEL_CACHE_LOCK:
+        _DISCOVERED_LITE_MODEL_MEM_CACHE[str(resolved_path)] = (clean, time.time())
+
+
 def _read_cached_flash_model(
     *,
     cache_path: Optional[Path] = None,
     ttl_seconds: float = GEMINI_MODEL_CACHE_TTL_SECONDS,
+    prefer_lite: bool = False,
 ) -> Optional[str]:
     resolved_path = cache_path if cache_path is not None else GEMINI_MODEL_CACHE_PATH
     cache_key = str(resolved_path)
     with _MODEL_CACHE_LOCK:
         now = time.time()
+        if prefer_lite:
+            lite_hit = _DISCOVERED_LITE_MODEL_MEM_CACHE.get(cache_key)
+            if lite_hit is not None:
+                model_name, cached_at = lite_hit
+                if model_name and -60 <= (now - cached_at) < ttl_seconds:
+                    return model_name
+                _DISCOVERED_LITE_MODEL_MEM_CACHE.pop(cache_key, None)
+            return None
+
         mem_hit = _DISCOVERED_MODEL_MEM_CACHE.get(cache_key)
         if mem_hit is not None:
             model_name, cached_at = mem_hit
@@ -925,7 +960,7 @@ def _is_eligible_flash_model(model_obj: Any) -> Optional[str]:
     return name
 
 
-def _flash_model_sort_key(name: str) -> tuple:
+def _flash_model_sort_key(name: str, *, prefer_lite: bool = False) -> tuple:
     low = _normalize_model_name(name).lower()
     token_set = set(re.split(r"[^a-z0-9]+", low))
 
@@ -939,7 +974,8 @@ def _flash_model_sort_key(name: str) -> tuple:
     else:
         major, minor, patch = 0, 0, 0
 
-    is_standard_flash = 0 if "lite" in token_set else 1
+    is_lite = 1 if "lite" in token_set else 0
+    is_standard_flash = 0 if is_lite else 1
 
     if token_set & {"exp", "experimental", "alpha", "beta", "thinking"}:
         stability_rank = 0
@@ -963,6 +999,18 @@ def _flash_model_sort_key(name: str) -> tuple:
     elif m_num := re.search(r"-(\d+)$", after_flash):
         revision_key = (0, 0, int(m_num.group(1)))
 
+    if prefer_lite:
+        return (
+            is_lite,
+            major,
+            minor,
+            patch,
+            stability_rank,
+            is_canonical,
+            revision_key,
+            low,
+        )
+
     return (
         major,
         minor,
@@ -982,11 +1030,16 @@ def discover_best_flash_model(
     exclude: Optional[set[str]] = None,
     cache_path: Optional[Path] = None,
     ttl_seconds: float = GEMINI_MODEL_CACHE_TTL_SECONDS,
+    prefer_lite: bool = False,
 ) -> Optional[str]:
     """Discover the newest active Gemini Flash model supporting ``generateContent``."""
     excluded = {_normalize_model_name(x).lower() for x in (exclude or ()) if x}
     if not force_refresh:
-        cached = _read_cached_flash_model(cache_path=cache_path, ttl_seconds=ttl_seconds)
+        cached = _read_cached_flash_model(
+            cache_path=cache_path,
+            ttl_seconds=ttl_seconds,
+            prefer_lite=prefer_lite,
+        )
         if cached and cached.lower() not in excluded:
             return cached
 
@@ -999,8 +1052,12 @@ def discover_best_flash_model(
     if not candidates:
         return None
 
-    best = max(set(candidates), key=_flash_model_sort_key)
-    _write_cached_flash_model(best, cache_path=cache_path)
+    best = max(set(candidates), key=lambda m: _flash_model_sort_key(m, prefer_lite=prefer_lite))
+    if prefer_lite:
+        if "lite" in set(re.split(r"[^a-z0-9]+", best.lower())):
+            _write_cached_lite_model(best, cache_path=cache_path)
+    else:
+        _write_cached_flash_model(best, cache_path=cache_path)
     return best
 
 
@@ -1015,6 +1072,45 @@ def _is_not_found_error(exc: Exception) -> bool:
     if "NOT_FOUND" in upper or "NOT FOUND" in upper:
         return True
     return bool(re.search(r"\b404\b", text))
+
+
+_TRANSIENT_ERROR_SUBSTRINGS: tuple[str, ...] = (
+    "UNAVAILABLE",
+    "RESOURCE_EXHAUSTED",
+    "READTIMEOUT",
+    "TIMEOUTEXCEPTION",
+    "DEADLINE_EXCEEDED",
+    "TIMED OUT",
+    "TOO MANY REQUESTS",
+    "SERVICE UNAVAILABLE",
+    "OVERLOADED",
+    "HIGH DEMAND",
+)
+
+
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    seen: set[int] = set()
+    err: Optional[BaseException] = exc
+    while err is not None and id(err) not in seen:
+        seen.add(id(err))
+        if isinstance(err, (httpx.TimeoutException, TimeoutError)) or "timeout" in type(err).__name__.lower():
+            return True
+        code = getattr(err, "code", None)
+        status_code = getattr(err, "status_code", None)
+        resp_code = getattr(getattr(err, "response", None), "status_code", None)
+        if code in (429, 503) or status_code in (429, 503) or resp_code in (429, 503):
+            return True
+        status = str(getattr(err, "status", "") or "").upper()
+        if status in ("UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED"):
+            return True
+        text = str(err)
+        if re.search(r"\b(?:503|429)\b", text):
+            return True
+        upper = text.upper()
+        if any(marker in upper for marker in _TRANSIENT_ERROR_SUBSTRINGS):
+            return True
+        err = getattr(err, "__cause__", None) or getattr(err, "__context__", None)
+    return False
 
 
 def _call_gemini(
@@ -1052,39 +1148,116 @@ def _call_gemini(
         except Exception as exc:
             first_err = f"{primary_model}: {type(exc).__name__}: {exc}"
             log.debug("Gemini model %s failed: %s", primary_model, exc)
-            if not _is_not_found_error(exc):
-                raise RuntimeError(first_err[:450]) from exc
+            if _is_not_found_error(exc):
+                if _read_cached_flash_model() == primary_model:
+                    reset_gemini_model_cache(clear_disk=True)
 
-            if _read_cached_flash_model() == primary_model:
-                reset_gemini_model_cache(clear_disk=True)
+                discovered_model: Optional[str] = None
+                discovery_err: Optional[str] = None
+                try:
+                    discovered_model = discover_best_flash_model(
+                        active_client,
+                        force_refresh=True,
+                        exclude={primary_model},
+                    )
+                except Exception as disc_exc:
+                    discovery_err = f"models.list(): {type(disc_exc).__name__}: {disc_exc}"
+                    log.debug("Gemini model discovery failed: %s", disc_exc)
 
-            discovered_model: Optional[str] = None
-            discovery_err: Optional[str] = None
-            try:
-                discovered_model = discover_best_flash_model(
-                    active_client,
-                    force_refresh=True,
-                    exclude={primary_model},
+                if not discovered_model or discovered_model == primary_model:
+                    detail = f"{first_err}; {discovery_err}" if discovery_err else first_err
+                    raise RuntimeError(detail[:450]) from exc
+
+                try:
+                    retry_response = active_client.models.generate_content(
+                        model=discovered_model,
+                        contents=contents,
+                        config=config,
+                    )
+                    return _extract_response_payload(retry_response), discovered_model
+                except Exception as retry_exc:
+                    log.debug("Gemini discovered model %s failed: %s", discovered_model, retry_exc)
+                    err_msg = f"{first_err}; {discovered_model}: {type(retry_exc).__name__}: {retry_exc}"
+                    raise RuntimeError(err_msg[:450]) from retry_exc
+
+            if _is_transient_gemini_error(exc):
+                lite_model = _read_cached_flash_model(prefer_lite=True) or DEFAULT_GEMINI_LITE_MODEL
+                if lite_model.lower() == primary_model.lower():
+                    discovered_lite: Optional[str] = None
+                    try:
+                        discovered_lite = discover_best_flash_model(
+                            active_client,
+                            force_refresh=True,
+                            exclude={primary_model},
+                            prefer_lite=True,
+                        )
+                    except Exception as disc_exc:
+                        log.debug("Gemini flash-lite discovery failed: %s", disc_exc)
+                    if not discovered_lite or discovered_lite.lower() == primary_model.lower():
+                        raise RuntimeError(first_err[:450]) from exc
+                    lite_model = discovered_lite
+
+                log.warning(
+                    "Gemini model %s hit transient error (%s); retrying once with %s",
+                    primary_model,
+                    exc,
+                    lite_model,
                 )
-            except Exception as disc_exc:
-                discovery_err = f"models.list(): {type(disc_exc).__name__}: {disc_exc}"
-                log.debug("Gemini model discovery failed: %s", disc_exc)
+                try:
+                    retry_response = active_client.models.generate_content(
+                        model=lite_model,
+                        contents=contents,
+                        config=config,
+                    )
+                    return _extract_response_payload(retry_response), lite_model
+                except Exception as retry_exc:
+                    second_err = f"{lite_model}: {type(retry_exc).__name__}: {retry_exc}"
+                    log.debug("Gemini fallback model %s failed: %s", lite_model, retry_exc)
+                    if _is_not_found_error(retry_exc):
+                        if _read_cached_flash_model(prefer_lite=True) == lite_model:
+                            _clear_cached_lite_model()
+                        discovered_lite = None
+                        discovery_err = None
+                        try:
+                            discovered_lite = discover_best_flash_model(
+                                active_client,
+                                force_refresh=True,
+                                exclude={primary_model, lite_model},
+                                prefer_lite=True,
+                            )
+                        except Exception as disc_exc:
+                            discovery_err = f"models.list(): {type(disc_exc).__name__}: {disc_exc}"
+                            log.debug("Gemini flash-lite model discovery failed: %s", disc_exc)
 
-            if not discovered_model or discovered_model == primary_model:
-                detail = f"{first_err}; {discovery_err}" if discovery_err else first_err
-                raise RuntimeError(detail[:450]) from exc
+                        if discovered_lite and discovered_lite.lower() not in {
+                            primary_model.lower(),
+                            lite_model.lower(),
+                        }:
+                            try:
+                                lite_retry_resp = active_client.models.generate_content(
+                                    model=discovered_lite,
+                                    contents=contents,
+                                    config=config,
+                                )
+                                return _extract_response_payload(lite_retry_resp), discovered_lite
+                            except Exception as disc_retry_exc:
+                                err_msg = (
+                                    f"{first_err}; {second_err}; "
+                                    f"{discovered_lite}: {type(disc_retry_exc).__name__}: {disc_retry_exc}"
+                                )
+                                raise RuntimeError(err_msg[:450]) from disc_retry_exc
 
-            try:
-                retry_response = active_client.models.generate_content(
-                    model=discovered_model,
-                    contents=contents,
-                    config=config,
-                )
-                return _extract_response_payload(retry_response), discovered_model
-            except Exception as retry_exc:
-                log.debug("Gemini discovered model %s failed: %s", discovered_model, retry_exc)
-                err_msg = f"{first_err}; {discovered_model}: {type(retry_exc).__name__}: {retry_exc}"
-                raise RuntimeError(err_msg[:450]) from retry_exc
+                        detail = (
+                            f"{first_err}; {second_err}; {discovery_err}"
+                            if discovery_err
+                            else f"{first_err}; {second_err}"
+                        )
+                        raise RuntimeError(detail[:450]) from retry_exc
+
+                    err_msg = f"{first_err}; {second_err}"
+                    raise RuntimeError(err_msg[:450]) from retry_exc
+
+            raise RuntimeError(first_err[:450]) from exc
     finally:
         if local_client is not None and hasattr(local_client, "close"):
             try:
@@ -1153,21 +1326,38 @@ def _build_result_from_gemini_payload(
 # ---------------------------------------------------------------------------
 # Deterministic Local Fallbacks
 # ---------------------------------------------------------------------------
-def _prepare_image(image_bytes: bytes) -> tuple[Image.Image, bytes, str]:
+def _decode_rgb_image(image_bytes: bytes) -> Image.Image:
     if not image_bytes:
         raise ValueError("Empty image upload")
     try:
         with Image.open(BytesIO(image_bytes)) as raw_img:
-            rgb = raw_img.convert("RGB")
+            return raw_img.convert("RGB")
     except (OSError, UnidentifiedImageError) as exc:
         raise ValueError(f"Invalid image file: {exc}") from exc
 
-    # Resize large photos to keep memory & upload size bounded
-    resized = rgb.copy()
-    resized.thumbnail((1600, 1600))
-    buf = BytesIO()
-    resized.save(buf, format="JPEG", quality=90)
-    return rgb, buf.getvalue(), "image/jpeg"
+
+def _prepare_image_for_gemini(
+    image_bytes: bytes,
+    *,
+    max_edge: int = GEMINI_IMAGE_MAX_EDGE_PX,
+    quality: int = GEMINI_IMAGE_JPEG_QUALITY,
+) -> bytes:
+    """Convert image to RGB, cap longest edge at 1024px proportionally, and JPEG-compress."""
+    rgb = _decode_rgb_image(image_bytes)
+    try:
+        if max(rgb.size) > max_edge:
+            resampling = getattr(Image, "Resampling", Image).LANCZOS
+            rgb.thumbnail((max_edge, max_edge), resample=resampling)
+        buf = BytesIO()
+        rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+        return buf.getvalue()
+    finally:
+        rgb.close()
+
+
+def _prepare_image(image_bytes: bytes) -> tuple[Image.Image, bytes, str]:
+    rgb = _decode_rgb_image(image_bytes)
+    return rgb, _prepare_image_for_gemini(image_bytes), "image/jpeg"
 
 
 def _fallback_inspect_image(
@@ -1456,7 +1646,7 @@ def fallback_inspect_image_fast(
     fallback_reason: Optional[str] = None,
 ) -> GarmentInspectionResult:
     """Immediate deterministic image fallback without network calls or heavy vision inference."""
-    pil_img, _, _ = _prepare_image(image_bytes)
+    pil_img = _decode_rgb_image(image_bytes)
     return _fallback_inspect_image(
         pil_img,
         filename=filename,
@@ -1496,12 +1686,12 @@ def inspect_garment_image(
     client: Any = None,
 ) -> GarmentInspectionResult:
     """Inspect a garment image via Gemini Flash (with self-healing discovery), falling back locally offline."""
-    pil_img, normalized_bytes, mime_type = _prepare_image(image_bytes)
     key = _resolve_api_key(api_key)
 
     if client is not None or key:
         from google.genai import types
 
+        gemini_bytes = _prepare_image_for_gemini(image_bytes)
         safe_hint = (
             "uploaded_garment"
             if is_screenshot_filename(filename)
@@ -1509,7 +1699,7 @@ def inspect_garment_image(
         )
         prompt = f"{_IMAGE_PROMPT}\nFilename hint (may be generic): {safe_hint}"
         contents = [
-            types.Part.from_bytes(data=normalized_bytes, mime_type=mime_type),
+            types.Part.from_bytes(data=gemini_bytes, mime_type="image/jpeg"),
             prompt,
         ]
         try:
@@ -1522,6 +1712,7 @@ def inspect_garment_image(
         except Exception as exc:
             err_detail = str(exc).strip() or type(exc).__name__
             log.warning("Gemini image inspection failed; using local fallback: %s", err_detail)
+            pil_img = _decode_rgb_image(image_bytes)
             return _fallback_inspect_image(
                 pil_img,
                 filename=filename,
@@ -1530,6 +1721,7 @@ def inspect_garment_image(
                 fallback_reason=f"Gemini API error: {err_detail[:320]}",
             )
 
+    pil_img = _decode_rgb_image(image_bytes)
     return _fallback_inspect_image(
         pil_img,
         filename=filename,

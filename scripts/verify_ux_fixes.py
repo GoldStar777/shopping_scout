@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from fastapi.testclient import TestClient  # noqa: E402
+import httpx  # noqa: E402
+import numpy as np  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 from sqlalchemy import create_engine, inspect, select  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
@@ -32,10 +34,13 @@ from sqlalchemy.orm import Session  # noqa: E402
 import app.ai_inspector as ai_inspector  # noqa: E402
 import app.main as main_mod  # noqa: E402
 from app.ai_inspector import (  # noqa: E402
+    DEFAULT_GEMINI_LITE_MODEL,
     DEFAULT_GEMINI_MODEL,
     GEMINI_HTTP_TIMEOUT_MS,
     GEMINI_MODEL,
     NO_API_KEY_MESSAGE,
+    _prepare_image_for_gemini,
+    discover_best_flash_model,
     inspect_garment_image,
     inspect_garment_url,
     is_screenshot_filename,
@@ -390,10 +395,12 @@ def _():
 @check("AI Inspector self-healing discovery, HttpOptions timeout, no-key fast fallback & screenshot cleanup")
 def _():
     assert DEFAULT_GEMINI_MODEL == "gemini-3.8-flash"
+    assert DEFAULT_GEMINI_LITE_MODEL == "gemini-3.5-flash-lite"
     assert GEMINI_MODEL == "gemini-3.8-flash"
-    assert GEMINI_HTTP_TIMEOUT_MS == 10_000
+    assert GEMINI_HTTP_TIMEOUT_MS == 12_000
+    assert main_mod.INSPECT_ENDPOINT_TIMEOUT_SECONDS == 25.0
 
-    # Verify HttpOptions(timeout=10_000) is passed to genai.Client and ClientError(404) triggers discovery + retry
+    # Verify HttpOptions(timeout=12_000) is passed to genai.Client and ClientError(404) triggers discovery + retry
     import google.genai as real_genai
     from google.genai.errors import ClientError
 
@@ -469,7 +476,7 @@ def _():
             assert res_spy.model_used == "gemini-3.8-flash"
             assert len(captured_clients) == 1
             opts = captured_clients[0]["http_options"]
-            assert opts is not None and opts.timeout == 10_000
+            assert opts is not None and opts.timeout == 12_000
 
             real_genai.Client = orig_client_cls  # type: ignore[misc]
             healing_client = _SelfHealingSpyClient()
@@ -582,7 +589,7 @@ def _():
         main_mod.inspect_garment_image = orig_img_fn
         main_mod.inspect_garment_url = orig_url_fn
 
-    return "Gemini models/HttpOptions(10s), no-key fast fallback, endpoint timeout & screenshot cleanup OK"
+    return "Gemini models/HttpOptions(12s/25s), no-key fast fallback, endpoint timeout & screenshot cleanup OK"
 
 
 # ------------------------------------------------------------------ Check 4
@@ -765,6 +772,267 @@ def _():
                     assert bm_reloaded.measurements["chest"]["min"] == 43.0
 
     return "UI lockout, simplified form, owned edit + photo replacement & benchmark profile.yaml edit OK"
+
+
+# ------------------------------------------------------------------ Check 5
+@check("In-memory <=1024px JPEG compression & 503/429/ReadTimeout Flash-Lite retry resilience")
+def _():
+    from google.genai.errors import ClientError, ServerError
+
+    # (a) Large 2400x3000 RGBA PNG is resized proportionally to <=1024px RGB JPEG before Gemini,
+    # while original full-resolution photos are preserved on disk for Wardrobe and Wishlist uploads.
+    rng = np.random.default_rng(42)
+    arr = rng.integers(24, 220, size=(3000, 2400, 4), dtype=np.uint8)
+    arr[..., 3] = 255
+    large_img = Image.fromarray(arr, mode="RGBA")
+    draw = ImageDraw.Draw(large_img)
+    draw.ellipse((420, 520, 1980, 2480), outline=(235, 225, 205, 255), width=24)
+    large_buf = BytesIO()
+    large_img.save(large_buf, format="PNG", compress_level=1)
+    large_png_bytes = large_buf.getvalue()
+    large_img.close()
+
+    compressed_bytes = _prepare_image_for_gemini(large_png_bytes)
+    assert len(compressed_bytes) < len(large_png_bytes)
+    with Image.open(BytesIO(compressed_bytes)) as compressed_im:
+        assert compressed_im.format == "JPEG"
+        assert compressed_im.mode == "RGB"
+        assert compressed_im.size == (819, 1024), compressed_im.size
+        assert max(compressed_im.size) <= 1024
+
+    # Smaller image is converted to RGB JPEG without upscaling
+    small_png_bytes = _png_bytes((72, 92, 58), (225, 220, 210))
+    small_compressed = _prepare_image_for_gemini(small_png_bytes)
+    with Image.open(BytesIO(small_compressed)) as small_im:
+        assert small_im.format == "JPEG"
+        assert small_im.mode == "RGB"
+        assert small_im.size == (256, 256)
+
+    valid_json = (
+        '{"title":"Navy Merino Half-Zip","brand":"Reiss","sub_range":null,'
+        '"category":"knitwear_top","estimated_size":"M",'
+        '"fabric_composition":"Merino wool","description":"Fine merino knit.",'
+        '"title_confidence":90,"brand_confidence":85,"category_confidence":95,'
+        '"size_confidence":70,"fabric_confidence":80,"reasoning_notes":"OK"}'
+    )
+
+    class _PayloadSpyClient:
+        def __init__(self, *, fail_map=None, available_models=None):
+            self.fail_map = dict(fail_map or {})
+            self.available_models = list(available_models or [])
+            self.calls: list[str] = []
+            self.captured_contents: list[list] = []
+            self.list_calls = 0
+            self.models = SimpleNamespace(
+                generate_content=self._generate_content,
+                list=self._list_models,
+            )
+
+        def _list_models(self):
+            self.list_calls += 1
+            return list(self.available_models)
+
+        def _generate_content(self, *, model, contents, config):
+            del config
+            self.calls.append(model)
+            self.captured_contents.append(contents)
+            if model in self.fail_map:
+                raise self.fail_map[model]
+            return SimpleNamespace(text=valid_json)
+
+    orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    prev_model_env = os.environ.pop("GEMINI_MODEL", None)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cache_path = td_path / ".gemini_model_cache.json"
+            ai_inspector.GEMINI_MODEL_CACHE_PATH = cache_path
+            reset_gemini_model_cache(clear_disk=True)
+
+            # Inspect 2400x3000 RGBA PNG -> Gemini receives compressed <=1024px JPEG Part
+            spy_payload_client = _PayloadSpyClient()
+            res_comp = inspect_garment_image(
+                large_png_bytes,
+                "Screenshot 2026-11-19 at 01.00.00.png",
+                api_key="spy-key",
+                client=spy_payload_client,
+            )
+            assert res_comp.source == "gemini"
+            assert res_comp.model_used == "gemini-3.8-flash"
+            part = spy_payload_client.captured_contents[0][0]
+            assert part.inline_data is not None
+            assert part.inline_data.mime_type == "image/jpeg"
+            with Image.open(BytesIO(part.inline_data.data)) as sent_im:
+                assert sent_im.format == "JPEG"
+                assert sent_im.mode == "RGB"
+                assert sent_im.size == (819, 1024)
+                assert max(sent_im.size) <= 1024
+
+            # Full-res disk preservation for Wardrobe & Wishlist photo saves
+            ws_paths = _copy_workspace_to_temp(td_path / "ws")
+            with _ScopedAppWorkspace(ws_paths):
+                with TestClient(app) as client:
+                    w_up = client.post(
+                        "/api/wardrobe/upload",
+                        data={
+                            "name": "Full Res Anchor Knit",
+                            "brand": "Reiss",
+                            "category": "knitwear_top",
+                            "size_label": "M",
+                            "fit_rating": "5",
+                            "rating": "5",
+                        },
+                        files={"file": ("Screenshot 2026-11-19 at 01.05.00.png", large_png_bytes, "image/png")},
+                    )
+                    assert w_up.status_code == 200, w_up.text
+                    with Session(app.state.engine) as s:
+                        saved_wi = s.execute(
+                            select(WardrobeItem).where(WardrobeItem.name == "Full Res Anchor Knit")
+                        ).scalar_one()
+                        saved_anchor_file = ws_paths["anchor_dir"] / Path(saved_wi.image_path).name
+                    with Image.open(saved_anchor_file) as disk_anchor:
+                        assert disk_anchor.size == (2400, 3000)
+
+                    wl_up = client.post(
+                        "/api/wishlist/add-photo",
+                        data={
+                            "title": "Full Res Wishlist Knit",
+                            "brand": "Reiss",
+                            "category": "knitwear_top",
+                            "price": "65",
+                        },
+                        files={"file": ("Screenshot 2026-11-19 at 01.06.00.png", large_png_bytes, "image/png")},
+                    )
+                    assert wl_up.status_code == 200, wl_up.text
+                    with Session(app.state.engine) as s:
+                        saved_prod = s.execute(
+                            select(Product).where(Product.title == "Full Res Wishlist Knit")
+                        ).scalar_one()
+                        saved_wish_file = ws_paths["wishlist_dir"] / Path(saved_prod.image_url).name
+                    with Image.open(saved_wish_file) as disk_wish:
+                        assert disk_wish.size == (2400, 3000)
+
+            # (b1) 503 UNAVAILABLE on gemini-3.8-flash -> retries once on gemini-3.5-flash-lite and succeeds
+            reset_gemini_model_cache(clear_disk=True)
+            err_503 = ServerError(
+                503,
+                {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Model overloaded"}},
+            )
+            client_503 = _PayloadSpyClient(fail_map={"gemini-3.8-flash": err_503})
+            res_503 = inspect_garment_image(
+                small_png_bytes,
+                "reiss_merino.png",
+                api_key="spy-key",
+                client=client_503,
+            )
+            assert res_503.source == "gemini"
+            assert res_503.model_used == "gemini-3.5-flash-lite"
+            assert client_503.calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+            assert client_503.list_calls == 0
+            assert not cache_path.exists(), "Transient 503 fallback must not pollute primary cache"
+
+            # (b2) httpx.ReadTimeout on gemini-3.8-flash -> retries once on gemini-3.5-flash-lite and succeeds
+            reset_gemini_model_cache(clear_disk=True)
+            client_timeout = _PayloadSpyClient(
+                fail_map={"gemini-3.8-flash": httpx.ReadTimeout("read timed out")}
+            )
+            res_to = inspect_garment_image(
+                small_png_bytes,
+                "reiss_merino.png",
+                api_key="spy-key",
+                client=client_timeout,
+            )
+            assert res_to.source == "gemini"
+            assert res_to.model_used == "gemini-3.5-flash-lite"
+            assert client_timeout.calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+            assert client_timeout.list_calls == 0
+            assert not cache_path.exists()
+
+            # (b3) 429 RESOURCE_EXHAUSTED on gemini-3.8-flash -> retries once on gemini-3.5-flash-lite and succeeds
+            reset_gemini_model_cache(clear_disk=True)
+            err_429 = ClientError(
+                429,
+                {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}},
+            )
+            client_429 = _PayloadSpyClient(fail_map={"gemini-3.8-flash": err_429})
+            res_429 = inspect_garment_image(
+                small_png_bytes,
+                "reiss_merino.png",
+                api_key="spy-key",
+                client=client_429,
+            )
+            assert res_429.source == "gemini"
+            assert res_429.model_used == "gemini-3.5-flash-lite"
+            assert client_429.calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+            assert client_429.list_calls == 0
+
+            # (b4) 503 on gemini-3.8-flash + 404 on gemini-3.5-flash-lite -> discover_best_flash_model(..., prefer_lite=True)
+            reset_gemini_model_cache(clear_disk=True)
+            err_404 = ClientError(
+                404,
+                {"error": {"code": 404, "status": "NOT_FOUND", "message": "Lite model not found"}},
+            )
+            lite_catalog = [
+                SimpleNamespace(name="models/gemini-3.9-flash", supported_actions=["generateContent"]),
+                SimpleNamespace(name="models/gemini-3.6-flash-lite", supported_actions=["generateContent"]),
+                SimpleNamespace(name="models/gemini-3.4-flash-lite", supported_actions=["generateContent"]),
+            ]
+            assert discover_best_flash_model(_PayloadSpyClient(available_models=lite_catalog), force_refresh=True, prefer_lite=True) == "gemini-3.6-flash-lite"
+            assert not cache_path.exists(), "prefer_lite=True must not write primary model cache"
+            reset_gemini_model_cache(clear_disk=True)
+
+            client_lite_404 = _PayloadSpyClient(
+                fail_map={
+                    "gemini-3.8-flash": err_503,
+                    "gemini-3.5-flash-lite": err_404,
+                },
+                available_models=lite_catalog,
+            )
+            res_disc_lite = inspect_garment_image(
+                small_png_bytes,
+                "reiss_merino.png",
+                api_key="spy-key",
+                client=client_lite_404,
+            )
+            assert res_disc_lite.source == "gemini"
+            assert res_disc_lite.model_used == "gemini-3.6-flash-lite"
+            assert client_lite_404.calls == [
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.6-flash-lite",
+            ]
+            assert client_lite_404.list_calls == 1
+            assert not cache_path.exists()
+
+            # (b5) Both primary and flash-lite failing with 503 -> clean local fallback with chained errors
+            reset_gemini_model_cache(clear_disk=True)
+            client_both_503 = _PayloadSpyClient(
+                fail_map={
+                    "gemini-3.8-flash": err_503,
+                    "gemini-3.5-flash-lite": err_503,
+                }
+            )
+            res_both_fail = inspect_garment_image(
+                small_png_bytes,
+                "reiss_merino.png",
+                api_key="spy-key",
+                use_vision_hints=False,
+                client=client_both_503,
+            )
+            assert res_both_fail.source == "local_fallback"
+            assert client_both_503.calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+            assert client_both_503.list_calls == 0
+            assert "gemini-3.8-flash" in res_both_fail.reasoning_notes
+            assert "gemini-3.5-flash-lite" in res_both_fail.reasoning_notes
+    finally:
+        reset_gemini_model_cache(clear_disk=True)
+        ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        if prev_model_env is not None:
+            os.environ["GEMINI_MODEL"] = prev_model_env
+        else:
+            os.environ.pop("GEMINI_MODEL", None)
+
+    return "<=1024px JPEG compression, full-res storage & 503/429/ReadTimeout Flash-Lite retry OK"
 
 
 if __name__ == "__main__":
