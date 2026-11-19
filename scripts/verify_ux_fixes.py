@@ -47,7 +47,9 @@ from app.ai_inspector import (  # noqa: E402
     InspectorCache,
     _free_web_product_lookup,
     _inspect_with_local_mlx_vlm,
+    _is_quota_exhausted_error,
     _prepare_image_for_gemini,
+    _reconcile_category_with_fabric,
     discover_best_flash_model,
     enrich_garment_from_details,
     gemini_cooldown_remaining,
@@ -428,7 +430,7 @@ def _():
     assert DEFAULT_GEMINI_FALLBACK_MODEL == "gemini-3.8-flash"
     assert DEFAULT_GEMINI_LITE_MODEL == "gemini-3.5-flash-lite"
     assert GEMINI_MODEL == "gemini-3.5-flash-lite"
-    assert GEMINI_HTTP_TIMEOUT_MS >= 10_000 and GEMINI_HTTP_TIMEOUT_MS == 12_000
+    assert GEMINI_HTTP_TIMEOUT_MS >= 10_000 and GEMINI_HTTP_TIMEOUT_MS == 20_000
     assert main_mod.INSPECT_ENDPOINT_TIMEOUT_SECONDS == 45.0
     autofill_js = (ROOT / "app" / "templates" / "partials" / "ai_autofill_script.html").read_text(
         encoding="utf-8"
@@ -454,7 +456,7 @@ def _():
     assert "hoodie_sweatshirt" in prompt_low and "loopback" in prompt_low
     assert "knitwear_top" in prompt_low and "visible knitted yarn" in prompt_low
 
-    # Verify HttpOptions(timeout=12_000) is passed to genai.Client and ClientError(404) triggers discovery + retry
+    # Verify HttpOptions(timeout=20_000) is passed to genai.Client and ClientError(404) triggers discovery + retry
     import google.genai as real_genai
     from google.genai.errors import ClientError
 
@@ -537,7 +539,7 @@ def _():
             assert res_spy.model_used == "gemini-3.5-flash-lite"
             assert len(captured_clients) == 1
             opts = captured_clients[0]["http_options"]
-            assert opts is not None and opts.timeout >= 10_000 and opts.timeout == 12_000
+            assert opts is not None and opts.timeout >= 10_000 and opts.timeout == 20_000
 
             # Also check inspect_garment_url prompt has no static brand/sub-range example leakage
             url_spy_prompts: list[str] = []
@@ -744,7 +746,7 @@ def _():
         main_mod.inspect_garment_image = orig_img_fn
         main_mod.inspect_garment_url = orig_url_fn
 
-    return "Gemini models/HttpOptions(12s/45s/50s), prompt hygiene, no-key fast fallback, FashionSigLIP timeout fallback & screenshot cleanup OK"
+    return "Gemini models/HttpOptions(20s/45s/50s), prompt hygiene, no-key fast fallback, FashionSigLIP timeout fallback & screenshot cleanup OK"
 
 
 # ------------------------------------------------------------------ Check 4
@@ -2100,7 +2102,58 @@ def _():
             assert tier3_repeat.source == "local_vlm"
             assert len(vlm_calls) == 3
 
-            # Fast failover to Tier-3 local VLM when cached: skip 2nd slow Gemini retry on ReadTimeout / 503 / 429
+            # Failover policy with cached Tier-3 local VLM:
+            # - 504 DEADLINE_EXCEEDED / ReadTimeout / 503 UNAVAILABLE fail over once to gemini-3.8-flash before Tier-3 local VLM
+            # - 429 RESOURCE_EXHAUSTED skips gemini-3.8-flash, starts cooldown, and jumps straight to Tier-3 local VLM
+            err_504 = ServerError(
+                504,
+                {"error": {"code": 504, "status": "DEADLINE_EXCEEDED", "message": "Deadline expired"}},
+            )
+            err_503 = ServerError(
+                503,
+                {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Overloaded"}},
+            )
+            err_429_quota = ClientError(
+                429,
+                {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}},
+            )
+            assert _is_quota_exhausted_error(err_429_quota) is True
+            assert _is_quota_exhausted_error(err_504) is False
+            assert _is_quota_exhausted_error(err_503) is False
+            assert _is_quota_exhausted_error(httpx.ReadTimeout("slow gemini read")) is False
+
+            class _ModelFailoverSpy:
+                def __init__(self, fail_map: dict[str, Exception]):
+                    self.fail_map = dict(fail_map)
+                    self.calls: list[str] = []
+                    self.models = SimpleNamespace(generate_content=self._generate_content)
+
+                def _generate_content(self, *, model, contents, config):
+                    del contents, config
+                    self.calls.append(model)
+                    if model in self.fail_map:
+                        raise self.fail_map[model]
+                    return SimpleNamespace(
+                        text=json.dumps(
+                            {
+                                "title": "Crew Clothing Waxed Field Jacket",
+                                "brand": "Crew Clothing",
+                                "sub_range": None,
+                                "category": "outerwear",
+                                "estimated_size": "M",
+                                "fabric_composition": "100% Waxed Cotton",
+                                "fabric_summary": "100% Waxed Cotton canvas",
+                                "description": "Navy waxed cotton field jacket with chest emblem.",
+                                "title_confidence": 92,
+                                "brand_confidence": 94,
+                                "category_confidence": 93,
+                                "size_confidence": 85,
+                                "fabric_confidence": 89,
+                                "reasoning_notes": "Recovered via gemini-3.8-flash logo recognition.",
+                            }
+                        )
+                    )
+
             class _SingleFailSpy:
                 def __init__(self, exc: Exception):
                     self.exc = exc
@@ -2112,27 +2165,67 @@ def _():
                     self.calls.append(model)
                     raise self.exc
 
+            # (1) 504 on gemini-3.5-flash-lite fails over once to gemini-3.8-flash and succeeds in cloud
             reset_gemini_cooldown()
-            to_fast_spy = _SingleFailSpy(httpx.ReadTimeout("slow gemini read"))
+            spy_504_ok = _ModelFailoverSpy({"gemini-3.5-flash-lite": err_504})
+            res_504_ok = inspect_garment_image(
+                vlm_img,
+                "IMG_504_ok.png",
+                api_key="fake-key",
+                client=spy_504_ok,
+                use_cache=False,
+                use_local_vlm=True,
+            )
+            assert spy_504_ok.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"], spy_504_ok.calls
+            assert res_504_ok.source == "gemini"
+            assert res_504_ok.model_used == "gemini-3.8-flash"
+            assert not is_gemini_in_cooldown()
+
+            # (2) 504 on both gemini-3.5-flash-lite & gemini-3.8-flash falls back cleanly to Tier-3 local VLM
+            spy_504_both = _SingleFailSpy(err_504)
+            res_504_both = inspect_garment_image(
+                vlm_img,
+                "IMG_504_both.png",
+                api_key="fake-key",
+                client=spy_504_both,
+                use_cache=False,
+                use_local_vlm=True,
+            )
+            assert spy_504_both.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"], spy_504_both.calls
+            assert res_504_both.source == "local_vlm"
+            assert res_504_both.engine_badge == "🖥️ Local M3 VLM (Qwen2.5-VL-3B)"
+            assert not is_gemini_in_cooldown()
+
+            # (3) ReadTimeout on gemini-3.5-flash-lite fails over once to gemini-3.8-flash
+            spy_to_ok = _ModelFailoverSpy({"gemini-3.5-flash-lite": httpx.ReadTimeout("slow gemini read")})
+            res_to_ok = inspect_garment_image(
+                vlm_img,
+                "IMG_to_ok.png",
+                api_key="fake-key",
+                client=spy_to_ok,
+                use_cache=False,
+                use_local_vlm=True,
+            )
+            assert spy_to_ok.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"], spy_to_ok.calls
+            assert res_to_ok.source == "gemini"
+            assert res_to_ok.model_used == "gemini-3.8-flash"
+
+            to_both_spy = _SingleFailSpy(httpx.ReadTimeout("slow gemini read"))
             res_fast_to = inspect_garment_image(
                 vlm_img,
                 "IMG_fast_to.png",
                 api_key="fake-key",
-                client=to_fast_spy,
+                client=to_both_spy,
                 use_cache=False,
                 use_local_vlm=True,
             )
-            assert to_fast_spy.calls == ["gemini-3.5-flash-lite"], to_fast_spy.calls
+            assert to_both_spy.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"], to_both_spy.calls
             assert res_fast_to.source == "local_vlm"
             assert res_fast_to.engine_badge == "🖥️ Local M3 VLM (Qwen2.5-VL-3B)"
             assert not is_gemini_in_cooldown()
 
-            unavail_fast_spy = _SingleFailSpy(
-                ServerError(
-                    503,
-                    {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Overloaded"}},
-                )
-            )
+            # (4) 503 UNAVAILABLE on both models falls back to Tier-3 local VLM after trying 3.8-flash
+            unavail_fast_spy = _SingleFailSpy(err_503)
             res_fast_503 = inspect_garment_image(
                 vlm_img,
                 "IMG_fast_503.png",
@@ -2141,10 +2234,12 @@ def _():
                 use_cache=False,
                 use_local_vlm=True,
             )
-            assert unavail_fast_spy.calls == ["gemini-3.5-flash-lite"], unavail_fast_spy.calls
+            assert unavail_fast_spy.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"], unavail_fast_spy.calls
             assert res_fast_503.source == "local_vlm"
+            assert not is_gemini_in_cooldown()
 
-            rl_fast_spy = _RateLimitFailoverSpy(fail_both=True)
+            # (5) 429 RESOURCE_EXHAUSTED skips gemini-3.8-flash even when 3.8-flash would succeed, jumping straight to Tier-3 local VLM
+            rl_fast_spy = _RateLimitFailoverSpy(fail_both=False)
             res_fast_429 = inspect_garment_image(
                 vlm_img,
                 "IMG_fast_429.png",
@@ -3086,6 +3181,224 @@ def _():
             os.environ.pop("GEMINI_API_KEY", None)
 
     return "Clean-Gemini-only cache (no degraded/error caching, legacy purge) & bypass_cache Re-run support OK"
+
+
+# ------------------------------------------------------------------ Check 11
+@check("Deterministic sweatshirt vs. knitwear fabric reconciliation (Gemini & Local VLM)")
+def _():
+    import types as py_types
+    import google.genai as real_genai
+
+    # (a) Direct unit assertions for _reconcile_category_with_fabric
+    assert (
+        _reconcile_category_with_fabric(
+            "knitwear_top",
+            "100% Cotton loopback jersey",
+            "Smooth half-zip top with ribbed cuffs",
+            "Navy Quarter-Zip Top",
+        )
+        == "hoodie_sweatshirt"
+    )
+    assert (
+        _reconcile_category_with_fabric(
+            "shirts",
+            "100% Cotton loopback jersey",
+            "",
+            "Crewneck Top",
+        )
+        == "hoodie_sweatshirt"
+    )
+    for phrase in (
+        "100% Cotton loopback jersey knit",
+        "80% Cotton, 20% Polyester French Terry",
+        "Heavyweight sweatshirt cotton",
+        "Brushed cotton-blend fleece",
+        "Soft cotton jersey",
+    ):
+        assert (
+            _reconcile_category_with_fabric("knitwear_top", phrase, "ribbed cuffs", "Navy Half-Zip")
+            == "hoodie_sweatshirt"
+        ), phrase
+        assert (
+            _reconcile_category_with_fabric("shirts", phrase, "", "Navy Half-Zip")
+            == "hoodie_sweatshirt"
+        ), phrase
+
+    # Knit-yarn exclusions preserve knitwear_top
+    for knit_phrase, notes in (
+        ("100% Merino Wool", "Fine-gauge knitted jumper"),
+        ("100% Cotton knitted yarn", "Sweatshirt-style neckline"),
+        ("80% Lambswool, 20% Nylon", "Fleece-lined collar knit"),
+        ("100% Cashmere", "Soft sweater"),
+        ("Cotton rib-knit", "Structured cotton jersey feel"),
+        ("Heavy cable knit wool", ""),
+        ("Chunky wool yarn", ""),
+    ):
+        assert (
+            _reconcile_category_with_fabric("knitwear_top", knit_phrase, notes, "Navy Jumper")
+            == "knitwear_top"
+        ), (knit_phrase, notes)
+
+    # Unrelated categories stay unchanged even if fabric mentions fleece or loopback
+    assert (
+        _reconcile_category_with_fabric("outerwear", "Brushed fleece", "Fleece zip jacket", "Fleece Jacket")
+        == "outerwear"
+    )
+    assert (
+        _reconcile_category_with_fabric("track_pants", "100% Cotton loopback jersey", "", "Loopback Joggers")
+        == "track_pants"
+    )
+
+    # (b) End-to-end Gemini & Local MLX VLM payload normalization
+    orig_client_cls = real_genai.Client
+    orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
+    orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
+    orig_vlm_cached_fn = ai_inspector._is_local_vlm_cached
+    orig_sys_mlx = sys.modules.get("mlx_vlm", ...)
+    orig_sys_mlx_prompt = sys.modules.get("mlx_vlm.prompt_utils", ...)
+    orig_sys_mlx_utils = sys.modules.get("mlx_vlm.utils", ...)
+    prev_model_env = os.environ.pop("GEMINI_MODEL", None)
+
+    class _LoopbackGeminiClient:
+        def __init__(self, payload: dict):
+            self.payload = payload
+            self.models = SimpleNamespace(generate_content=self._generate_content)
+
+        def _generate_content(self, *, model, contents, config):
+            del model, contents, config
+            return SimpleNamespace(text=json.dumps(self.payload))
+
+    img_bytes = _png_bytes((24, 38, 72), (220, 220, 220))
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ai_inspector.GEMINI_MODEL_CACHE_PATH = td_path / ".gemini_model_cache.json"
+            ai_inspector.INSPECTOR_CACHE_PATH = td_path / "inspector_cache.sqlite"
+            ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            reset_gemini_cooldown()
+            reset_gemini_model_cache(clear_disk=True)
+
+            loopback_payload = {
+                "title": "Navy Half-Zip Top",
+                "brand": "Generic",
+                "sub_range": None,
+                "category": "knitwear_top",
+                "estimated_size": "M",
+                "fabric_composition": "100% Cotton loopback jersey",
+                "fabric_summary": "100% Cotton loopback jersey",
+                "description": "Smooth cotton loopback jersey half-zip top with ribbed cuffs.",
+                "title_confidence": 88,
+                "brand_confidence": 80,
+                "category_confidence": 82,
+                "size_confidence": 75,
+                "fabric_confidence": 86,
+                "reasoning_notes": "Smooth loopback cotton jersey face with half-zip collar.",
+            }
+            res_gem_loopback = inspect_garment_image(
+                img_bytes,
+                "navy_halfzip.png",
+                api_key="fake-key",
+                client=_LoopbackGeminiClient(loopback_payload),
+                use_cache=False,
+                use_local_vlm=False,
+            )
+            assert res_gem_loopback.source == "gemini"
+            assert res_gem_loopback.category == "hoodie_sweatshirt", res_gem_loopback
+
+            merino_payload = {
+                "title": "Navy Merino Half-Zip Jumper",
+                "brand": "Generic",
+                "sub_range": None,
+                "category": "knitwear_top",
+                "estimated_size": "M",
+                "fabric_composition": "100% Merino Wool",
+                "fabric_summary": "100% Merino Wool fine-gauge knit",
+                "description": "Fine-gauge merino wool knitted half-zip jumper.",
+                "title_confidence": 90,
+                "brand_confidence": 80,
+                "category_confidence": 92,
+                "size_confidence": 75,
+                "fabric_confidence": 89,
+                "reasoning_notes": "Visible knitted merino yarn texture.",
+            }
+            res_gem_merino = inspect_garment_image(
+                img_bytes,
+                "navy_merino.png",
+                api_key="fake-key",
+                client=_LoopbackGeminiClient(merino_payload),
+                use_cache=False,
+                use_local_vlm=False,
+            )
+            assert res_gem_merino.source == "gemini"
+            assert res_gem_merino.category == "knitwear_top", res_gem_merino
+
+            # Local MLX VLM returning knitwear_top + "100% Cotton loopback jersey" is reconciled to hoodie_sweatshirt
+            fake_mlx_vlm = py_types.ModuleType("mlx_vlm")
+            fake_mlx_prompt = py_types.ModuleType("mlx_vlm.prompt_utils")
+            fake_mlx_utils = py_types.ModuleType("mlx_vlm.utils")
+            fake_mlx_vlm.load = lambda repo_id, **kw: (SimpleNamespace(repo=repo_id), SimpleNamespace(tok="proc"))  # type: ignore[attr-defined]
+            fake_mlx_utils.load_config = lambda repo_id, **kw: {"model_type": "qwen2_5_vl"}  # type: ignore[attr-defined]
+            fake_mlx_prompt.apply_chat_template = (  # type: ignore[attr-defined]
+                lambda processor, config, prompt, num_images=1, **kw: prompt
+            )
+            fake_mlx_vlm.generate = lambda *a, **kw: SimpleNamespace(text=json.dumps(loopback_payload))  # type: ignore[attr-defined]
+            sys.modules["mlx_vlm"] = fake_mlx_vlm
+            sys.modules["mlx_vlm.prompt_utils"] = fake_mlx_prompt
+            sys.modules["mlx_vlm.utils"] = fake_mlx_utils
+            ai_inspector._is_local_vlm_cached = lambda *a, **kw: True  # type: ignore[assignment]
+            reset_local_vlm_cache()
+
+            res_vlm_loopback = _inspect_with_local_mlx_vlm(img_bytes, "navy_halfzip.png")
+            assert res_vlm_loopback is not None
+            assert res_vlm_loopback.source == "local_vlm"
+            assert res_vlm_loopback.category == "hoodie_sweatshirt", res_vlm_loopback
+
+            # Also verify URL inspection & enrichment payload reconciliation
+            res_url_loopback = inspect_garment_url(
+                "https://example.com/product/navy-loopback-half-zip",
+                api_key="fake-key",
+                fetch_page=False,
+                client=_LoopbackGeminiClient(loopback_payload),
+                use_cache=False,
+            )
+            assert res_url_loopback.category == "hoodie_sweatshirt", res_url_loopback
+
+            res_enrich_loopback = enrich_garment_from_details(
+                "Generic",
+                "Navy Half-Zip Top",
+                category="knitwear_top",
+                api_key="fake-key",
+                client=_LoopbackGeminiClient(loopback_payload),
+                allow_web_lookup=False,
+                use_cache=False,
+                use_local_vlm=False,
+            )
+            assert res_enrich_loopback.category == "hoodie_sweatshirt", res_enrich_loopback
+    finally:
+        reset_gemini_cooldown()
+        reset_local_vlm_cache()
+        reset_gemini_model_cache(clear_disk=True)
+        ai_inspector._is_local_vlm_cached = orig_vlm_cached_fn  # type: ignore[assignment]
+        for mod_name, orig_mod in (
+            ("mlx_vlm", orig_sys_mlx),
+            ("mlx_vlm.prompt_utils", orig_sys_mlx_prompt),
+            ("mlx_vlm.utils", orig_sys_mlx_utils),
+        ):
+            if orig_mod is ...:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = orig_mod
+        ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
+        ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
+        real_genai.Client = orig_client_cls  # type: ignore[misc]
+        if prev_model_env is not None:
+            os.environ["GEMINI_MODEL"] = prev_model_env
+        else:
+            os.environ.pop("GEMINI_MODEL", None)
+
+    return "Sweatshirt vs. knitwear fabric reconciliation (Gemini & Local VLM) OK"
 
 
 if __name__ == "__main__":

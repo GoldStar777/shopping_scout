@@ -95,7 +95,7 @@ GEMINI_MODEL: str = (
     _normalize_model_name(os.environ.get("GEMINI_MODEL", "")) or DEFAULT_GEMINI_MODEL
 )
 GEMINI_MODELS: tuple[str, ...] = (GEMINI_MODEL,)
-GEMINI_HTTP_TIMEOUT_MS = 12_000
+GEMINI_HTTP_TIMEOUT_MS = 20_000
 GEMINI_IMAGE_MAX_EDGE_PX: int = 1024
 GEMINI_IMAGE_JPEG_QUALITY: int = 85
 GEMINI_MODEL_CACHE_PATH: Path = PROJECT_ROOT / "data" / ".gemini_model_cache.json"
@@ -676,6 +676,37 @@ def normalize_inspector_category(raw: Optional[str]) -> InspectorCategory:
     if classified in _CATEGORY_SYNONYMS:
         return _CATEGORY_SYNONYMS[classified]
     return "knitwear_top"
+
+
+_SWEATSHIRT_FABRIC_RE = re.compile(
+    r"\b(?:loop[\s-]?back|french[\s-]+terry|sweatshirts?|fleece|cotton(?:[\s-]+blend)?[\s-]+jersey)\b",
+    re.I,
+)
+_KNIT_YARN_RE = re.compile(
+    r"\b(?:knitted|rib[\s-]?knit|cable|merino|(?:lambs)?wool|cashmere|yarns?)\b",
+    re.I,
+)
+
+
+def _reconcile_category_with_fabric(
+    category: InspectorCategory,
+    fabric_summary: Optional[str] = "",
+    reasoning_notes: Optional[str] = "",
+    title: Optional[str] = "",
+) -> InspectorCategory:
+    """Reconcile sweatshirt/loopback/jersey fabrics misclassified as knitwear_top or shirts."""
+    if category not in ("knitwear_top", "shirts"):
+        return category
+    combined = " ".join(
+        part.strip()
+        for part in (fabric_summary, reasoning_notes, title)
+        if isinstance(part, str) and part.strip()
+    )
+    if not combined:
+        return category
+    if _SWEATSHIRT_FABRIC_RE.search(combined) and not _KNIT_YARN_RE.search(combined):
+        return "hoodie_sweatshirt"
+    return category
 
 
 def _resolve_api_key(api_key: Optional[str]) -> str:
@@ -1710,8 +1741,8 @@ _GEMINI_COOLDOWN_LOCK = threading.Lock()
 _GEMINI_COOLDOWN_UNTIL: float = 0.0
 
 
-def _is_rate_limit_error(exc: BaseException) -> bool:
-    """Return True when ``exc`` (or its cause chain) indicates HTTP 429 / RESOURCE_EXHAUSTED."""
+def _is_quota_exhausted_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` (or its cause chain) indicates HTTP 429 / RESOURCE_EXHAUSTED quota limit."""
     for err in _iter_exception_chain(exc):
         code = getattr(err, "code", None)
         status_code = getattr(err, "status_code", None)
@@ -1725,9 +1756,23 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
         if re.search(r"\b429\b", text):
             return True
         upper = text.upper()
-        if any(tok in upper for tok in ("RESOURCE_EXHAUSTED", "TOO MANY REQUESTS", "RATE LIMIT", "QUOTA EXCEEDED")):
+        if any(
+            tok in upper
+            for tok in (
+                "RESOURCE_EXHAUSTED",
+                "TOO MANY REQUESTS",
+                "RATE LIMIT",
+                "QUOTA EXCEEDED",
+                "QUOTA EXHAUSTED",
+            )
+        ):
             return True
     return False
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` (or its cause chain) indicates HTTP 429 / RESOURCE_EXHAUSTED."""
+    return _is_quota_exhausted_error(exc)
 
 
 def record_gemini_cooldown(
@@ -1811,9 +1856,9 @@ def _invoke_with_failover(
                 raise RuntimeError(err_msg[:450]) from retry_exc
 
         if _is_transient_gemini_error(exc):
-            if skip_transient_retry:
+            if skip_transient_retry and _is_quota_exhausted_error(exc):
                 log.warning(
-                    "Gemini model %s hit transient error (%s); skipping second Gemini retry because local VLM is cached",
+                    "Gemini model %s hit 429 / quota limit (%s); skipping second Gemini retry because local VLM is cached",
                     resolved_primary,
                     exc,
                 )
@@ -2020,6 +2065,13 @@ def _build_result_from_payload(
     if _SCREENSHOT_FILENAME_RE.match(Path(raw_title).stem.strip()) or _SCREENSHOT_FILENAME_RE.match(raw_title):
         raw_title = "Uploaded Garment"
 
+    fab_comp = str(payload.get("fabric_composition") or "").strip()
+    fab_summary = str(payload.get("fabric_summary") or "").strip()
+    desc = str(payload.get("description") or "").strip()
+    notes = str(payload.get("reasoning_notes") or "").strip()
+    fabric_context = " ".join(p for p in (fab_summary, fab_comp, desc) if p)
+    cat = _reconcile_category_with_fabric(cat, fabric_context, notes, raw_title)
+
     resolved_url = _normalize_http_url(matched_url or payload.get("matched_url"))
 
     return GarmentInspectionResult(
@@ -2028,15 +2080,15 @@ def _build_result_from_payload(
         sub_range=sub_range,
         category=cat,
         estimated_size=est_size,
-        fabric_composition=str(payload.get("fabric_composition") or "").strip(),
-        fabric_summary=str(payload.get("fabric_summary") or "").strip(),
-        description=str(payload.get("description") or "").strip(),
+        fabric_composition=fab_comp,
+        fabric_summary=fab_summary,
+        description=desc,
         title_confidence=_clamp_conf(payload.get("title_confidence"), 75),
         brand_confidence=_clamp_conf(payload.get("brand_confidence"), 60),
         category_confidence=_clamp_conf(payload.get("category_confidence"), 80),
         size_confidence=size_conf,
         fabric_confidence=_clamp_conf(payload.get("fabric_confidence"), 65),
-        reasoning_notes=str(payload.get("reasoning_notes") or "").strip(),
+        reasoning_notes=notes,
         price=price,
         image_url=image_url,
         matched_url=resolved_url,
@@ -3356,6 +3408,8 @@ def _finalize_enrichment_payload(
     fab_summary = str(payload.get("fabric_summary") or "").strip()
     desc = str(payload.get("description") or "").strip() or web_desc[:220]
     notes = str(payload.get("reasoning_notes") or "").strip()
+    fabric_context = " ".join(p for p in (fab_summary, fab_comp, desc) if p)
+    out_cat = _reconcile_category_with_fabric(out_cat, fabric_context, notes, out_title)
     if has_web_hit:
         web_note = (
             f"Verified via free web product lookup ({matched_url})."
