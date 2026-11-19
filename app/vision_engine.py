@@ -591,6 +591,22 @@ def sync_benchmark_wardrobe(
     return items
 
 
+def is_effective_visual_anchor(
+    item: WardrobeItem,
+    *,
+    anchor_dir: Path = DEFAULT_ANCHOR_DIR,
+) -> bool:
+    """Visual anchor status is derived automatically from having a photo/vector and ``rating > 1``."""
+    rating = int(item.rating if item.rating is not None else 4)
+    if rating <= 1:
+        return False
+    has_disk_img = bool(
+        item.image_path and _resolve_anchor_path(item.image_path, anchor_dir).is_file()
+    )
+    has_product_vec = bool(item.product_id is not None and item.embedding is not None)
+    return has_disk_img or has_product_vec
+
+
 def embed_anchor_images(
     session: Session,
     anchor_dir: Path = DEFAULT_ANCHOR_DIR,
@@ -600,7 +616,7 @@ def embed_anchor_images(
     cache_path: Path = DEFAULT_CACHE_PATH,
     engine: Optional[FashionSigLIPEngine] = None,
 ) -> dict[str, np.ndarray]:
-    """Embed all visual-anchor wardrobe images, caching locally in SQLite and ``WardrobeItem``."""
+    """Embed all wardrobe images on disk, caching locally and deriving anchor eligibility from ``rating > 1``."""
     cache = EmbeddingCache(cache_path)
     vis = engine or get_vision_engine()
     sync_benchmark_wardrobe(session, profile=profile, anchor_dir=anchor_dir)
@@ -610,7 +626,8 @@ def embed_anchor_images(
     to_encode: list[tuple[WardrobeItem, Path, str, Image.Image]] = []
 
     for item in all_items:
-        if not item.use_as_visual_anchor or not item.image_path:
+        if not item.image_path:
+            item.use_as_visual_anchor = is_effective_visual_anchor(item, anchor_dir=anchor_dir)
             continue
         img_path = _resolve_anchor_path(item.image_path, anchor_dir)
         if not img_path.is_file():
@@ -620,12 +637,14 @@ def embed_anchor_images(
             item.use_as_visual_anchor = False
             continue
 
+        item.use_as_visual_anchor = int(item.rating if item.rating is not None else 4) > 1
         fkey = _file_cache_key(img_path)
         if not force:
             cached = cache.get(fkey, model_id=vis.model_id)
             if cached is not None:
                 item.embedding = embedding_to_bytes(cached)
-                out[item.name] = cached
+                if item.use_as_visual_anchor:
+                    out[item.name] = cached
                 continue
 
         try:
@@ -640,7 +659,8 @@ def embed_anchor_images(
         cache_batch: list[tuple[str, np.ndarray]] = []
         for (item, _path, fkey, _img), vec in zip(to_encode, vecs):
             item.embedding = embedding_to_bytes(vec)
-            out[item.name] = vec
+            if item.use_as_visual_anchor:
+                out[item.name] = vec
             cache_batch.append((fkey, vec))
         cache.set_many(cache_batch, model_id=vis.model_id)
 
@@ -887,26 +907,20 @@ def compute_weighted_anchor_vectors(
     profile: Optional[ProfileConfig] = None,
     engine: Optional[FashionSigLIPEngine] = None,
 ) -> list[tuple[np.ndarray, float]]:
-    """Return ``[(normalized_vec, weight), ...]`` for visual-anchor wardrobe items weighted by 1–5 rating."""
+    """Return ``[(normalized_vec, weight), ...]`` for wardrobe items with photo/vec and ``rating > 1``."""
     anchor_vecs = embed_anchor_images(
         session, anchor_dir=anchor_dir, profile=profile, cache_path=cache_path, engine=engine
     )
     wardrobe_rows = session.scalars(
-        select(WardrobeItem)
-        .where(WardrobeItem.use_as_visual_anchor.is_(True))
-        .order_by(WardrobeItem.id)
+        select(WardrobeItem).order_by(WardrobeItem.id)
     ).all()
 
     vectors: list[tuple[np.ndarray, float]] = []
     for wi in wardrobe_rows:
+        if not is_effective_visual_anchor(wi, anchor_dir=anchor_dir):
+            continue
         weight = rating_to_weight(wi.rating)
         if weight <= 0.0:
-            continue
-        if (
-            wi.image_path
-            and not _resolve_anchor_path(wi.image_path, anchor_dir).is_file()
-            and wi.product_id is None
-        ):
             continue
         vec = bytes_to_embedding(wi.embedding) if wi.embedding else None
         if vec is None:

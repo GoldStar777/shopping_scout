@@ -3,7 +3,7 @@
   if (window.__wsAiAutofillInitialized) return;
   window.__wsAiAutofillInitialized = true;
 
-  function applyConfidenceBadge(badgeEl, rawConf) {
+  function applyConfidenceBadge(badgeEl, rawConf, zeroHint) {
     if (!badgeEl) return;
     if (rawConf === null || rawConf === undefined || Number.isNaN(Number(rawConf))) {
       badgeEl.className = "hidden";
@@ -21,8 +21,90 @@
       badgeEl.textContent = pct + "% — please verify";
     } else {
       badgeEl.className = base + "bg-rose-50 text-rose-700 border-rose-200";
-      badgeEl.textContent = pct + "% — please verify";
+      badgeEl.textContent = pct === 0 && zeroHint ? zeroHint : pct + "% — please verify";
     }
+  }
+
+  function interpretSizeLabel(rawVal, categoryVal) {
+    const raw = (rawVal || "").trim();
+    if (!raw) return "";
+    const cat = (categoryVal || "").trim().toLowerCase();
+    const norm = raw.replace(/″/g, '"').replace(/½/g, ".5").trim();
+
+    if (/\b(?:UK|EU)\s*\d/i.test(norm) || cat === "footwear") {
+      const mUk = norm.match(/\bUK\s*(\d{1,2}(?:\.5)?)/i);
+      const mEu = norm.match(/\bEU\s*(\d{2}(?:\.\d)?)/i);
+      let uk = mUk ? parseFloat(mUk[1]) : null;
+      let eu = mEu ? parseFloat(mEu[1]) : null;
+      if (uk === null && eu === null) {
+        const mBare = norm.match(/(\d{1,2}(?:\.\d)?)/);
+        if (mBare) {
+          const v = parseFloat(mBare[1]);
+          if (v < 20) uk = v;
+          else eu = v;
+        }
+      }
+      if (uk !== null && eu !== null) return "UK " + uk + " / EU " + eu;
+      if (uk !== null) return "UK " + uk + " / EU " + (Math.round((uk + 33.5) * 2) / 2);
+      if (eu !== null) return "UK " + (Math.round((eu - 33.5) * 2) / 2) + " / EU " + eu;
+    }
+
+    const noCollarBlock = /\b(?:UK|EU|US)\s*\d/i.test(norm) || /\bW?\d{2}\s*[xX/]\s*L?\d{2}\b/.test(norm);
+    if (!noCollarBlock) {
+      const normCollar = norm.replace(/(\d{2})\s+1\/2/g, "$1.5");
+      const mCollar = normCollar.match(/(?:^|[^a-z0-9.])(1[3-9](?:\.5)?)\s*(?:"|\s*(?:inch(?:es)?(?:\s+collar)?|in(?:\s+collar)?|collar)\b)/i);
+      if (mCollar) {
+        const cVal = parseFloat(mCollar[1]);
+        if (cVal >= 13.5 && cVal <= 19.5) return cVal + '" collar';
+      }
+      if ((cat === "shirt" || cat === "shirts") && /^\s*(1[3-9](?:\.5)?)\s*$/.test(normCollar)) {
+        const cVal = parseFloat(normCollar);
+        if (cVal >= 13.5 && cVal <= 19.5) return cVal + '" collar';
+      }
+    }
+
+    const isBottom = ["smart_trousers", "chinos", "jeans", "track_pants", "shorts", "tracksuit"].includes(cat);
+    const hasTrouserSyntax = /(?:\bW\s*\d{2}|\b\d{2}(?:\.5)?\s*(?:W|R|S|L|[xX/]|WAIST)\b|\b\d{2}(?:\.5)?\s+L\s*\d{2}\b)/i.test(norm);
+    if (hasTrouserSyntax || isBottom) {
+      const mPair = norm.match(/\bW?\s*(\d{2}(?:\.5)?)\s*(?:W|IN|"|INCHES?)?\s*(?:[xX/,\s]+)\s*L?\s*(\d{2}(?:\.5)?)\s*(?:L|IN|"|INCHES?)?\b/i);
+      if (mPair) {
+        const w = parseFloat(mPair[1]);
+        const ins = parseFloat(mPair[2]);
+        if (w >= 24 && w <= 50 && ins >= 24 && ins <= 38) {
+          return w + '" waist × ' + ins + '" inseam';
+        }
+      }
+      const mSingle = norm.match(/\b(?:W\s*)?(\d{2}(?:\.5)?)\s*(?:W|R|S|L|IN|"|\s*WAIST)?\b/i);
+      if (mSingle && !/\b(?:UK|EU)\s*\d/i.test(norm)) {
+        const w = parseFloat(mSingle[1]);
+        if (w >= 24 && w <= 50) return w + '" waist';
+      }
+    }
+
+    const compact = norm.replace(/[\s-]+/g, "").toUpperCase();
+    const alphaMap = { XS: "XS", XSMALL: "XS", S: "S", SMALL: "S", M: "M", MEDIUM: "M", L: "L", LARGE: "L", XL: "XL", XLARGE: "XL", XXL: "XXL", "2XL": "XXL", XXLARGE: "XXL" };
+    if (alphaMap[compact]) {
+      let scope = "Top/Outerwear";
+      if (cat === "track_pants") scope = "Track Pants";
+      else if (cat === "shorts") scope = "Shorts";
+      else if (cat === "knitwear_top") scope = "Knitwear/Top";
+      else if (cat === "hoodie_sweatshirt") scope = "Hoodie/Sweatshirt";
+      else if (cat === "outerwear") scope = "Outerwear";
+      else if (cat === "shirts" || cat === "tshirt" || cat === "polo") scope = "Top/Shirt";
+      return alphaMap[compact] + " (" + scope + ")";
+    }
+
+    return "Custom size: " + raw;
+  }
+
+  function updateSizePreview(form) {
+    if (!form) return;
+    const previewEl = form.querySelector("[data-size-preview]");
+    const sizeInput = form.querySelector('input[name="size_label"]');
+    if (!previewEl || !sizeInput) return;
+    const catSelect = form.querySelector('select[name="category"]');
+    const interpreted = interpretSizeLabel(sizeInput.value, catSelect ? catSelect.value : "");
+    previewEl.textContent = interpreted ? "Interpreted as: " + interpreted : "";
   }
 
   function clearFormInspectionUI(form) {
@@ -64,7 +146,9 @@
       sourceBadge.className = isGemini
         ? "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white"
         : "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-200";
-      sourceBadge.textContent = isGemini ? "Gemini 2.5 Flash" : "Offline Fallback";
+      sourceBadge.textContent = isGemini
+        ? (options.modelUsed ? "Gemini · " + options.modelUsed : "Gemini Flash")
+        : "Offline Fallback";
     }
     if (notesEl) {
       notesEl.textContent = options.notes || "Pre-filled fields ready — review or tweak before saving.";
@@ -103,8 +187,8 @@
     }
 
     const sizeInput = form.querySelector('input[name="size_label"], input[name="size_hint"]');
-    if (sizeInput && data.estimated_size !== undefined && data.estimated_size !== null) {
-      sizeInput.value = data.estimated_size;
+    if (sizeInput) {
+      sizeInput.value = data.estimated_size ? String(data.estimated_size) : "";
     }
 
     const fabricInput = form.querySelector('input[name="fabric_summary"], input[name="fabric"]');
@@ -120,8 +204,10 @@
     applyConfidenceBadge(form.querySelector('[data-conf-badge="title"]'), data.title_confidence);
     applyConfidenceBadge(form.querySelector('[data-conf-badge="brand"]'), data.brand_confidence);
     applyConfidenceBadge(form.querySelector('[data-conf-badge="category"]'), data.category_confidence);
-    applyConfidenceBadge(form.querySelector('[data-conf-badge="size"]'), data.size_confidence);
+    applyConfidenceBadge(form.querySelector('[data-conf-badge="size"]'), data.size_confidence, "0% — enter size");
     applyConfidenceBadge(form.querySelector('[data-conf-badge="fabric"]'), data.fabric_confidence);
+
+    updateSizePreview(form);
 
     const descNote = data.description && (!data.reasoning_notes || !data.reasoning_notes.includes(data.description))
       ? (data.reasoning_notes ? data.reasoning_notes + " (" + data.description + ")" : data.description)
@@ -129,6 +215,7 @@
 
     setBanner(form, {
       source: data.source,
+      modelUsed: data.model_used || null,
       notes: descNote,
       imageUrl: data.image_url || null,
     });
@@ -326,6 +413,24 @@
     });
   });
 
+  document.querySelectorAll("[data-size-preview]").forEach(function (previewEl) {
+    const form = previewEl.closest("form");
+    if (!form) return;
+    const sizeInput = form.querySelector('input[name="size_label"]');
+    const catSelect = form.querySelector('select[name="category"]');
+    if (sizeInput) {
+      sizeInput.addEventListener("input", function () {
+        updateSizePreview(form);
+      });
+    }
+    if (catSelect) {
+      catSelect.addEventListener("change", function () {
+        updateSizePreview(form);
+      });
+    }
+    updateSizePreview(form);
+  });
+
   document.body.addEventListener("htmx:afterRequest", function (evt) {
     const form = evt.target;
     if (!form || form.tagName !== "FORM") return;
@@ -337,6 +442,7 @@
       if (inspectBtn) inspectBtn.classList.add("hidden");
       if (form.querySelector("[data-dropzone], [data-inspect-url-btn]")) {
         form.reset();
+        updateSizePreview(form);
       }
     }
   });

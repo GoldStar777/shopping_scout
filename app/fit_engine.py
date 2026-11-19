@@ -19,9 +19,10 @@ All maths is local; body stats never leave the machine.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Sequence
 
 from app.config_loader import BenchmarkGarment, ProfileConfig
 
@@ -204,18 +205,68 @@ def parse_alpha_size(label: str) -> Optional[str]:
 
 
 def parse_waist_inseam(label: str) -> tuple[Optional[float], Optional[float]]:
-    """'32x30', 'W32 L30', '32/30', '32R' -> (32, 30 | None)."""
-    lab = label.upper()
-    m = re.search(r"W?\s*(\d{2}(?:\.5)?)\s*(?:[X/]|\s+L)\s*L?\s*(\d{2}(?:\.5)?)", lab)
+    """Parse trouser dimensions like ``'32x30'``, ``'W32 L30'``, ``'32W 30L'``, ``'32R'``."""
+    lab = label.upper().replace("″", '"').replace("½", ".5")
+    if re.search(r"\b(?:UK|EU)\s*\d", lab):
+        return None, None
+    m = re.search(
+        r"\bW?\s*(\d{2}(?:\.5)?)\s*(?:W|IN|\"|INCHES?)?\s*(?:[X/,\s]+)\s*L?\s*(\d{2}(?:\.5)?)\s*(?:L|IN|\"|INCHES?)?\b",
+        lab,
+    )
     if m:
-        return float(m.group(1)), float(m.group(2))
-    m = re.search(r"W?\s*(\d{2}(?:\.5)?)\s*(?:IN|\"|R|S|L)?\b", lab)
-    return (float(m.group(1)), None) if m else (None, None)
+        w, ins = float(m.group(1)), float(m.group(2))
+        if 24 <= w <= 50 and 24 <= ins <= 38:
+            return w, ins
+
+    m_words = re.search(
+        r"(\d{2}(?:\.5)?)\s*(?:\"|IN(?:CH(?:ES)?)?)?\s*WAIST\b.*?(\d{2}(?:\.5)?)\s*(?:\"|IN(?:CH(?:ES)?)?)?\s*(?:INSEAM|LEG)\b",
+        lab,
+    )
+    if m_words:
+        w, ins = float(m_words.group(1)), float(m_words.group(2))
+        if 24 <= w <= 50 and 24 <= ins <= 38:
+            return w, ins
+
+    m_single = re.search(r"\b(?:W\s*)?(\d{2}(?:\.5)?)\s*(?:W|R|S|L|IN|\"|\s*WAIST)?\b", lab)
+    if m_single:
+        w = float(m_single.group(1))
+        if 24 <= w <= 50:
+            return w, None
+    return None, None
+
+
+def parse_collar_size(label: str, *, allow_bare: bool = False) -> Optional[float]:
+    """Parse shirt collar inches such as ``15.5\"``, ``16\"``, ``16.5\"``, or ``16 inch collar``."""
+    raw = (label or "").strip().replace("½", ".5").replace("″", '"')
+    if not raw:
+        return None
+    raw = re.sub(r"(\d{2})\s+1/2", r"\1.5", raw)
+    # Never misread trouser dimensions or shoe sizes as collar size
+    if re.search(r"\b(?:UK|EU|US)\s*\d", raw, re.I) or re.search(r"\bW?\d{2}\s*[xX/]\s*L?\d{2}\b", raw):
+        return None
+    m = re.search(
+        r'(?<![a-z0-9.])(1[3-9](?:\.5)?)\s*(?:"|\s*(?:inch(?:es)?(?:\s+collar)?|in(?:\s+collar)?|collar)\b)',
+        raw,
+        re.I,
+    )
+    if m:
+        val = float(m.group(1))
+        if 13.5 <= val <= 19.5:
+            prefix = raw[max(0, m.start() - 4) : m.start()].upper()
+            if not re.search(r"(?:UK|EU|US|W|L)\s*$", prefix):
+                return val
+    if allow_bare:
+        m_bare = re.fullmatch(r"\s*(1[3-9](?:\.5)?)\s*", raw)
+        if m_bare:
+            val = float(m_bare.group(1))
+            if 13.5 <= val <= 19.5:
+                return val
+    return None
 
 
 def parse_shoe_size(label: str) -> tuple[Optional[float], Optional[float]]:
     """'UK 8.5 / EU 42.5' -> (8.5, 42.5). Bare numbers < 20 are treated as UK."""
-    lab = label.upper()
+    lab = label.upper().replace("½", ".5")
     uk = re.search(r"UK\s*(\d{1,2}(?:\.5)?)", lab)
     eu = re.search(r"EU\s*(\d{2}(?:\.\d)?)", lab)
     uk_v = float(uk.group(1)) if uk else None
@@ -226,6 +277,96 @@ def parse_shoe_size(label: str) -> tuple[Optional[float], Optional[float]]:
             v = float(m.group(1))
             uk_v, eu_v = (v, None) if v < 20 else (None, v)
     return uk_v, eu_v
+
+
+def parse_plain_english_size(label: str, category: Optional[str] = None) -> dict[str, Any]:
+    """Return a structured plain-English size interpretation for UI preview & deduction."""
+    raw = (label or "").strip()
+    if not raw:
+        return {"kind": "empty", "display": "", "parsed": {}}
+
+    cat = (category or "").strip().lower()
+
+    # 1) Shoe sizes (explicit UK/EU prefix or footwear category)
+    if re.search(r"\b(?:UK|EU)\s*\d", raw, re.I) or cat == "footwear":
+        uk, eu = parse_shoe_size(raw)
+        if uk is not None or eu is not None:
+            parts: list[str] = []
+            if uk is not None and eu is not None:
+                parts.append(f"UK {uk:g} / EU {eu:g}")
+            elif uk is not None:
+                approx_eu = round(uk_to_eu(uk) * 2.0) / 2.0
+                parts.append(f"UK {uk:g} / EU {approx_eu:g}")
+            else:
+                assert eu is not None
+                approx_uk = round((eu - 33.5) * 2.0) / 2.0
+                parts.append(f"UK {approx_uk:g} / EU {eu:g}")
+            return {
+                "kind": "shoe",
+                "display": parts[0],
+                "parsed": {"uk": uk, "eu": eu},
+            }
+
+    # 2) Shirt collar inches (e.g. 15.5", 16", 16 inch collar)
+    collar = parse_collar_size(raw, allow_bare=(cat in {"shirt", "shirts"}))
+    if collar is not None:
+        return {
+            "kind": "collar",
+            "display": f'{collar:g}" collar',
+            "parsed": {"collar_inches": collar},
+        }
+
+    # 3) Trouser waist / inseam dimensions
+    is_bottom_cat = cat in (TROUSER_CATEGORIES | {"track_pants", "tracksuit"})
+    has_trouser_syntax = bool(
+        re.search(
+            r"(?:\bW\s*\d{2}|\b\d{2}(?:\.5)?\s*(?:W|R|S|L|[xX/]|WAIST)\b|\b\d{2}(?:\.5)?\s+L\s*\d{2}\b)",
+            raw,
+            re.I,
+        )
+    )
+    if has_trouser_syntax or is_bottom_cat:
+        waist, inseam = parse_waist_inseam(raw)
+        if waist is not None:
+            disp = (
+                f'{waist:g}" waist × {inseam:g}" inseam'
+                if inseam is not None
+                else f'{waist:g}" waist'
+            )
+            return {
+                "kind": "trouser",
+                "display": disp,
+                "parsed": {"waist": waist, "inseam": inseam},
+            }
+
+    # 4) Letter sizes (XS–XXL)
+    alpha = parse_alpha_size(raw)
+    if alpha is not None:
+        if cat == "track_pants":
+            scope = "Track Pants"
+        elif cat == "shorts":
+            scope = "Shorts"
+        elif cat == "knitwear_top":
+            scope = "Knitwear/Top"
+        elif cat in {"hoodie_sweatshirt", "sweatshirt_hoodie"}:
+            scope = "Hoodie/Sweatshirt"
+        elif cat == "outerwear":
+            scope = "Outerwear"
+        elif cat in {"shirt", "shirts", "tshirt", "polo", "base_layer"}:
+            scope = "Top/Shirt"
+        else:
+            scope = "Top/Outerwear"
+        return {
+            "kind": "alpha",
+            "display": f"{alpha} ({scope})",
+            "parsed": {"alpha": alpha, "scope": scope},
+        }
+
+    return {
+        "kind": "custom",
+        "display": f"Custom size: {raw}",
+        "parsed": {"raw": raw},
+    }
 
 
 def uk_to_eu(uk: float) -> float:
@@ -297,15 +438,28 @@ def _deduce_one(g: BenchmarkGarment, profile: ProfileConfig, flags: list[FitFlag
 
     if cat in TOP_CATEGORIES:
         size = parse_alpha_size(g.size_label)
-        if size is None:
+        if size is not None:
+            ce, le = TOP_EASE[cat]
+            d = _Deduced(cat, g.name, {
+                "chest": _shift(TOP_CHEST[size], ce),
+                "back_length": _shift(TOP_BACK_LENGTH[size], le),
+            }, [size])
+        elif cat == "shirt":
+            collar = parse_collar_size(g.size_label, allow_bare=True)
+            if collar is None:
+                flags.append(FitFlag("conflict", cat, f"Can't parse shirt size '{g.size_label}' "
+                                     "(expected XS–XXL or collar inches e.g. 16\").", True, g.name))
+                return None
+            chest_mid = round(2.0 * collar + 9.0, 1)
+            d = _Deduced(cat, g.name, {
+                "collar": (collar, collar),
+                "chest": (chest_mid - 1.25, chest_mid + 1.25),
+                "back_length": (28.5, 30.0),
+            }, [f'{collar:g}"'])
+        else:
             flags.append(FitFlag("conflict", cat, f"Can't parse top size '{g.size_label}' "
                                  "(expected XS–XXL).", True, g.name))
             return None
-        ce, le = TOP_EASE[cat]
-        d = _Deduced(cat, g.name, {
-            "chest": _shift(TOP_CHEST[size], ce),
-            "back_length": _shift(TOP_BACK_LENGTH[size], le),
-        }, [size])
 
     elif cat == "track_pants":
         size = parse_alpha_size(g.size_label)
@@ -718,3 +872,325 @@ def format_fit_report(fp: FitProfile) -> str:
     lines.append("-----")
     lines.extend(f"  {f}" for f in fp.flags) if fp.flags else lines.append("  none")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Anatomical & Construction Fit-Notes Parsing & Learning
+# ---------------------------------------------------------------------------
+_FIT_ZONE_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "sleeve_arm": (
+        "Sleeve/Arm",
+        "upper",
+        ("sleeves", "sleeve", "forearms", "forearm", "biceps", "bicep", "arms", "armhole", "armholes", "arm", "cuffs", "cuff"),
+    ),
+    "shoulder": (
+        "Shoulder",
+        "upper",
+        ("shoulders", "shoulder", "yoke", "raglan"),
+    ),
+    "chest": (
+        "Chest",
+        "upper",
+        ("chest", "pec", "pecs", "torso", "underarm", "pit to pit"),
+    ),
+    "thigh": (
+        "Thigh",
+        "lower",
+        ("thighs", "thigh", "quads", "quad", "seat", "hips", "hip"),
+    ),
+    "waist": (
+        "Waist",
+        "lower",
+        ("waistband", "waist", "midsection", "gape", "gaping"),
+    ),
+    "length": (
+        "Length",
+        "any",
+        ("inseam", "hem", "length", "cropped", "longline"),
+    ),
+}
+
+_FIT_POS_TERMS: tuple[str, ...] = (
+    "comfortable",
+    "comfy",
+    "roomy",
+    "plenty of room",
+    "good room",
+    "ideal room",
+    "stretchy",
+    "stretch",
+    "relaxed",
+    "generous",
+    "articulated",
+    "moves well",
+    "spot on",
+    "perfect",
+    "ideal",
+    "room",
+)
+
+_FIT_NEG_TERMS: tuple[str, ...] = (
+    "constricting",
+    "uncomfortable",
+    "restrictive",
+    "restricts",
+    "pinching",
+    "pinches",
+    "binding",
+    "binds",
+    "pulling",
+    "pulls",
+    "gaping",
+    "gapes",
+    "narrow",
+    "tight",
+    "snug",
+)
+
+_FIT_ALL_TERMS = tuple(sorted(set(_FIT_POS_TERMS) | set(_FIT_NEG_TERMS), key=len, reverse=True))
+_FIT_POS_SET = frozenset(_FIT_POS_TERMS)
+_FIT_SENTIMENT_RE = re.compile(
+    r"(?<![a-z0-9])(" + "|".join(re.escape(t) for t in _FIT_ALL_TERMS) + r")(?![a-z0-9])",
+    re.I,
+)
+_FIT_NEGATION_TOKENS = frozenset(
+    {
+        "not",
+        "no",
+        "never",
+        "without",
+        "hardly",
+        "barely",
+        "doesn't",
+        "doesnt",
+        "don't",
+        "dont",
+        "isn't",
+        "isnt",
+        "wasn't",
+        "wasnt",
+    }
+)
+
+_UPPER_FIT_CATEGORIES = frozenset(
+    {
+        "knitwear_top",
+        "outerwear",
+        "shirts",
+        "shirt",
+        "tshirt",
+        "polo",
+        "hoodie_sweatshirt",
+        "sweatshirt_hoodie",
+        "base_layer",
+    }
+)
+_LOWER_FIT_CATEGORIES = frozenset(
+    {
+        "smart_trousers",
+        "chinos",
+        "jeans",
+        "track_pants",
+        "shorts",
+        "tracksuit",
+    }
+)
+
+_ROOMY_CONSTRUCTION_CUES: tuple[str, ...] = (
+    "4-way stretch",
+    "four-way stretch",
+    "comfort fit",
+    "relaxed fit",
+    "relaxed",
+    "regular fit",
+    "athletic fit",
+    "athletic taper",
+    "wide-tapered",
+    "wide tapered",
+    "wide leg",
+    "wide-leg",
+    "straight fit",
+    "straight-leg",
+    "straight leg",
+    "pleated",
+    "raglan",
+    "dropped shoulder",
+    "articulated",
+    "gusset",
+    "elasticated",
+    "drawstring",
+    "elastane",
+    "stretch",
+    "roomy",
+)
+
+_RESTRICTIVE_CONSTRUCTION_CUES: tuple[str, ...] = (
+    "super slim",
+    "spray on",
+    "skinny fit",
+    "skinny",
+    "muscle fit",
+    "compression",
+    "slim-fit",
+    "slim fit",
+    "tailored slim",
+    "tight fit",
+)
+
+
+@dataclass
+class FitCue:
+    zone: str
+    zone_label: str
+    region: str
+    polarity: float  # >0 comfortable/roomy, <0 tight/restrictive
+    cues: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ContextualFitNotesProfile:
+    """Learned region+zone comfort importance and sentiment from ``WardrobeItem.fit_notes``."""
+
+    importance: dict[tuple[str, str], float] = field(default_factory=dict)
+    sentiment: dict[tuple[str, str], float] = field(default_factory=dict)
+    labels: dict[str, str] = field(default_factory=dict)
+
+
+def _category_body_region(category: Optional[str]) -> str:
+    cat = (category or "").strip().lower()
+    if cat in _UPPER_FIT_CATEGORIES:
+        return "upper"
+    if cat in _LOWER_FIT_CATEGORIES:
+        return "lower"
+    return "other"
+
+
+def parse_fit_notes(fit_notes: Optional[str]) -> list[FitCue]:
+    """Extract anatomical/construction fit cues from ``WardrobeItem.fit_notes``."""
+    raw = (fit_notes or "").strip()
+    if not raw:
+        return []
+
+    clauses = [
+        c.strip()
+        for c in re.split(r"[.;!\n]+|,|\b(?:but|yet|though)\b", raw, flags=re.I)
+        if c and c.strip()
+    ]
+    out: list[FitCue] = []
+    for clause in clauses:
+        low = clause.lower()
+        matched_zones: list[tuple[str, str, str]] = []
+        for zone_key, (label, region, kws) in _FIT_ZONE_SPECS.items():
+            if any(re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", low) for kw in kws):
+                matched_zones.append((zone_key, label, region))
+        if not matched_zones:
+            continue
+
+        pos_hits: list[str] = []
+        neg_hits: list[str] = []
+        for m in _FIT_SENTIMENT_RE.finditer(low):
+            term = m.group(1)
+            is_pos = term in _FIT_POS_SET
+            prev_tokens = re.findall(r"[a-z0-9']+", low[: m.start()])[-3:]
+            if any(tok in _FIT_NEGATION_TOKENS for tok in prev_tokens):
+                is_pos = not is_pos
+                tok_label = f"not {term}"
+            else:
+                tok_label = term
+            (pos_hits if is_pos else neg_hits).append(tok_label)
+
+        total = len(pos_hits) + len(neg_hits)
+        if total == 0:
+            continue
+        polarity = round((len(pos_hits) - len(neg_hits)) / float(total), 4)
+        cues = pos_hits + neg_hits
+        for z_key, z_label, z_region in matched_zones:
+            out.append(
+                FitCue(
+                    zone=z_key,
+                    zone_label=z_label,
+                    region=z_region,
+                    polarity=polarity,
+                    cues=cues,
+                )
+            )
+    return out
+
+
+def learn_fit_note_preferences(wardrobe_items: Sequence[Any]) -> ContextualFitNotesProfile:
+    """Aggregate region-scoped zone fit sensitivities & comfort preferences across wardrobe items."""
+    imp_acc: dict[tuple[str, str], float] = {}
+    sent_acc: dict[tuple[str, str], float] = {}
+    labels: dict[str, str] = {}
+
+    for wi in wardrobe_items:
+        notes_val = getattr(wi, "fit_notes", None)
+        if not notes_val:
+            continue
+        cues = parse_fit_notes(notes_val)
+        if not cues:
+            continue
+
+        item_region = _category_body_region(getattr(wi, "category", None))
+        rating = max(1, min(5, int(getattr(wi, "rating", 4) or 4)))
+        pos_scale = {5: 1.3, 4: 1.0, 3: 0.7, 2: 0.3, 1: 0.0}.get(rating, 1.0)
+        neg_scale = {1: 1.3, 2: 1.1, 3: 1.0, 4: 0.9, 5: 0.7}.get(rating, 1.0)
+
+        for cue in cues:
+            region = cue.region if cue.region != "any" else item_region
+            if region == "other" or (item_region != "other" and cue.region != "any" and cue.region != item_region):
+                continue
+            scale = pos_scale if cue.polarity > 0 else neg_scale
+            if scale <= 0.0:
+                continue
+            key = (region, cue.zone)
+            labels[cue.zone] = cue.zone_label
+            # Both positive comfort notes and negative tightness complaints elevate zone importance
+            imp_acc[key] = imp_acc.get(key, 0.0) + max(0.35, abs(cue.polarity)) * scale
+            sent_acc[key] = sent_acc.get(key, 0.0) + cue.polarity * scale
+
+    return ContextualFitNotesProfile(
+        importance={k: round(math.tanh(v), 4) for k, v in imp_acc.items() if v > 1e-6},
+        sentiment={k: round(math.tanh(v), 4) for k, v in sent_acc.items()},
+        labels=labels,
+    )
+
+
+def evaluate_product_fit_notes(
+    category: Optional[str],
+    product_text: str,
+    fit_note_prefs: Optional[ContextualFitNotesProfile],
+) -> tuple[float, list[str]]:
+    """Apply soft fit-confidence adjustment & badges from learned ``fit_notes`` preferences."""
+    if fit_note_prefs is None or not fit_note_prefs.importance:
+        return 0.0, []
+
+    region = _category_body_region(category)
+    if region == "other":
+        return 0.0, []
+
+    region_zones = [
+        (zone, imp)
+        for (reg, zone), imp in fit_note_prefs.importance.items()
+        if reg == region and imp >= 0.30
+    ]
+    if not region_zones:
+        return 0.0, []
+
+    region_zones.sort(key=lambda pair: (-pair[1], pair[0]))
+    top_zone, top_imp = region_zones[0]
+    zone_label = fit_note_prefs.labels.get(top_zone, top_zone.replace("_", " ").title())
+
+    low = (product_text or "").lower()
+    roomy_hits = [kw for kw in _ROOMY_CONSTRUCTION_CUES if kw in low]
+    tight_hits = [kw for kw in _RESTRICTIVE_CONSTRUCTION_CUES if kw in low]
+
+    if roomy_hits and not tight_hits:
+        delta = round(min(7.5, 6.0 * top_imp + 1.0 * min(2, len(roomy_hits) - 1)), 1)
+        return delta, [f"Matches {zone_label} Comfort Note"]
+
+    if tight_hits:
+        delta = round(max(-7.5, -6.0 * top_imp), 1)
+        return delta, [f"Check {zone_label} Room (Fit Note)"]
+
+    return 0.0, []

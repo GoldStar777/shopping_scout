@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -31,7 +32,9 @@ from sqlalchemy.orm import Session  # noqa: E402
 
 import app.ai_inspector as ai_inspector  # noqa: E402
 from app.ai_inspector import (  # noqa: E402
+    ENV_PATH,
     GEMINI_MODEL,
+    GEMINI_MODELS,
     VALID_INSPECTOR_CATEGORIES,
     inspect_garment_image,
     inspect_garment_url,
@@ -39,6 +42,13 @@ from app.ai_inspector import (  # noqa: E402
 )
 from app.config_loader import CONFIG_DIR, load_all_configs  # noqa: E402
 from app.database import DEFAULT_DB_PATH, Product, WardrobeItem, init_db  # noqa: E402
+from app.fit_engine import (  # noqa: E402
+    learn_fit_note_preferences,
+    parse_collar_size,
+    parse_fit_notes,
+    parse_plain_english_size,
+    parse_waist_inseam,
+)
 from app.ingestor import ScrapedProduct, SourceBlocked  # noqa: E402
 from app.main import app  # noqa: E402
 from app.scoring_engine import (  # noqa: E402
@@ -135,26 +145,49 @@ class _ScopedAppWorkspace:
 
 
 class _FakeGeminiModels:
-    def __init__(self, payload: dict, *, fail_with: Exception | None = None):
+    def __init__(
+        self,
+        payload: dict,
+        *,
+        fail_with: Exception | None = None,
+        fail_by_model: dict[str, Exception] | None = None,
+    ):
         self.payload = payload
         self.fail_with = fail_with
+        self.fail_by_model = fail_by_model or {}
         self.calls: list[dict] = []
 
     def generate_content(self, *, model, contents, config):
         self.calls.append({"model": model, "contents": contents, "config": config})
+        if model in self.fail_by_model:
+            raise self.fail_by_model[model]
         if self.fail_with is not None:
             raise self.fail_with
         return SimpleNamespace(text=json.dumps(self.payload), parsed=None)
 
 
 class _FakeGeminiClient:
-    def __init__(self, payload: dict, *, fail_with: Exception | None = None):
-        self.models = _FakeGeminiModels(payload, fail_with=fail_with)
+    def __init__(
+        self,
+        payload: dict,
+        *,
+        fail_with: Exception | None = None,
+        fail_by_model: dict[str, Exception] | None = None,
+    ):
+        self.models = _FakeGeminiModels(
+            payload,
+            fail_with=fail_with,
+            fail_by_model=fail_by_model,
+        )
 
 
 # ------------------------------------------------------------------ Check 1
-@check("Mocked Gemini 2.5 Flash structured extraction & privacy isolation")
+@check("Gemini Flash fallback chain, .env path, structured extraction & privacy isolation")
 def _():
+    assert ENV_PATH == ROOT / ".env"
+    assert GEMINI_MODELS == ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen")
+    assert GEMINI_MODEL == "gemini-3.8-flash"
+
     cfg = load_all_configs()
     img_bytes = _png_bytes((24, 38, 72), (210, 210, 210))
 
@@ -181,6 +214,7 @@ def _():
         client=fake_img_client,
     )
     assert res_img.source == "gemini"
+    assert res_img.model_used == "gemini-3.8-flash"
     assert res_img.title == "Autograph Extra-Fine Merino Half-Zip"
     assert res_img.brand == "M&S" and res_img.sub_range == "Autograph"
     assert res_img.brand_display == "M&S Autograph"
@@ -190,6 +224,24 @@ def _():
     assert res_img.size_confidence == 62
     assert "Extra-Fine Merino" in res_img.fabric_summary
     assert fake_img_client.models.calls[0]["model"] == GEMINI_MODEL
+
+    # Verify fallback chain falls through gemini-3.8-flash -> gemini-3.5-flash-lite seamlessly
+    fb_client = _FakeGeminiClient(
+        img_payload,
+        fail_by_model={"gemini-3.8-flash": RuntimeError("404 NOT_FOUND models/gemini-3.8-flash")},
+    )
+    res_fb = inspect_garment_image(
+        img_bytes,
+        "autograph_half_zip.png",
+        api_key="fake-key",
+        client=fb_client,
+    )
+    assert res_fb.source == "gemini"
+    assert res_fb.model_used == "gemini-3.5-flash-lite"
+    assert [c["model"] for c in fb_client.models.calls] == [
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+    ]
 
     # Privacy check: zero personal profile stats may appear in Gemini prompt payloads
     forbidden_terms = [
@@ -270,7 +322,7 @@ def _():
     assert normalize_inspector_category("sweatshirt_hoodie") == "hoodie_sweatshirt"
     assert normalize_inspector_category("polo") == "shirts"
 
-    return "Gemini 2.5 Flash structured image/URL parsing & privacy isolation OK"
+    return "Gemini Flash fallback chain, .env path, structured image/URL parsing & privacy isolation OK"
 
 
 # ------------------------------------------------------------------ Check 2
@@ -293,7 +345,7 @@ def _():
         assert 0 <= res_named.size_confidence <= 100
         assert res_named.reasoning_notes
 
-        # 2) Generic camera filename -> uses FashionSigLIP category hint + colour hint
+        # 2) Generic camera filename + size-less garments NEVER guess "32x30"
         res_generic = inspect_garment_image(
             img_bytes,
             "IMG_4821.png",
@@ -303,11 +355,22 @@ def _():
         assert res_generic.source == "local_fallback"
         assert res_generic.category in VALID_INSPECTOR_CATEGORIES
         assert res_generic.title and "IMG_4821" not in res_generic.title
-        assert res_generic.size_confidence < 50  # conservative low confidence
+        assert res_generic.estimated_size == ""
+        assert res_generic.size_confidence == 0
         assert "FashionSigLIP" in res_generic.reasoning_notes
 
-        # 3) Gemini runtime failure degrades gracefully to local_fallback
-        failing_client = _FakeGeminiClient({}, fail_with=RuntimeError("offline timeout"))
+        for no_size_fn in ("mens_plaid_overshirt_jacket.png", "mens_blue_jeans.png"):
+            res_no_sz = inspect_garment_image(
+                img_bytes,
+                no_size_fn,
+                api_key="",
+                use_vision_hints=True,
+            )
+            assert res_no_sz.estimated_size == "", (no_size_fn, res_no_sz.estimated_size)
+            assert res_no_sz.size_confidence == 0
+
+        # 3) Gemini runtime failure tries every model & surfaces actual error text in reasoning_notes
+        failing_client = _FakeGeminiClient({}, fail_with=RuntimeError("404 model retired"))
         res_err = inspect_garment_image(
             img_bytes,
             "castore_woven_track_pants_l.png",
@@ -315,6 +378,8 @@ def _():
             client=failing_client,
         )
         assert res_err.source == "local_fallback"
+        assert [c["model"] for c in failing_client.models.calls] == list(GEMINI_MODELS)
+        assert "404 model retired" in res_err.reasoning_notes
         assert res_err.brand == "Castore"
         assert res_err.category == "track_pants"
         assert res_err.estimated_size == "L"
@@ -329,7 +394,8 @@ def _():
         assert res_url.brand == "Crew Clothing"
         assert res_url.category == "knitwear_top"
         assert "merino" in res_url.fabric_summary.lower()
-        assert res_url.size_confidence < 50
+        assert res_url.estimated_size == ""
+        assert res_url.size_confidence == 0
 
         # 5) Blocked domain raises SourceBlocked cleanly
         blocked_cfg = load_all_configs().sources.model_copy(
@@ -352,7 +418,7 @@ def _():
 
 
 # ------------------------------------------------------------------ Check 3
-@check("Safe startup ALTER TABLE migration adds WardrobeItem.fabric_summary")
+@check("Safe startup ALTER TABLE migration adds fabric_summary & fit_notes")
 def _():
     with tempfile.TemporaryDirectory() as td:
         legacy_db = Path(td) / "legacy_stage2.db"
@@ -390,17 +456,20 @@ def _():
         try:
             cols = {c["name"] for c in inspect(migrated).get_columns("wardrobe_items")}
             assert "fabric_summary" in cols, f"Missing fabric_summary column: {cols}"
+            assert "fit_notes" in cols, f"Missing fit_notes column: {cols}"
 
             with Session(migrated) as s:
                 legacy_row = s.execute(
                     select(WardrobeItem).where(WardrobeItem.name == "Legacy Hoodie")
                 ).scalar_one()
                 assert legacy_row.fabric_summary is None
+                assert legacy_row.fit_notes is None
                 s.add(
                     WardrobeItem(
                         name="New Fleece Hoodie",
                         category="hoodie_sweatshirt",
                         fabric_summary="Brushed cotton-blend fleece",
+                        fit_notes="Sleeves and shoulders feel roomy and comfortable",
                         rating=5,
                         user_notes="Very soft and plush",
                     )
@@ -410,10 +479,11 @@ def _():
                     select(WardrobeItem).where(WardrobeItem.name == "New Fleece Hoodie")
                 ).scalar_one()
                 assert saved.fabric_summary == "Brushed cotton-blend fleece"
+                assert saved.fit_notes == "Sleeves and shoulders feel roomy and comfortable"
         finally:
             migrated.dispose()
 
-    return "Legacy wardrobe_items migrated safely with fabric_summary column"
+    return "Legacy wardrobe_items migrated safely with fabric_summary & fit_notes columns"
 
 
 # ------------------------------------------------------------------ Check 4
@@ -554,6 +624,104 @@ def _():
     )
 
 
+# ------------------------------------------------------------------ Check 4b
+@check("Plain-English size parsing & anatomical fit_notes cue learning")
+def _():
+    assert parse_waist_inseam("32W 30L") == (32.0, 30.0)
+    assert parse_collar_size("16 inch collar") == 16.0
+    assert parse_plain_english_size("XS", "outerwear")["display"] == "XS (Outerwear)"
+    assert parse_plain_english_size("M", "knitwear_top")["display"] == "M (Knitwear/Top)"
+    assert parse_plain_english_size("XXL")["display"] == "XXL (Top/Outerwear)"
+    assert parse_plain_english_size("32x30", "smart_trousers")["display"] == '32" waist × 30" inseam'
+    assert parse_plain_english_size("32W 30L", "smart_trousers")["display"] == '32" waist × 30" inseam'
+    for col_txt, expected in (
+        ('15.5"', '15.5" collar'),
+        ('16"', '16" collar'),
+        ('16.5"', '16.5" collar'),
+        ("16 inch collar", '16" collar'),
+    ):
+        assert parse_plain_english_size(col_txt, "shirts")["display"] == expected
+    assert parse_plain_english_size("UK 8.5", "footwear")["display"] == "UK 8.5 / EU 42"
+    assert parse_plain_english_size("EU 42.5", "footwear")["display"] == "UK 9 / EU 42.5"
+    assert parse_plain_english_size("UK 8.5 / EU 42.5", "footwear")["display"] == "UK 8.5 / EU 42.5"
+
+    # Anatomical & construction fit_notes cue parsing
+    cues_pos = parse_fit_notes("Sleeves and arms feel comfortable and roomy, stretchy cuffs")
+    assert any(c.zone == "sleeve_arm" and c.polarity > 0 for c in cues_pos), cues_pos
+
+    cues_neg = parse_fit_notes("Tight in the thighs, binds when sitting")
+    assert any(c.zone == "thigh" and c.polarity < 0 for c in cues_neg), cues_neg
+
+    cues_negated = parse_fit_notes("Shoulders are not restrictive")
+    assert any(c.zone == "shoulder" and c.polarity > 0 for c in cues_negated), cues_negated
+
+    cfg = load_all_configs()
+    sleeve_item = WardrobeItem(
+        name="Merino Quarter-Zip",
+        category="knitwear_top",
+        rating=5,
+        fit_notes="Sleeves and arms feel comfortable and roomy, stretchy cuffs",
+    )
+    fit_prefs = learn_fit_note_preferences([sleeve_item])
+    assert fit_prefs.importance.get(("upper", "sleeve_arm"), 0.0) > 0.3
+
+    relaxed_top = Product(
+        id=951,
+        url="https://example.com/relaxed-overshirt",
+        source_name="Test Store",
+        brand="Crew Clothing",
+        title="Relaxed Stretch Cotton Overshirt",
+        category="shirts",
+        fabric="98% Cotton 2% Elastane",
+        current_price=40.0,
+        rrp=65.0,
+        sizes_available=["M"],
+    )
+    slim_top = Product(
+        id=952,
+        url="https://example.com/slim-shirt",
+        source_name="Test Store",
+        brand="Zara",
+        title="Slim Fit Tailored Shirt",
+        category="shirts",
+        fabric="100% Cotton",
+        current_price=35.0,
+        rrp=45.0,
+        sizes_available=["M"],
+    )
+    relaxed_trousers = Product(
+        id=953,
+        url="https://example.com/pleated-trousers",
+        source_name="Test Store",
+        brand="COS",
+        title="Relaxed Pleated Trousers",
+        category="smart_trousers",
+        fabric="100% Wool",
+        current_price=70.0,
+        rrp=95.0,
+        sizes_available=["32x30"],
+    )
+
+    base_relaxed = score_product(relaxed_top, profile=cfg.profile, discounts_cfg=cfg.discounts, sources_cfg=cfg.sources, persist=False)
+    learned_relaxed = score_product(relaxed_top, profile=cfg.profile, discounts_cfg=cfg.discounts, sources_cfg=cfg.sources, fit_note_prefs=fit_prefs, persist=False)
+    assert learned_relaxed.subscores["fit_notes_adj"] > 0
+    assert "Matches Sleeve/Arm Comfort Note" in learned_relaxed.badges
+    assert learned_relaxed.goodness_score > base_relaxed.goodness_score
+
+    learned_slim = score_product(slim_top, profile=cfg.profile, discounts_cfg=cfg.discounts, sources_cfg=cfg.sources, fit_note_prefs=fit_prefs, persist=False)
+    assert learned_slim.subscores["fit_notes_adj"] < 0
+    assert "Check Sleeve/Arm Room (Fit Note)" in learned_slim.badges
+
+    learned_trousers = score_product(relaxed_trousers, profile=cfg.profile, discounts_cfg=cfg.discounts, sources_cfg=cfg.sources, fit_note_prefs=fit_prefs, persist=False)
+    assert learned_trousers.subscores["fit_notes_adj"] == 0.0
+    assert not any("Sleeve/Arm" in b for b in learned_trousers.badges)
+
+    return (
+        f"Plain-English sizes OK, fit_notes relaxed +{learned_relaxed.subscores['fit_notes_adj']} G, "
+        f"slim {learned_slim.subscores['fit_notes_adj']} G, lower-body isolated (0.0)"
+    )
+
+
 # ------------------------------------------------------------------ Check 5
 @check("FastAPI endpoints (/api/inspect/*), drag-and-drop UI, confidence badges & E2E scoring")
 def _():
@@ -605,6 +773,14 @@ def _():
                     assert 'data-conf-badge="brand"' in w_page.text
                     assert 'name="fabric_summary"' in w_page.text
                     assert "please verify" in w_page.text
+                    assert "data-size-preview" in w_page.text
+                    assert 'name="fit_notes"' in w_page.text
+                    assert "Fit &amp; Construction Notes" in w_page.text or "Fit & Construction Notes" in w_page.text
+                    assert "Fabric &amp; Style Notes" in w_page.text or "Fabric & Style Notes" in w_page.text
+                    assert 'name="use_as_visual_anchor"' not in w_page.text
+                    assert "/toggle-anchor" not in w_page.text
+                    size_input_m = re.search(r'<input[^>]*name="size_label"[^>]*>', w_page.text)
+                    assert size_input_m is not None and 'value="M"' not in size_input_m.group(0)
 
                     wl_page = client.get("/wishlist")
                     assert wl_page.status_code == 200
@@ -701,7 +877,7 @@ def _():
                         == 422
                     )
 
-                    # 5) End-to-end: Save 5★ hoodie_sweatshirt with fabric_summary & sensory note -> /deals badge!
+                    # 5) End-to-end: Save 5★ hoodie_sweatshirt with fabric_summary, notes & fit_notes -> /deals badges!
                     up_resp = client.post(
                         "/api/wardrobe/upload",
                         data={
@@ -710,16 +886,44 @@ def _():
                             "category": "hoodie_sweatshirt",
                             "size_label": "M",
                             "fit_feedback": "ideal",
+                            "fit_notes": "Sleeves and arms feel comfortable and roomy",
                             "rating": "5",
                             "fabric_summary": "Brushed cotton-blend fleece",
                             "notes": "Very soft and cozy brushed fleece",
-                            "visual_anchor_submitted": "1",
-                            "use_as_visual_anchor": "true",
                         },
                         files={"file": ("hollister_hoodie.png", img_bytes, "image/png")},
                     )
                     assert up_resp.status_code == 200, up_resp.text
                     assert "Brushed cotton-blend fleece" in up_resp.text
+                    assert "Sleeves and arms feel comfortable and roomy" in up_resp.text
+                    assert "Detach Photo" in up_resp.text
+
+                    with Session(app.state.engine) as s:
+                        uploaded_wi = s.execute(
+                            select(WardrobeItem).where(WardrobeItem.name == "Hollister Brushed Fleece Hoodie")
+                        ).scalar_one()
+                        assert uploaded_wi.use_as_visual_anchor is True
+                        assert uploaded_wi.fit_notes == "Sleeves and arms feel comfortable and roomy"
+                        assert uploaded_wi.user_notes == "Very soft and cozy brushed fleece"
+                        uploaded_id = uploaded_wi.id
+
+                    notes_upd = client.post(
+                        f"/api/wardrobe/{uploaded_id}/notes",
+                        data={
+                            "fit_notes": "Sleeves and arms feel comfortable and roomy; cuffs stretch easily",
+                            "fabric_summary": "Brushed cotton-blend fleece",
+                            "user_notes": "Ultra soft and cozy brushed fleece",
+                        },
+                    )
+                    assert notes_upd.status_code == 200, notes_upd.text
+                    with Session(app.state.engine) as s:
+                        reloaded_wi = s.get(WardrobeItem, uploaded_id)
+                        assert reloaded_wi is not None
+                        assert (
+                            reloaded_wi.fit_notes
+                            == "Sleeves and arms feel comfortable and roomy; cuffs stretch easily"
+                        )
+                        assert reloaded_wi.user_notes == "Ultra soft and cozy brushed fleece"
 
                     # Add a fleece hoodie product via Wishlist URL (with fabric + size_hint) and check /deals badge
                     wl_add = client.post(
@@ -742,6 +946,8 @@ def _():
                     assert deals_resp.status_code == 200
                     assert "Matches Loved Fabric Feel (Loungewear)" in deals_resp.text
                     assert "Fabric Feel Affinity" in deals_resp.text
+                    assert "Matches Sleeve/Arm Comfort Note" in deals_resp.text
+                    assert "Fit Notes Adj." in deals_resp.text
 
                     # Also verify Wishlist photo upload saves fabric & size_hint
                     wl_photo = client.post(

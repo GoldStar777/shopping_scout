@@ -70,6 +70,14 @@
             </span>
           </div>
           {% endif %}
+          {% if card.subscores.fit_notes_adj is defined and card.subscores.fit_notes_adj != 0 %}
+          <div class="flex justify-between border-t border-slate-700 pt-1">
+            <span>Fit Notes Adj.</span>
+            <span class="tabular-nums {% if card.subscores.fit_notes_adj > 0 %}text-emerald-300{% else %}text-amber-300{% endif %}">
+              {{ "%+.1f"|format(card.subscores.fit_notes_adj) }}
+            </span>
+          </div>
+          {% endif %}
         </div>
       </div>
 
@@ -153,9 +161,9 @@
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200">{{ badge }}</span>
           {% elif 'Loved' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">{{ badge }}</span>
-          {% elif 'Warm' in badge or 'Check Thigh' in badge or 'Caution' in badge %}
+          {% elif 'Warm' in badge or 'Check Thigh' in badge or 'Caution' in badge or '(Fit Note)' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">{{ badge }}</span>
-          {% elif 'Liked' in badge or 'Breathable' in badge or 'Thigh-Friendly' in badge or '90-Day Low' in badge or 'Student' in badge %}
+          {% elif 'Liked' in badge or 'Breathable' in badge or 'Thigh-Friendly' in badge or '90-Day Low' in badge or 'Student' in badge or 'Comfort Note' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">{{ badge }}</span>
           {% else %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-700 border border-slate-200">{{ badge }}</span>

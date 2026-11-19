@@ -38,6 +38,8 @@ from app.database import (  # noqa: E402
 from app.fit_engine import (  # noqa: E402
     deduce_fit_profile,
     format_fit_report,
+    parse_collar_size,
+    parse_plain_english_size,
     parse_shoe_size,
     parse_waist_inseam,
 )
@@ -159,10 +161,19 @@ fp = None
 @check("Size-label parsers")
 def _():
     assert parse_waist_inseam("32x30") == (32, 30)
+    assert parse_waist_inseam("32W 30L") == (32, 30)
     assert parse_waist_inseam("W33 L29") == (33, 29)
     assert parse_waist_inseam("32R") == (32, None)
+    assert parse_collar_size('15.5"') == 15.5
+    assert parse_collar_size('16"') == 16.0
+    assert parse_collar_size('16.5"') == 16.5
+    assert parse_collar_size("16 inch collar") == 16.0
     assert parse_shoe_size("UK 8.5 / EU 42.5") == (8.5, 42.5)
     assert parse_shoe_size("43") == (None, 43)
+    assert "Top" in parse_plain_english_size("M", "knitwear_top")["display"]
+    assert parse_plain_english_size("32W 30L", "smart_trousers")["display"] == '32" waist × 30" inseam'
+    assert parse_plain_english_size("16 inch collar", "shirts")["display"] == '16" collar'
+    assert parse_plain_english_size("UK 8.5 / EU 42.5", "footwear")["display"] == "UK 8.5 / EU 42.5"
 
 
 @check("Deduce fit profile from benchmark_garments")

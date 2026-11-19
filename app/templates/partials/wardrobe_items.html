@@ -47,7 +47,7 @@
           {% elif entry.use_as_visual_anchor %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Visual Anchor</span>
           {% elif entry.has_photo %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">Fit Only (Anchor Off)</span>
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">Excluded from Taste (1★)</span>
           {% endif %}
         </div>
       </div>
@@ -66,6 +66,11 @@
           {% if wi.fit_feedback %}
           <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px]">Fit: {{ wi.fit_feedback.replace('_', ' ') }}</span>
           {% endif %}
+        </div>
+        {% endif %}
+        {% if wi.fit_notes %}
+        <div class="text-[11px] text-slate-600 truncate" title="{{ wi.fit_notes }}">
+          <span class="font-medium text-slate-700">Fit Notes:</span> {{ wi.fit_notes }}
         </div>
         {% endif %}
         {% if wi.fabric_summary %}
@@ -115,43 +120,57 @@
             hx-swap="innerHTML"
             class="space-y-1.5"
           >
-            <input
-              type="text"
-              name="fabric_summary"
-              value="{{ wi.fabric_summary or '' }}"
-              placeholder="Fabric & weave (e.g. Brushed cotton-blend fleece, merino)..."
-              class="w-full px-2 py-1 rounded-lg border border-slate-200 bg-slate-50/60 text-[11px] text-slate-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
-            />
-            <div class="flex items-start gap-1.5">
-              <textarea
-                name="user_notes"
-                rows="2"
-                placeholder="Add fit, fabric feel, or styling notes..."
-                class="flex-1 px-2 py-1 rounded-lg border border-slate-200 bg-slate-50/60 text-[11px] text-slate-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
-              >{{ wi.user_notes if wi.user_notes is not none else (wi.notes or '') }}</textarea>
-              <button
-                type="submit"
-                class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-medium cursor-pointer shrink-0"
-              >
-                Save
-              </button>
+            <div>
+              <label class="block text-[10px] font-medium text-slate-500 mb-0.5">Fit &amp; Construction Notes</label>
+              <input
+                type="text"
+                name="fit_notes"
+                value="{{ wi.fit_notes or '' }}"
+                placeholder="e.g. Sleeves/arms comfortable, roomy shoulders, thighs bind..."
+                class="w-full px-2 py-1 rounded-lg border border-slate-200 bg-slate-50/60 text-[11px] text-slate-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
+              />
+            </div>
+            <div>
+              <label class="block text-[10px] font-medium text-slate-500 mb-0.5">Fabric &amp; Weave</label>
+              <input
+                type="text"
+                name="fabric_summary"
+                value="{{ wi.fabric_summary or '' }}"
+                placeholder="Fabric & weave (e.g. Brushed cotton-blend fleece, merino)..."
+                class="w-full px-2 py-1 rounded-lg border border-slate-200 bg-slate-50/60 text-[11px] text-slate-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
+              />
+            </div>
+            <div>
+              <label class="block text-[10px] font-medium text-slate-500 mb-0.5">Fabric &amp; Style Notes</label>
+              <div class="flex items-start gap-1.5">
+                <textarea
+                  name="user_notes"
+                  rows="2"
+                  placeholder="Softness, breathability, collar shape, styling notes..."
+                  class="flex-1 px-2 py-1 rounded-lg border border-slate-200 bg-slate-50/60 text-[11px] text-slate-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
+                >{{ wi.user_notes if wi.user_notes is not none else (wi.notes or '') }}</textarea>
+                <button
+                  type="submit"
+                  class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-medium cursor-pointer shrink-0"
+                >
+                  Save
+                </button>
+              </div>
             </div>
           </form>
         </div>
       </div>
 
       <div class="px-4 py-2.5 bg-slate-50/80 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-        <button
-          type="button"
-          hx-post="/api/wardrobe/{{ wi.id }}/toggle-anchor"
-          hx-target="#wardrobe-items-section"
-          hx-swap="innerHTML"
-          {% if not entry.has_photo and not wi.product_id %}disabled title="Attach a photo first to enable visual similarity scoring"{% endif %}
-          class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition {% if entry.use_as_visual_anchor %}bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100 cursor-pointer{% elif entry.has_photo or wi.product_id %}bg-white border-slate-200 text-slate-700 hover:bg-slate-100 cursor-pointer{% else %}bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed{% endif %}"
-        >
-          <span class="w-2 h-2 rounded-full {% if entry.use_as_visual_anchor %}bg-emerald-500{% else %}bg-slate-300{% endif %}"></span>
-          <span>Use as Visual Anchor: {{ 'ON' if entry.use_as_visual_anchor else 'OFF' }}</span>
-        </button>
+        <span class="text-[10px] text-slate-500">
+          {% if entry.use_as_visual_anchor %}
+          Visual anchor active ({{ current_rating }}★)
+          {% elif entry.has_photo %}
+          Excluded from visual taste (1★)
+          {% else %}
+          Text-only fit benchmark
+          {% endif %}
+        </span>
 
         <div class="flex items-center gap-1.5">
           {% if entry.has_photo %}

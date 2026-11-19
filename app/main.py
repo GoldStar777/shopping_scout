@@ -20,6 +20,7 @@ import httpx
 import numpy as np
 import yaml
 from bs4 import BeautifulSoup
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
@@ -77,9 +78,11 @@ from app.ingestor import (
 from app.scoring_engine import (
     _FIT_CATEGORY_FALLBACK,
     ContextualFabricProfile,
+    ContextualFitNotesProfile,
     ScoredProduct,
     calculate_effective_price,
     load_contextual_fabric_affinities,
+    load_fit_note_preferences,
     predict_vfm_utility,
     record_feedback,
     score_all_products,
@@ -100,12 +103,14 @@ from app.vision_engine import (
     find_visual_dupes,
     get_positive_taste_centroid,
     get_vision_engine,
+    is_effective_visual_anchor,
     sync_benchmark_wardrobe,
 )
 
 log = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 DEFAULT_WISHLIST_DIR = PROJECT_ROOT / "data" / "wishlist_images"
 
@@ -189,6 +194,7 @@ def _ensure_initial_state(
             centroid = bytes_to_embedding(lw.taste_embedding) if lw and lw.taste_embedding else None
             lows = get_90_day_lows(session)
             fab_aff = load_contextual_fabric_affinities(session)
+            fit_note_prefs = load_fit_note_preferences(session)
             for prod in unscored:
                 score_product(
                     prod,
@@ -201,6 +207,7 @@ def _ensure_initial_state(
                     low_90d=lows.get(prod.id),
                     weights=lw,
                     fabric_affinities=fab_aff,
+                    fit_note_prefs=fit_note_prefs,
                     persist=True,
                 )
         session.commit()
@@ -496,11 +503,13 @@ def _score_single_card(
     weights: LearnedWeights,
     fit_profile: Optional[FitProfile] = None,
     fabric_affinities: Optional[ContextualFabricProfile] = None,
+    fit_note_prefs: Optional[ContextualFitNotesProfile] = None,
 ) -> dict[str, Any]:
     fp = fit_profile or deduce_fit_profile(cfg.profile)
     centroid = bytes_to_embedding(weights.taste_embedding)
     low_90d = get_90_day_low(session, product.id)
     fab_aff = fabric_affinities or load_contextual_fabric_affinities(session)
+    fit_prefs = fit_note_prefs or load_fit_note_preferences(session)
     scored = score_product(
         product,
         session=session,
@@ -512,6 +521,7 @@ def _score_single_card(
         low_90d=low_90d,
         weights=weights,
         fabric_affinities=fab_aff,
+        fit_note_prefs=fit_prefs,
         persist=True,
     )
     fb_map = _feedback_state_map(session)
@@ -638,6 +648,7 @@ def deals_page(
     lows = get_90_day_lows(session)
     fb_map = _feedback_state_map(session)
     fab_aff = load_contextual_fabric_affinities(session)
+    fit_prefs = load_fit_note_preferences(session)
 
     products = session.scalars(select(Product).order_by(Product.id)).all()
     all_cards: list[dict[str, Any]] = []
@@ -657,6 +668,7 @@ def deals_page(
             low_90d=lows.get(prod.id),
             weights=weights,
             fabric_affinities=fab_aff,
+            fit_note_prefs=fit_prefs,
             persist=False,
         )
         all_cards.append(
@@ -1021,15 +1033,17 @@ def _wardrobe_context(
         if not img_src and wi.product_id:
             prod = session.get(Product, wi.product_id)
             img_src = prod.image_url if prod else None
+        is_anchor = is_effective_visual_anchor(wi, anchor_dir=anchor_dir) or bool(
+            img_src is not None and int(wi.rating or 4) > 1
+        )
         enriched_items.append(
             {
                 "item": wi,
                 "image_src": img_src,
                 "has_photo": img_src is not None,
                 "has_embedding": wi.embedding is not None,
-                "use_as_visual_anchor": bool(
-                    wi.use_as_visual_anchor and (img_src is not None or wi.embedding is not None)
-                ),
+                "use_as_visual_anchor": is_anchor,
+                "is_visual_anchor": is_anchor,
                 "target": fp.targets.get(wi.category),
             }
         )
@@ -1066,13 +1080,12 @@ async def upload_wardrobe_photo(
     name: str = Form(""),
     brand: str = Form(""),
     category: str = Form("knitwear_top"),
-    size_label: str = Form("M"),
+    size_label: str = Form(""),
     fit_feedback: str = Form("ideal"),
+    fit_notes: str = Form(""),
     rating: int = Form(4),
     notes: str = Form(""),
     fabric_summary: str = Form(""),
-    use_as_visual_anchor: Optional[str] = Form(None),
-    visual_anchor_submitted: Optional[str] = Form(None),
     session: Session = Depends(get_db),
 ):
     if not (1 <= rating <= 5):
@@ -1115,14 +1128,8 @@ async def upload_wardrobe_photo(
         except ValueError:
             rel_path = str(dest.resolve())
 
-    if use_as_visual_anchor is not None:
-        want_visual_anchor = use_as_visual_anchor.strip().lower() in {"true", "1", "on", "yes"}
-    elif visual_anchor_submitted == "1":
-        want_visual_anchor = False
-    else:
-        want_visual_anchor = True
-
-    visual_anchor_flag = bool(rel_path is not None and want_visual_anchor)
+    # Derive visual anchor automatically from has_image and rating > 1
+    visual_anchor_flag = bool(rel_path is not None and int(rating) > 1)
 
     fp = deduce_fit_profile(cfg.profile)
     clean_cat = category.strip() or "other"
@@ -1139,12 +1146,14 @@ async def upload_wardrobe_photo(
 
     clean_notes = notes.strip() or None
     clean_fabric_summary = fabric_summary.strip() or None
+    clean_fit_notes = fit_notes.strip() or None
     wi = WardrobeItem(
         name=clean_name[:255],
         brand=brand.strip() or None,
         category=clean_cat,
         size_label=clean_size,
         fit_feedback=clean_fb,
+        fit_notes=clean_fit_notes,
         is_benchmark=False,
         use_as_visual_anchor=visual_anchor_flag,
         image_path=rel_path,
@@ -1172,7 +1181,7 @@ async def upload_wardrobe_photo(
         )
     elif rel_path:
         msg = (
-            f"Saved '{clean_name}' with photo (visual anchor disabled) "
+            f"Saved '{clean_name}' with photo (excluded from visual taste centroid at 1★) "
             "and kept active for fit reference."
         )
     else:
@@ -1203,6 +1212,7 @@ def update_wardrobe_rating(
         raise HTTPException(status_code=404, detail=f"Wardrobe item {item_id} not found")
 
     wi.rating = int(rating)
+    wi.use_as_visual_anchor = is_effective_visual_anchor(wi, anchor_dir=anchor_dir)
     session.flush()
 
     _recompute_wardrobe_taste(
@@ -1236,6 +1246,7 @@ def update_wardrobe_notes(
     item_id: int,
     user_notes: str = Form(""),
     fabric_summary: Optional[str] = Form(None),
+    fit_notes: Optional[str] = Form(None),
     session: Session = Depends(get_db),
 ):
     config_dir, anchor_dir, cache_path = _get_paths(request)
@@ -1250,6 +1261,8 @@ def update_wardrobe_notes(
     wi.notes = clean
     if fabric_summary is not None:
         wi.fabric_summary = fabric_summary.strip() or None
+    if fit_notes is not None:
+        wi.fit_notes = fit_notes.strip() or None
     session.flush()
 
     _recompute_wardrobe_taste(
@@ -1372,72 +1385,6 @@ def detach_wardrobe_image(
     )
 
 
-@app.post("/api/wardrobe/{item_id}/toggle-anchor", response_class=HTMLResponse)
-@app.post("/api/wardrobe/{item_id}/visual-anchor", response_class=HTMLResponse)
-def toggle_wardrobe_visual_anchor(
-    request: Request,
-    item_id: int,
-    use_as_visual_anchor: Optional[str] = Form(None),
-    session: Session = Depends(get_db),
-):
-    config_dir, anchor_dir, cache_path = _get_paths(request)
-    cfg = load_all_configs(config_dir)
-
-    wi = session.get(WardrobeItem, item_id)
-    if wi is None:
-        raise HTTPException(status_code=404, detail=f"Wardrobe item {item_id} not found")
-
-    if use_as_visual_anchor is not None:
-        target_state = use_as_visual_anchor.strip().lower() in {"true", "1", "on", "yes"}
-    else:
-        target_state = not bool(wi.use_as_visual_anchor)
-
-    has_image = _anchor_image_url(wi.image_path, anchor_dir=anchor_dir) is not None
-    has_product_vec = wi.product_id is not None and wi.embedding is not None
-    if target_state and not (has_image or has_product_vec):
-        wi.use_as_visual_anchor = False
-        session.commit()
-        ctx = _wardrobe_context(
-            session,
-            cfg,
-            anchor_dir,
-            upload_error=f"Cannot enable Visual Anchor on '{wi.name}' because it has no photo.",
-        )
-        return templates.TemplateResponse(
-            request=request,
-            name="partials/wardrobe_items.html",
-            context=ctx,
-        )
-
-    wi.use_as_visual_anchor = target_state
-    updated_profile = cfg.profile
-    if wi.is_benchmark:
-        updated_profile = _update_profile_benchmark(config_dir, wi.name, visual_anchor=target_state)
-    session.flush()
-
-    _recompute_wardrobe_taste(
-        session,
-        profile=updated_profile,
-        anchor_dir=anchor_dir,
-        cache_path=cache_path,
-    )
-    session.commit()
-
-    refreshed_cfg = load_all_configs(config_dir)
-    state_label = "enabled" if target_state else "disabled"
-    ctx = _wardrobe_context(
-        session,
-        refreshed_cfg,
-        anchor_dir,
-        upload_message=f"Visual Anchor {state_label} for '{wi.name}' and recomputed taste centroid.",
-    )
-    return templates.TemplateResponse(
-        request=request,
-        name="partials/wardrobe_items.html",
-        context=ctx,
-    )
-
-
 # ---------------------------------------------------------------------------
 # Tab 3: My Wishlist
 # ---------------------------------------------------------------------------
@@ -1475,6 +1422,7 @@ def _wishlist_items(
     by_id = {p.id: p for p in products}
     lows = get_90_day_lows(session)
     fab_aff = load_contextual_fabric_affinities(session)
+    fit_prefs = load_fit_note_preferences(session)
 
     items: list[dict[str, Any]] = []
     for pid in ordered_pids:
@@ -1493,6 +1441,7 @@ def _wishlist_items(
             low_90d=low_90d,
             weights=weights,
             fabric_affinities=fab_aff,
+            fit_note_prefs=fit_prefs,
             persist=False,
         )
         pb = scored.price_breakdown
@@ -2380,6 +2329,7 @@ def scout_inspect_url(
         taste_centroid=centroid,
         weights=weights,
         fabric_affinities=load_contextual_fabric_affinities(session),
+        fit_note_prefs=load_fit_note_preferences(session),
         persist=persisted,
     )
 
@@ -2483,6 +2433,7 @@ async def scout_inspect_photo(
         taste_centroid=centroid,
         weights=weights,
         fabric_affinities=load_contextual_fabric_affinities(session),
+        fit_note_prefs=load_fit_note_preferences(session),
         persist=False,
     )
     budget = float(max_price) if max_price is not None else scored.price_breakdown.effective_price

@@ -111,7 +111,7 @@
                 <path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5" />
               </svg>
               <div class="text-xs font-medium text-slate-700">Drop garment photo here, or <span class="text-indigo-600 underline">browse</span></div>
-              <div class="text-[10px] text-slate-500">PNG / JPG / WEBP · Auto-fills fields via Gemini 2.5 Flash (or local fallback)</div>
+              <div class="text-[10px] text-slate-500">PNG / JPG / WEBP · Auto-fills fields via Gemini Flash (or local fallback)</div>
             </div>
 
             <div data-dropzone-preview class="hidden flex items-center gap-3 text-left">
@@ -200,14 +200,14 @@
             <input
               type="text"
               name="size_label"
-              value="M"
-              placeholder="e.g. M, 32x30, UK 8.5"
+              placeholder='e.g. M, 32x30, 32W 30L, 16", UK 8.5'
               class="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
             />
+            <div data-size-preview class="mt-1 text-[10px] text-slate-500 min-h-[14px]"></div>
           </div>
         </div>
 
-        <div class="grid grid-cols-2 gap-2.5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <div>
             <div class="flex items-center justify-between gap-1 mb-1">
               <label class="block text-xs font-medium text-slate-700">Category</label>
@@ -233,6 +233,16 @@
               {% endfor %}
             </select>
           </div>
+        </div>
+
+        <div>
+          <label class="block text-xs font-medium text-slate-700 mb-1">Fit &amp; Construction Notes (optional)</label>
+          <input
+            type="text"
+            name="fit_notes"
+            placeholder="e.g. Sleeves/arms comfortable and roomy, stretchy cuffs, generous thigh room..."
+            class="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
+          />
         </div>
 
         <div>
@@ -263,7 +273,7 @@
             </select>
           </div>
           <div>
-            <label class="block text-xs font-medium text-slate-700 mb-1">Personal Notes (optional)</label>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Fabric &amp; Style Notes (optional)</label>
             <input
               type="text"
               name="notes"
@@ -272,18 +282,6 @@
             />
           </div>
         </div>
-
-        <label class="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
-          <input type="hidden" name="visual_anchor_submitted" value="1" />
-          <input
-            type="checkbox"
-            name="use_as_visual_anchor"
-            value="true"
-            checked
-            class="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
-          />
-          <span>Use as Visual Anchor when photo is provided</span>
-        </label>
 
         <button
           type="submit"

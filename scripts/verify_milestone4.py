@@ -470,6 +470,8 @@ def _():
                 assert "Fit Benchmark Only (No Photo)" in w_resp.text
                 assert "anchor_04_" not in w_resp.text
                 assert "anchor_02_" not in w_resp.text
+                assert 'name="use_as_visual_anchor"' not in w_resp.text
+                assert "/toggle-anchor" not in w_resp.text
 
                 with Session(eng) as s:
                     uniqlo_row = s.execute(
@@ -544,8 +546,6 @@ def _():
                         "category": "knitwear_top",
                         "size_label": "L",
                         "fit_feedback": "slightly_loose",
-                        "use_as_visual_anchor": "true",
-                        "visual_anchor_submitted": "1",
                     },
                     files={"file": ("olive_jumper.png", olive_bytes, "image/png")},
                 )
@@ -568,13 +568,16 @@ def _():
                     assert vec_with is not None
                     assert cosine_similarity(vec_before, vec_with) < 0.9999
 
-                # 5) Toggle Use as Visual Anchor OFF -> taste centroid excludes it; toggle back ON
-                tog_off = client.post(f"/api/wardrobe/{olive_id}/toggle-anchor")
-                assert tog_off.status_code == 200
-                assert "Visual Anchor disabled" in tog_off.text
+                # 5) Automatic visual-anchor derivation via Love Rating (1★ excludes, >1★ includes; legacy toggle removed)
+                assert client.post(f"/api/wardrobe/{olive_id}/toggle-anchor").status_code == 404
+                rate_1 = client.post(f"/api/wardrobe/{olive_id}/rating", data={"rating": "1"})
+                assert rate_1.status_code == 200
+                assert "0.0× taste weight" in rate_1.text
                 with Session(eng) as s:
                     olive_wi = s.get(WardrobeItem, olive_id)
-                    assert olive_wi is not None and olive_wi.use_as_visual_anchor is False
+                    assert olive_wi is not None
+                    assert olive_wi.rating == 1
+                    assert olive_wi.use_as_visual_anchor is False
                     lw_off = s.execute(
                         select(LearnedWeights).where(LearnedWeights.name == "default")
                     ).scalar_one()
@@ -582,12 +585,19 @@ def _():
                     assert vec_off is not None
                     assert cosine_similarity(vec_before, vec_off) > 0.9999
 
-                tog_on = client.post(f"/api/wardrobe/{olive_id}/toggle-anchor")
-                assert tog_on.status_code == 200
-                assert "Visual Anchor enabled" in tog_on.text
+                rate_4 = client.post(f"/api/wardrobe/{olive_id}/rating", data={"rating": "4"})
+                assert rate_4.status_code == 200
                 with Session(eng) as s:
                     olive_wi = s.get(WardrobeItem, olive_id)
-                    assert olive_wi is not None and olive_wi.use_as_visual_anchor is True
+                    assert olive_wi is not None
+                    assert olive_wi.rating == 4
+                    assert olive_wi.use_as_visual_anchor is True
+                    lw_on = s.execute(
+                        select(LearnedWeights).where(LearnedWeights.name == "default")
+                    ).scalar_one()
+                    vec_on = bytes_to_embedding(lw_on.taste_embedding)
+                    assert vec_on is not None
+                    assert cosine_similarity(vec_before, vec_on) < 0.9999
 
                 # 6) Detach Photo -> deletes file, clears image_path/embedding, keeps item, recomputes centroid
                 det_resp = client.post(f"/api/wardrobe/{olive_id}/detach-image")

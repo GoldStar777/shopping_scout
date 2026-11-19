@@ -49,9 +49,12 @@ from app.database import (
 from app.fit_engine import (
     THIGH_AT_W32,
     TROUSER_CATEGORIES,
+    ContextualFitNotesProfile,
     FitProfile,
     deduce_fit_profile,
     detect_cut,
+    evaluate_product_fit_notes,
+    learn_fit_note_preferences,
 )
 from app.ingestor import get_90_day_low, get_90_day_lows
 from app.vision_engine import (
@@ -410,7 +413,12 @@ _GENERATED_BADGE_PREFIXES = (
 
 
 def _is_generated_badge(tag: str) -> bool:
-    return tag in _GENERATED_BADGE_EXACT or tag.startswith(_GENERATED_BADGE_PREFIXES)
+    return (
+        tag in _GENERATED_BADGE_EXACT
+        or tag.startswith(_GENERATED_BADGE_PREFIXES)
+        or tag.endswith(" Comfort Note")
+        or tag.endswith(" (Fit Note)")
+    )
 
 
 def _term_matches(haystack: str, term: str) -> bool:
@@ -913,6 +921,14 @@ def load_contextual_fabric_affinities(session: Optional[Session]) -> ContextualF
     return learn_contextual_fabric_affinities(items)
 
 
+def load_fit_note_preferences(session: Optional[Session]) -> ContextualFitNotesProfile:
+    """Load and compute anatomical/construction fit-note cues from ``WardrobeItem`` rows."""
+    if session is None:
+        return ContextualFitNotesProfile()
+    items = session.scalars(select(WardrobeItem)).all()
+    return learn_fit_note_preferences(items)
+
+
 def _compute_contextual_fabric_adjustment(
     product: Product,
     fabric_affinities: Optional[ContextualFabricProfile],
@@ -1097,6 +1113,7 @@ def score_product(
     low_90d: Optional[float] = None,
     weights: Optional[LearnedWeights] = None,
     fabric_affinities: Optional[ContextualFabricProfile] = None,
+    fit_note_prefs: Optional[ContextualFitNotesProfile] = None,
     persist: bool = True,
 ) -> ScoredProduct:
     """Compute Goodness (G), Deal (D), effective price, bucket & soft badges for one product."""
@@ -1118,6 +1135,9 @@ def score_product(
 
     if fabric_affinities is None and session is not None:
         fabric_affinities = load_contextual_fabric_affinities(session)
+
+    if fit_note_prefs is None and session is not None:
+        fit_note_prefs = load_fit_note_preferences(session)
 
     sticker = float(product.current_price or 0.0)
     pb = calculate_effective_price(
@@ -1145,6 +1165,9 @@ def score_product(
     fabric_affinity_delta, fabric_affinity_badges = _compute_contextual_fabric_adjustment(
         product, fabric_affinities
     )
+    fit_notes_delta, fit_note_badges = evaluate_product_fit_notes(
+        product.category, blob, fit_note_prefs
+    )
 
     goodness = round(
         float(
@@ -1154,7 +1177,8 @@ def score_product(
                 + 0.20 * fabric_sub
                 + 0.20 * fit_sub
                 + affinity_delta
-                + fabric_affinity_delta,
+                + fabric_affinity_delta
+                + fit_notes_delta,
                 0.0,
                 100.0,
             )
@@ -1181,7 +1205,7 @@ def score_product(
 
     # Assemble non-destructive soft context badges
     badges: list[str] = []
-    for b in [*affinity_badges, *fabric_affinity_badges, *fabric_badges, *fit_badges]:
+    for b in [*affinity_badges, *fabric_affinity_badges, *fit_note_badges, *fabric_badges, *fit_badges]:
         if b not in badges:
             badges.append(b)
     if pb.student_code_applied:
@@ -1226,6 +1250,7 @@ def score_product(
             "fit": round(fit_sub, 1),
             "brand_affinity": round(affinity_delta, 1),
             "fabric_affinity": round(fabric_affinity_delta, 1),
+            "fit_notes_adj": round(fit_notes_delta, 1),
             "rrp_discount": round(rrp_sub, 1),
             "historical_low": round(low_sub, 1),
             "student_promo": round(promo_sub, 1),
@@ -1262,6 +1287,7 @@ def score_all_products(
         select(LearnedWeights).where(LearnedWeights.name == "default")
     ).scalar_one_or_none()
     fabric_affinities = load_contextual_fabric_affinities(session)
+    fit_note_prefs = load_fit_note_preferences(session)
 
     scored = [
         score_product(
@@ -1275,6 +1301,7 @@ def score_all_products(
             low_90d=lows.get(p.id),
             weights=weights,
             fabric_affinities=fabric_affinities,
+            fit_note_prefs=fit_note_prefs,
             persist=True,
         )
         for p in products

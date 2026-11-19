@@ -1,4 +1,4 @@
-"""AI Garment Inspector powered by Gemini 2.5 Flash with deterministic offline fallback.
+"""AI Garment Inspector powered by Gemini Flash fallback chain with deterministic offline fallback.
 
 Extracts structured garment metadata (title, brand & sub-range, mapped category,
 estimated size, fabric composition & weave description, per-field confidence
@@ -50,15 +50,22 @@ from app.vision_engine import (
     FashionSigLIPEngine,
     cosine_similarity,
     get_vision_engine,
+    l2_normalize,
 )
 
 log = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-# Load .env once at import time with override=False so callers/tests can unset GEMINI_API_KEY.
-load_dotenv(PROJECT_ROOT / ".env", override=False)
+ENV_PATH = PROJECT_ROOT / ".env"
+# Load .env via explicit absolute path (safe inside macOS launchd); override=False preserves test overrides.
+load_dotenv(dotenv_path=ENV_PATH, override=False)
 
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+)
+GEMINI_MODEL = GEMINI_MODELS[0]
 
 VALID_INSPECTOR_CATEGORIES: tuple[str, ...] = (
     "knitwear_top",
@@ -180,17 +187,45 @@ _CATEGORY_SYNONYMS: dict[str, InspectorCategory] = {
     "sunglasses": "accessories",
 }
 
-_CATEGORY_PROMPTS: dict[InspectorCategory, str] = {
-    "knitwear_top": "a knitted sweater, jumper, cardigan, or half-zip knitwear top",
-    "smart_trousers": "tailored smart trousers, chinos, or dress pants",
-    "track_pants": "athletic joggers, sweatpants, or sportswear track pants",
-    "footwear": "a pair of trainers, sneakers, shoes, or boots",
-    "outerwear": "a jacket, coat, puffer, gilet, or outerwear layer",
-    "shirts": "a collared shirt, button-down oxford, polo shirt, overshirt, or t-shirt",
-    "jeans": "a pair of denim jeans",
-    "shorts": "a pair of casual or athletic shorts",
-    "hoodie_sweatshirt": "a hooded sweatshirt, fleece pullover, or crewneck sweatshirt",
-    "accessories": "a fashion accessory such as a cap, beanie, belt, scarf, or bag",
+_CATEGORY_PROMPTS: dict[InspectorCategory, tuple[str, ...]] = {
+    "knitwear_top": (
+        "a photo of a half-zip sweater",
+        "a photo of a men's knitted jumper or cardigan",
+    ),
+    "smart_trousers": (
+        "a photo of men's tailored smart trousers",
+        "a photo of men's pleated chinos or dress pants",
+    ),
+    "track_pants": (
+        "a photo of men's athletic track pants",
+        "a photo of men's tapered joggers or sweatpants",
+    ),
+    "footwear": (
+        "a photo of men's trainers sneakers",
+        "a photo of men's leather shoes or boots",
+    ),
+    "outerwear": (
+        "a photo of a men's plaid overshirt jacket",
+        "a photo of a men's quilted jacket coat or bomber",
+    ),
+    "shirts": (
+        "a photo of a men's collared button-down shirt",
+        "a photo of a men's polo shirt or t-shirt",
+    ),
+    "jeans": (
+        "a photo of men's jeans",
+        "a photo of blue or black denim jeans",
+    ),
+    "shorts": (
+        "a photo of men's casual or athletic shorts",
+    ),
+    "hoodie_sweatshirt": (
+        "a photo of a men's pullover fleece hoodie",
+        "a photo of a men's crewneck sweatshirt",
+    ),
+    "accessories": (
+        "a photo of a fashion accessory cap beanie belt bag or scarf",
+    ),
 }
 
 _CATEGORY_TYPICAL_FABRIC: dict[InspectorCategory, tuple[str, str]] = {
@@ -234,19 +269,6 @@ _CATEGORY_TYPICAL_FABRIC: dict[InspectorCategory, tuple[str, str]] = {
         "Woven textile, leather, or canvas (estimated)",
         "Structured everyday accessory construction",
     ),
-}
-
-_CONSERVATIVE_FALLBACK_SIZE: dict[InspectorCategory, str] = {
-    "knitwear_top": "M",
-    "smart_trousers": "32R",
-    "track_pants": "M",
-    "footwear": "",
-    "outerwear": "M",
-    "shirts": "M",
-    "jeans": "32x30",
-    "shorts": "M",
-    "hoodie_sweatshirt": "M",
-    "accessories": "One Size",
 }
 
 _DOMAIN_BRANDS: dict[str, str] = {
@@ -368,7 +390,7 @@ _CATEGORY_EMBED_CACHE: dict[str, dict[InspectorCategory, np.ndarray]] = {}
 # Pydantic Schemas
 # ---------------------------------------------------------------------------
 class _GeminiExtractionSchema(BaseModel):
-    """Structured JSON schema requested from Gemini 2.5 Flash."""
+    """Structured JSON schema requested from Gemini Flash."""
 
     title: str
     brand: str = ""
@@ -406,6 +428,7 @@ class GarmentInspectionResult(BaseModel):
     price: Optional[float] = None
     image_url: Optional[str] = None
     source: Literal["gemini", "local_fallback"] = "local_fallback"
+    model_used: Optional[str] = None
 
     @model_validator(mode="after")
     def _populate_derived_fields(self) -> "GarmentInspectionResult":
@@ -521,7 +544,8 @@ def _detect_brand_and_subrange(text: str, domain: str = "") -> tuple[str, Option
     return brand, sub_range, confidence
 
 
-def _extract_size_from_text(text: str, category: InspectorCategory) -> tuple[str, int]:
+def _extract_size_from_text(text: str, category: Optional[InspectorCategory] = None) -> tuple[str, int]:
+    del category
     raw = (text or "").strip()
     if raw:
         m_shoe = re.search(r"\b((?:UK|EU)\s*\d{1,2}(?:\.\d)?)\b", raw, re.I)
@@ -529,9 +553,19 @@ def _extract_size_from_text(text: str, category: InspectorCategory) -> tuple[str
             val = re.sub(r"\s+", " ", m_shoe.group(1).upper())
             return val, 68
 
-        m_wx = re.search(r"\bW?(\d{2})\s*[xX/]\s*L?(\d{2})\b", raw)
+        m_wx = re.search(r"\bW?(\d{2})W?\s*[xX/ ]\s*L?(\d{2})L?\b", raw, re.I)
         if m_wx and 26 <= int(m_wx.group(1)) <= 44 and 26 <= int(m_wx.group(2)) <= 36:
             return f"{m_wx.group(1)}x{m_wx.group(2)}", 68
+
+        m_collar = re.search(
+            r'(?<![a-z0-9.])(1[3-9](?:\.5)?)\s*(?:"|″|\s*(?:inch(?:es)?(?:\s+collar)?|in(?:\s+collar)?|collar)\b)',
+            raw,
+            re.I,
+        )
+        if m_collar and 13.5 <= float(m_collar.group(1)) <= 19.5:
+            prefix = raw[max(0, m_collar.start() - 4) : m_collar.start()].upper()
+            if not re.search(r"(?:UK|EU|US|W|L)\s*$", prefix):
+                return f'{float(m_collar.group(1)):g}"', 66
 
         m_waist = re.search(r"\b(?:W\s*)?(\d{2})\s*([RSL])\b", raw, re.I)
         if m_waist and 26 <= int(m_waist.group(1)) <= 44:
@@ -545,7 +579,7 @@ def _extract_size_from_text(text: str, category: InspectorCategory) -> tuple[str
         if m_alpha:
             return m_alpha.group(1).upper(), 58
 
-    return _CONSERVATIVE_FALLBACK_SIZE.get(category, "M"), 24
+    return "", 0
 
 
 def _dominant_colour_hint(pil_img: Image.Image) -> str:
@@ -587,7 +621,7 @@ def _category_vectors(
 
         if cache is not None:
             for cat in VALID_INSPECTOR_CATEGORIES:
-                vec = cache.get(f"text:inspector_cat:{cat}", model_id=model_id)
+                vec = cache.get(f"text:inspector_cat_v2:{cat}", model_id=model_id)
                 if vec is not None:
                     out[cat] = vec  # type: ignore[index]
                 else:
@@ -596,12 +630,19 @@ def _category_vectors(
             missing_cats = list(VALID_INSPECTOR_CATEGORIES)  # type: ignore[arg-type]
 
         if missing_cats:
-            prompts = [_CATEGORY_PROMPTS[c] for c in missing_cats]
-            vecs = engine.encode_texts(prompts)
+            flat_prompts: list[str] = []
+            spans: list[tuple[InspectorCategory, int, int]] = []
+            for cat in missing_cats:
+                cat_prompts = _CATEGORY_PROMPTS[cat]
+                start = len(flat_prompts)
+                flat_prompts.extend(cat_prompts)
+                spans.append((cat, start, len(flat_prompts)))
+            flat_vecs = engine.encode_texts(flat_prompts)
             to_store: list[tuple[str, np.ndarray]] = []
-            for cat, vec in zip(missing_cats, vecs):
-                out[cat] = vec
-                to_store.append((f"text:inspector_cat:{cat}", vec))
+            for cat, start, end in spans:
+                avg_vec = l2_normalize(np.mean(np.stack(flat_vecs[start:end], axis=0), axis=0))
+                out[cat] = avg_vec
+                to_store.append((f"text:inspector_cat_v2:{cat}", avg_vec))
             if cache is not None:
                 cache.set_many(to_store, model_id=model_id)
 
@@ -641,7 +682,7 @@ _IMAGE_PROMPT = (
     "- brand: manufacturer brand if visible or strongly identifiable (e.g. 'M&S', 'Crew Clothing', 'Hollister', 'Castore', 'Next', 'Uniqlo', 'Reiss'), else empty string.\n"
     "- sub_range: specific sub-range/collection if applicable (e.g. 'Autograph', 'GoodMove', 'Self', 'AIRism'), else null.\n"
     "- category: map strictly to one of: knitwear_top, smart_trousers, track_pants, footwear, outerwear, shirts, jeans, shorts, hoodie_sweatshirt, accessories.\n"
-    "- estimated_size: read any visible neck/waist/shoe size tag accurately (high confidence 80-98); if no tag is readable, provide a conservative typical size estimate with low confidence (20-55).\n"
+    "- estimated_size: read any visible neck/waist/collar/shoe size tag accurately (high confidence 80-98); if no size tag is visibly readable, return an empty string '' with size_confidence 0 (NEVER guess '32x30' or another size).\n"
     "- fabric_composition: identify likely fabric or weave even without a care label (e.g. 'brushed cotton-blend fleece', 'extra-fine merino', 'quilted nylon', 'woven polyester', 'heavy cotton pique').\n"
     "- description: 1 concise sentence describing fabric feel/weight, collar/silhouette, and colour.\n"
     "- title_confidence, brand_confidence, category_confidence, size_confidence, fabric_confidence: integers 0-100 reflecting true certainty.\n"
@@ -673,7 +714,7 @@ def _call_gemini_structured(
     *,
     api_key: str,
     client: Any = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str]:
     from google import genai
     from google.genai import types
 
@@ -689,12 +730,19 @@ def _call_gemini_structured(
             response_schema=_GeminiExtractionSchema,
             temperature=0.2,
         )
-        response = active_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=config,
-        )
-        return _extract_response_payload(response)
+        errors: list[str] = []
+        for model_name in GEMINI_MODELS:
+            try:
+                response = active_client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+                return _extract_response_payload(response), model_name
+            except Exception as exc:
+                errors.append(f"{model_name}: {type(exc).__name__}: {exc}")
+                log.debug("Gemini model %s failed: %s", model_name, exc)
+        raise RuntimeError("; ".join(errors)[:450])
     finally:
         if local_client is not None and hasattr(local_client, "close"):
             try:
@@ -708,6 +756,7 @@ def _build_result_from_gemini_payload(
     *,
     price: Optional[float] = None,
     image_url: Optional[str] = None,
+    model_used: Optional[str] = GEMINI_MODEL,
 ) -> GarmentInspectionResult:
     cat = normalize_inspector_category(str(payload.get("category") or ""))
     sub_range = payload.get("sub_range")
@@ -716,23 +765,32 @@ def _build_result_from_gemini_payload(
     else:
         sub_range = None
 
+    est_size = str(payload.get("estimated_size") or "").strip()
+    raw_size_conf = payload.get("size_confidence")
+    size_conf = (
+        0
+        if (not est_size and raw_size_conf is None)
+        else _clamp_conf(raw_size_conf, 0 if not est_size else 40)
+    )
+
     return GarmentInspectionResult(
         title=str(payload.get("title") or "Inspected Garment").strip() or "Inspected Garment",
         brand=str(payload.get("brand") or "").strip(),
         sub_range=sub_range,
         category=cat,
-        estimated_size=str(payload.get("estimated_size") or "").strip(),
+        estimated_size=est_size,
         fabric_composition=str(payload.get("fabric_composition") or "").strip(),
         description=str(payload.get("description") or "").strip(),
         title_confidence=_clamp_conf(payload.get("title_confidence"), 75),
         brand_confidence=_clamp_conf(payload.get("brand_confidence"), 60),
         category_confidence=_clamp_conf(payload.get("category_confidence"), 80),
-        size_confidence=_clamp_conf(payload.get("size_confidence"), 40),
+        size_confidence=size_conf,
         fabric_confidence=_clamp_conf(payload.get("fabric_confidence"), 65),
         reasoning_notes=str(payload.get("reasoning_notes") or "").strip(),
         price=price,
         image_url=image_url,
         source="gemini",
+        model_used=model_used,
     )
 
 
@@ -831,8 +889,10 @@ def _fallback_inspect_image(
         )
     elif vision_cat is not None:
         notes_parts.append(f"Category inferred via local FashionSigLIP image-text match ('{vision_cat}').")
-    if size_conf < 50:
-        notes_parts.append("No size tag parsed from filename; please confirm size.")
+    if not est_size:
+        notes_parts.append("No size tag parsed from filename; enter size manually.")
+    elif size_conf < 50:
+        notes_parts.append("Low size certainty; please confirm size.")
 
     return GarmentInspectionResult(
         title=title,
@@ -978,14 +1038,18 @@ def _fallback_inspect_url(
     else:
         cat_conf = 35
 
-    # Size from scraped sizes or URL slug; never infer from user personal stats
+    # Size from scraped sizes or URL slug; never infer from user personal stats or guess "32x30"
     if scraped and scraped.sizes_available:
         est_size = str(scraped.sizes_available[0]).strip()
         size_conf = 52
         size_note = f"Multiple retail sizes found ({', '.join(scraped.sizes_available[:4])}); please select yours."
     else:
         est_size, size_conf = _extract_size_from_text(f"{title} {slug_clean}", category)
-        size_note = "No explicit size in listing metadata; please verify."
+        size_note = (
+            "No explicit size in listing metadata; enter size manually."
+            if not est_size
+            else "Size inferred from listing text; please verify."
+        )
 
     scraped_fabric = scraped.fabric if (scraped and scraped.fabric) else extract_fabric(combined_text)
     typical_comp, typical_desc = _CATEGORY_TYPICAL_FABRIC[category]
@@ -1041,7 +1105,7 @@ def inspect_garment_image(
     vision_engine: Optional[FashionSigLIPEngine] = None,
     client: Any = None,
 ) -> GarmentInspectionResult:
-    """Inspect a garment image via Gemini 2.5 Flash, with deterministic local fallback."""
+    """Inspect a garment image via Gemini Flash fallback chain, with deterministic local fallback."""
     pil_img, normalized_bytes, mime_type = _prepare_image(image_bytes)
     key = _resolve_api_key(api_key)
 
@@ -1055,16 +1119,21 @@ def inspect_garment_image(
             prompt,
         ]
         try:
-            payload = _call_gemini_structured(contents, api_key=key, client=client)
-            return _build_result_from_gemini_payload(payload)
+            call_out = _call_gemini_structured(contents, api_key=key, client=client)
+            if isinstance(call_out, tuple):
+                payload, used_model = call_out
+            else:
+                payload, used_model = call_out, GEMINI_MODEL
+            return _build_result_from_gemini_payload(payload, model_used=used_model)
         except Exception as exc:
-            log.warning("Gemini image inspection failed; using local fallback: %s", exc)
+            err_detail = str(exc).strip() or type(exc).__name__
+            log.warning("Gemini image inspection failed; using local fallback: %s", err_detail)
             return _fallback_inspect_image(
                 pil_img,
                 filename=filename,
                 use_vision_hints=use_vision_hints,
                 vision_engine=vision_engine,
-                fallback_reason=f"Gemini unavailable: {type(exc).__name__}",
+                fallback_reason=f"Gemini API error: {err_detail[:320]}",
             )
 
     return _fallback_inspect_image(
@@ -1085,7 +1154,7 @@ def inspect_garment_url(
     timeout: float = 5.0,
     client: Any = None,
 ) -> GarmentInspectionResult:
-    """Inspect a product URL via public metadata + Gemini 2.5 Flash, with offline fallback."""
+    """Inspect a product URL via public metadata + Gemini Flash fallback chain, with offline fallback."""
     raw_url = (url or "").strip()
     parsed = urlparse(raw_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -1125,7 +1194,7 @@ def inspect_garment_url(
             "- brand: brand name (e.g. 'M&S', 'Crew Clothing', 'Hollister', 'Castore', 'Next', 'Uniqlo').\n"
             "- sub_range: collection/sub-range if present (e.g. 'Autograph', 'GoodMove', 'Self', 'AIRism'), else null.\n"
             "- category: map strictly to one of: knitwear_top, smart_trousers, track_pants, footwear, outerwear, shirts, jeans, shorts, hoodie_sweatshirt, accessories.\n"
-            "- estimated_size: explicit size from URL/title if single-size listing, else conservative standard size if unclear (with low confidence 20-50).\n"
+            "- estimated_size: explicit size from URL/title if single-size listing, else '' with size_confidence 0 (NEVER guess '32x30' or another size).\n"
             "- fabric_composition: material composition or likely weave (e.g. '100% Extra-Fine Merino Wool', 'brushed cotton-blend fleece', 'woven polyester').\n"
             "- description: concise 1-sentence garment & fabric summary.\n"
             "- title_confidence, brand_confidence, category_confidence, size_confidence, fabric_confidence: integers 0-100.\n"
@@ -1133,19 +1202,25 @@ def inspect_garment_url(
             f"Product metadata JSON:\n{json.dumps(meta, ensure_ascii=False)}"
         )
         try:
-            payload = _call_gemini_structured([prompt], api_key=key, client=client)
+            call_out = _call_gemini_structured([prompt], api_key=key, client=client)
+            if isinstance(call_out, tuple):
+                payload, used_model = call_out
+            else:
+                payload, used_model = call_out, GEMINI_MODEL
             return _build_result_from_gemini_payload(
                 payload,
                 price=resolved_scraped.current_price if resolved_scraped else None,
                 image_url=resolved_scraped.image_url if resolved_scraped else None,
+                model_used=used_model,
             )
         except Exception as exc:
-            log.warning("Gemini URL inspection failed; using local fallback: %s", exc)
+            err_detail = str(exc).strip() or type(exc).__name__
+            log.warning("Gemini URL inspection failed; using local fallback: %s", err_detail)
             return _fallback_inspect_url(
                 canon,
                 scraped=resolved_scraped,
                 sources_cfg=cfg,
-                fallback_reason=f"Gemini unavailable: {type(exc).__name__}",
+                fallback_reason=f"Gemini API error: {err_detail[:320]}",
             )
 
     return _fallback_inspect_url(canon, scraped=resolved_scraped, sources_cfg=cfg)
