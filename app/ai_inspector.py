@@ -95,7 +95,7 @@ GEMINI_MODEL: str = (
     _normalize_model_name(os.environ.get("GEMINI_MODEL", "")) or DEFAULT_GEMINI_MODEL
 )
 GEMINI_MODELS: tuple[str, ...] = (GEMINI_MODEL,)
-GEMINI_HTTP_TIMEOUT_MS = 6_000
+GEMINI_HTTP_TIMEOUT_MS = 12_000
 GEMINI_IMAGE_MAX_EDGE_PX: int = 1024
 GEMINI_IMAGE_JPEG_QUALITY: int = 85
 GEMINI_MODEL_CACHE_PATH: Path = PROJECT_ROOT / "data" / ".gemini_model_cache.json"
@@ -1152,17 +1152,27 @@ def reset_inspector_cache(*, cache_path: Optional[Path] = None) -> None:
 # ---------------------------------------------------------------------------
 # Pure Vision Structured Extraction Prompt (Zero-Billing / Offline Safe)
 # ---------------------------------------------------------------------------
+_CATEGORY_GUIDANCE = (
+    "map strictly to one of: knitwear_top, smart_trousers, track_pants, footwear, "
+    "outerwear, shirts, jeans, shorts, hoodie_sweatshirt, accessories. "
+    "Distinguish carefully: use 'hoodie_sweatshirt' for smooth cotton-jersey, "
+    "loopback/French terry, or fleece half-zips, quarter-zips, crewnecks, sweatshirts, "
+    "and hoodies; use 'knitwear_top' ONLY for garments with visible knitted yarn texture "
+    "(ribbed, cable, waffle, fine-gauge, merino, lambswool, or cashmere sweaters, "
+    "jumpers, knitted half-zips, and cardigans)."
+)
+
 _IMAGE_PROMPT = (
     "You are a menswear & apparel garment cataloguing specialist. "
     "Analyze ONLY the garment visible in this single photo (and the filename hint if provided).\n"
     "Return structured JSON with:\n"
-    "- title: concise item name (e.g. 'Navy Merino Half-Zip Jumper').\n"
-    "- brand: manufacturer brand if visible or strongly identifiable (e.g. 'M&S', 'Crew Clothing', 'Lyle & Scott', 'Hollister', 'Castore', 'Next', 'Uniqlo', 'Reiss'), else empty string.\n"
-    "- sub_range: specific sub-range/collection if applicable (e.g. 'Autograph', 'GoodMove', 'Self', 'AIRism'), else null.\n"
-    "- category: map strictly to one of: knitwear_top, smart_trousers, track_pants, footwear, outerwear, shirts, jeans, shorts, hoodie_sweatshirt, accessories.\n"
+    "- title: concise descriptive item name based solely on what is visible (colour, garment type, neckline or silhouette).\n"
+    "- brand: manufacturer brand ONLY if visibly printed or embroidered on the garment, logo, or tag, else empty string '' (never invent or guess a brand).\n"
+    "- sub_range: leave empty (\"\") unless a specific sub-range or collection name is explicitly printed on a visible label or listing.\n"
+    f"- category: {_CATEGORY_GUIDANCE}\n"
     "- estimated_size: read any visible neck/waist/collar/shoe size tag accurately (high confidence 80-98); if no size tag is visibly readable, return an empty string '' with size_confidence 0 (NEVER guess '32x30' or another size).\n"
-    "- fabric_composition: likely fabric composition or weave identified visually or from standard garment knowledge for the visible garment (e.g. '80% Cotton, 20% Recycled Polyester', '100% Extra-Fine Merino Wool', 'brushed cotton-blend fleece', 'quilted nylon', 'heavy cotton pique').\n"
-    "- fabric_summary: concise fabric composition & weave summary (e.g. '100% Extra-Fine Merino Wool — fine-gauge knit').\n"
+    "- fabric_composition: likely fabric composition or weave identified visually or from standard garment knowledge for the visible garment (e.g. '80% Cotton, 20% Polyester', '100% Cotton loopback jersey', '100% Merino Wool', 'brushed cotton-blend fleece', 'quilted nylon', 'heavy cotton pique').\n"
+    "- fabric_summary: concise fabric composition & weave summary (e.g. '80% Cotton, 20% Polyester — smooth loopback jersey').\n"
     "- description: 1 concise sentence describing fabric feel/weight, collar/silhouette, and colour.\n"
     "- title_confidence, brand_confidence, category_confidence, size_confidence, fabric_confidence: integers 0-100 reflecting true certainty.\n"
     "- reasoning_notes: brief 1-2 sentence explanation of visual cues (logos, weave, silhouette, visible care/size labels)."
@@ -3419,10 +3429,10 @@ def enrich_garment_from_details(
         f"- Fetched Public Product Listing Data JSON:\n{public_web_block}\n\n"
         "Rules:\n"
         "- Keep the user's supplied brand and product identity intact rather than substituting another brand.\n"
+        "- Leave sub_range empty (\"\") unless a sub-range or collection is explicitly printed on a visible label or listing.\n"
         "- Extract the retail fabric/material composition and weave/construction summary from the fetched public listing data (or visual/garment clues if unavailable).\n"
         "- Output ONLY a single valid JSON object (no surrounding prose) with keys:\n"
-        "  title, brand, sub_range (or null), category (one of: knitwear_top, smart_trousers, "
-        "track_pants, footwear, outerwear, shirts, jeans, shorts, hoodie_sweatshirt, accessories), "
+        f"  title, brand, sub_range (empty \"\" unless printed on a label or listing), category ({_CATEGORY_GUIDANCE}), "
         "fabric_composition, fabric_summary, description, matched_url (fetched product URL or null), "
         "title_confidence (0-100), brand_confidence (0-100), category_confidence (0-100), "
         "fabric_confidence (0-100), reasoning_notes."
@@ -3736,11 +3746,11 @@ def inspect_garment_url(
             "You are a menswear & apparel cataloguing specialist. "
             "Given ONLY this public retail product URL and public listing metadata, extract structured JSON:\n"
             "- title: concise clean item title without store boilerplate.\n"
-            "- brand: brand name (e.g. 'M&S', 'Crew Clothing', 'Hollister', 'Castore', 'Next', 'Uniqlo').\n"
-            "- sub_range: collection/sub-range if present (e.g. 'Autograph', 'GoodMove', 'Self', 'AIRism'), else null.\n"
-            "- category: map strictly to one of: knitwear_top, smart_trousers, track_pants, footwear, outerwear, shirts, jeans, shorts, hoodie_sweatshirt, accessories.\n"
+            "- brand: manufacturer brand name if present in the URL or listing metadata, else empty string \"\".\n"
+            "- sub_range: leave empty (\"\") unless a sub-range or collection is explicitly printed on a label or listing.\n"
+            f"- category: {_CATEGORY_GUIDANCE}\n"
             "- estimated_size: explicit size from URL/title if single-size listing, else '' with size_confidence 0 (NEVER guess '32x30' or another size).\n"
-            "- fabric_composition: material composition or likely weave (e.g. '100% Extra-Fine Merino Wool', 'brushed cotton-blend fleece', 'woven polyester').\n"
+            "- fabric_composition: material composition or likely weave (e.g. '80% Cotton, 20% Polyester', '100% Merino Wool', 'brushed cotton-blend fleece', 'woven polyester').\n"
             "- description: concise 1-sentence garment & fabric summary.\n"
             "- title_confidence, brand_confidence, category_confidence, size_confidence, fabric_confidence: integers 0-100.\n"
             "- reasoning_notes: brief note on metadata cues.\n\n"

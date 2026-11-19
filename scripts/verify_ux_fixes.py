@@ -428,14 +428,33 @@ def _():
     assert DEFAULT_GEMINI_FALLBACK_MODEL == "gemini-3.8-flash"
     assert DEFAULT_GEMINI_LITE_MODEL == "gemini-3.5-flash-lite"
     assert GEMINI_MODEL == "gemini-3.5-flash-lite"
-    assert GEMINI_HTTP_TIMEOUT_MS == 6_000
+    assert GEMINI_HTTP_TIMEOUT_MS >= 10_000 and GEMINI_HTTP_TIMEOUT_MS == 12_000
     assert main_mod.INSPECT_ENDPOINT_TIMEOUT_SECONDS == 45.0
     autofill_js = (ROOT / "app" / "templates" / "partials" / "ai_autofill_script.html").read_text(
         encoding="utf-8"
     )
     assert "const CLIENT_INSPECT_TIMEOUT_MS = 50000;" in autofill_js
 
-    # Verify HttpOptions(timeout=6_000) is passed to genai.Client and ClientError(404) triggers discovery + retry
+    # Verify prompt hygiene: no brand/sub-range example leakage and explicit hoodie_sweatshirt vs knitwear_top guidance
+    prompt_low = ai_inspector._IMAGE_PROMPT.lower()
+    for leaked in (
+        "airism",
+        "autograph",
+        "goodmove",
+        "reiss",
+        "crew clothing",
+        "lyle & scott",
+        "hollister",
+        "castore",
+        "uniqlo",
+        "m&s",
+    ):
+        assert leaked not in prompt_low, f"Unexpected prompt example leakage: {leaked}"
+    assert "sub_range: leave empty" in prompt_low
+    assert "hoodie_sweatshirt" in prompt_low and "loopback" in prompt_low
+    assert "knitwear_top" in prompt_low and "visible knitted yarn" in prompt_low
+
+    # Verify HttpOptions(timeout=12_000) is passed to genai.Client and ClientError(404) triggers discovery + retry
     import google.genai as real_genai
     from google.genai.errors import ClientError
 
@@ -518,7 +537,48 @@ def _():
             assert res_spy.model_used == "gemini-3.5-flash-lite"
             assert len(captured_clients) == 1
             opts = captured_clients[0]["http_options"]
-            assert opts is not None and opts.timeout == 6_000
+            assert opts is not None and opts.timeout >= 10_000 and opts.timeout == 12_000
+
+            # Also check inspect_garment_url prompt has no static brand/sub-range example leakage
+            url_spy_prompts: list[str] = []
+
+            class _UrlPromptSpyClient:
+                def __init__(self):
+                    self.models = SimpleNamespace(generate_content=self._generate_content)
+
+                def _generate_content(self, *, model, contents, config):
+                    del model, config
+                    url_spy_prompts.extend(str(p) for p in contents if isinstance(p, str))
+                    return SimpleNamespace(
+                        text='{"title":"Navy Sweatshirt","brand":"Generic Brand","sub_range":"",'
+                        '"category":"hoodie_sweatshirt","estimated_size":"M",'
+                        '"fabric_composition":"100% Cotton loopback jersey","description":"Loopback sweatshirt.",'
+                        '"title_confidence":90,"brand_confidence":90,"category_confidence":95,'
+                        '"size_confidence":70,"fabric_confidence":85,"reasoning_notes":"OK"}'
+                    )
+
+            inspect_garment_url(
+                "https://example.com/product/navy-loopback-sweatshirt",
+                api_key="spy-key",
+                fetch_page=False,
+                client=_UrlPromptSpyClient(),
+            )
+            url_prompt_low = "\n".join(url_spy_prompts).lower()
+            for leaked in (
+                "airism",
+                "autograph",
+                "goodmove",
+                "reiss",
+                "crew clothing",
+                "lyle & scott",
+                "hollister",
+                "castore",
+                "uniqlo",
+                "m&s",
+            ):
+                assert leaked not in url_prompt_low, f"URL prompt leaked {leaked}"
+            assert "sub_range: leave empty" in url_prompt_low
+            assert "hoodie_sweatshirt" in url_prompt_low and "knitwear_top" in url_prompt_low
 
             real_genai.Client = orig_client_cls  # type: ignore[misc]
             healing_client = _SelfHealingSpyClient()
@@ -684,7 +744,7 @@ def _():
         main_mod.inspect_garment_image = orig_img_fn
         main_mod.inspect_garment_url = orig_url_fn
 
-    return "Gemini models/HttpOptions(6s/45s/50s), no-key fast fallback, FashionSigLIP timeout fallback & screenshot cleanup OK"
+    return "Gemini models/HttpOptions(12s/45s/50s), prompt hygiene, no-key fast fallback, FashionSigLIP timeout fallback & screenshot cleanup OK"
 
 
 # ------------------------------------------------------------------ Check 4
