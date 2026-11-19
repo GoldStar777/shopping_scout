@@ -502,8 +502,9 @@
     updateClearAllVisibility(form);
   }
 
-  async function inspectImageFile(form, dropzone, file) {
+  async function inspectImageFile(form, dropzone, file, options) {
     if (!file) return;
+    const bypassCache = Boolean(options && options.bypassCache);
     const statusEl = dropzone.querySelector("[data-dropzone-status]");
     if (statusEl) {
       statusEl.textContent = "Inspecting garment with AI… please wait";
@@ -519,6 +520,9 @@
     try {
       const fd = new FormData();
       fd.append("file", file, file.name || "garment.png");
+      if (bypassCache) {
+        fd.append("bypass_cache", "true");
+      }
       const resp = await fetch("/api/inspect/image", {
         method: "POST",
         body: fd,
@@ -545,8 +549,9 @@
     }
   }
 
-  async function inspectProductUrl(form, urlInput, btn) {
+  async function inspectProductUrl(form, urlInput, btn, options) {
     const rawUrl = (urlInput ? urlInput.value : "").trim();
+    const bypassCache = Boolean(options && options.bypassCache);
     if (!rawUrl) {
       setBanner(form, { error: "Enter a http/https product URL first to auto-fill." });
       return;
@@ -565,6 +570,9 @@
     try {
       const fd = new FormData();
       fd.append("url", rawUrl);
+      if (bypassCache) {
+        fd.append("bypass_cache", "true");
+      }
       const resp = await fetch("/api/inspect/url", {
         method: "POST",
         body: fd,
@@ -831,6 +839,8 @@
     if (inspectBtn) inspectBtn.classList.add("hidden");
     const urlInput = form.querySelector("[data-inspect-url-input]");
     if (urlInput) urlInput.value = "";
+    const urlBtn = form.querySelector("[data-inspect-url-btn]");
+    if (urlBtn) delete urlBtn.dataset.lastInspectedUrl;
     form.reset();
     const catSelect = form.querySelector('select[name="category"]');
     if (catSelect) catSelect.value = "";
@@ -994,7 +1004,7 @@
           setBanner(form, { error: "Drop or choose a photo first." });
           return;
         }
-        inspectImageFile(form, dropzone, f);
+        inspectImageFile(form, dropzone, f, { bypassCache: true });
       });
     }
   });
@@ -1004,7 +1014,10 @@
       const form = btn.closest("form");
       if (!form) return;
       const urlInput = form.querySelector("[data-inspect-url-input], input[name='url']");
-      inspectProductUrl(form, urlInput, btn);
+      const rawUrl = (urlInput ? urlInput.value : "").trim();
+      const isRerun = Boolean(rawUrl && btn.dataset.lastInspectedUrl === rawUrl);
+      if (rawUrl) btn.dataset.lastInspectedUrl = rawUrl;
+      inspectProductUrl(form, urlInput, btn, { bypassCache: isRerun });
     });
   });
 
@@ -1188,6 +1201,8 @@
       const inspectBtn = form.querySelector("[data-inspect-photo-btn]");
       if (inspectBtn) inspectBtn.classList.add("hidden");
       if (form.querySelector("[data-dropzone], [data-inspect-url-btn]")) {
+        const urlBtn = form.querySelector("[data-inspect-url-btn]");
+        if (urlBtn) delete urlBtn.dataset.lastInspectedUrl;
         form.reset();
         updateSizePreview(form);
       }

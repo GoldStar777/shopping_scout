@@ -871,6 +871,26 @@ def _normalize_enrichment_key(brand: str, title: str) -> tuple[str, str]:
     return b_norm, t_norm
 
 
+def _is_degraded_inspection_result(result: GarmentInspectionResult) -> bool:
+    """Return True if an inspection result came from an API error or local fallback."""
+    notes_low = (result.reasoning_notes or "").strip().lower()
+    if "gemini api error" in notes_low:
+        return True
+    if notes_low.startswith("gemini api error:") or notes_low.startswith("local fallback used"):
+        return True
+    return False
+
+
+def _is_cacheable_inspection_result(result: GarmentInspectionResult) -> bool:
+    """Only cache clean cloud Gemini results in image_inspection_cache."""
+    return result.source == "gemini" and not _is_degraded_inspection_result(result)
+
+
+def _url_cache_key(canonical: str) -> str:
+    """Compute a deterministic cache key for canonical product URLs."""
+    return f"url:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
+
+
 class InspectorCache:
     """Thread-safe persistent SQLite cache preventing duplicate Gemini API calls."""
 
@@ -884,6 +904,35 @@ class InspectorCache:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.execute("PRAGMA journal_mode=WAL")
         return conn
+
+    def _purge_degraded_image_rows(self, conn: sqlite3.Connection) -> int:
+        rows = conn.execute(
+            """
+            SELECT image_sha256, result_json
+            FROM image_inspection_cache
+            WHERE source != 'gemini'
+               OR LOWER(result_json) LIKE '%gemini api error%'
+               OR LOWER(result_json) LIKE '%local fallback used%'
+            """
+        ).fetchall()
+        bad_keys: list[tuple[str]] = []
+        for sha_key, raw_json in rows:
+            if not raw_json:
+                bad_keys.append((sha_key,))
+                continue
+            try:
+                res = GarmentInspectionResult.model_validate_json(raw_json)
+            except Exception:
+                bad_keys.append((sha_key,))
+                continue
+            if not _is_cacheable_inspection_result(res):
+                bad_keys.append((sha_key,))
+        if bad_keys:
+            conn.executemany(
+                "DELETE FROM image_inspection_cache WHERE image_sha256 = ?",
+                bad_keys,
+            )
+        return len(bad_keys)
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -937,6 +986,7 @@ class InspectorCache:
                     )
                     """
                 )
+                self._purge_degraded_image_rows(conn)
                 conn.commit()
             finally:
                 conn.close()
@@ -952,19 +1002,31 @@ class InspectorCache:
                     "SELECT result_json FROM image_inspection_cache WHERE image_sha256 = ?",
                     (key,),
                 ).fetchone()
+                if not row or not row[0]:
+                    return None
+                try:
+                    res = GarmentInspectionResult.model_validate_json(row[0])
+                except Exception:
+                    conn.execute(
+                        "DELETE FROM image_inspection_cache WHERE image_sha256 = ?",
+                        (key,),
+                    )
+                    conn.commit()
+                    return None
+                if not _is_cacheable_inspection_result(res):
+                    conn.execute(
+                        "DELETE FROM image_inspection_cache WHERE image_sha256 = ?",
+                        (key,),
+                    )
+                    conn.commit()
+                    return None
+                return res
             finally:
                 conn.close()
-        if not row or not row[0]:
-            return None
-        try:
-            res = GarmentInspectionResult.model_validate_json(row[0])
-            return res if res.source in ("gemini", "local_vlm") else None
-        except Exception:
-            return None
 
     def set_image_result(self, image_sha256: str, result: GarmentInspectionResult) -> None:
         key = (image_sha256 or "").strip().lower()
-        if not key or result.source not in ("gemini", "local_vlm"):
+        if not key or not _is_cacheable_inspection_result(result):
             return
         payload_json = result.model_copy(update={"cached": False}).model_dump_json()
         now = _utc_iso_now()
@@ -3557,6 +3619,7 @@ def inspect_garment_image(
     client: Any = None,
     auto_enrich: bool = True,
     use_cache: bool = True,
+    bypass_cache: bool = False,
     cache_path: Optional[Path] = None,
     use_local_vlm: bool = True,
     allow_vlm_download: bool = False,
@@ -3567,9 +3630,9 @@ def inspect_garment_image(
     if not image_bytes:
         raise ValueError("Empty image upload")
 
-    # Tier 1: Persistent SQLite SHA-256 Cache (0ms)
+    # Tier 1: Persistent SQLite SHA-256 Cache (0ms) — clean cloud Gemini results only
     image_sha256 = hashlib.sha256(image_bytes).hexdigest()
-    if use_cache:
+    if use_cache and not bypass_cache:
         cached_hit = InspectorCache(cache_path).get_image_result(image_sha256)
         if cached_hit is not None:
             res_cached = cached_hit.model_copy(update={"cached": True})
@@ -3632,7 +3695,7 @@ def inspect_garment_image(
                 cache_path=cache_path,
             )
 
-            if use_cache:
+            if use_cache and _is_cacheable_inspection_result(final_res):
                 InspectorCache(cache_path).set_image_result(image_sha256, final_res)
 
             return final_res
@@ -3673,8 +3736,6 @@ def inspect_garment_image(
                 use_cache=use_cache,
                 cache_path=cache_path,
             )
-            if use_cache:
-                InspectorCache(cache_path).set_image_result(image_sha256, vlm_res)
             return vlm_res
 
     # Tier 4: Graceful Local Marqo-FashionSigLIP + Filename/Colour Heuristics
@@ -3703,6 +3764,7 @@ def inspect_garment_url(
     timeout: float = 5.0,
     client: Any = None,
     use_cache: bool = True,
+    bypass_cache: bool = False,
     cache_path: Optional[Path] = None,
 ) -> GarmentInspectionResult:
     """Inspect a product URL via public metadata + Gemini Flash (with self-healing discovery), falling back offline."""
@@ -3715,6 +3777,17 @@ def inspect_garment_url(
     canon = canonical_url(raw_url)
     if is_blocked_domain(canon, cfg.blocked_domains):
         raise SourceBlocked(f"{domain_of(canon)} is in blocked_domains")
+
+    cache_key = _url_cache_key(canon)
+    if use_cache and not bypass_cache:
+        cached_hit = InspectorCache(cache_path).get_image_result(cache_key)
+        if cached_hit is not None:
+            res_cached = cached_hit.model_copy(update={"cached": True})
+            return _attach_size_guide_if_present(
+                res_cached,
+                use_cache=use_cache,
+                cache_path=cache_path,
+            )
 
     resolved_scraped = scraped
     if resolved_scraped is None and fetch_page:
@@ -3769,11 +3842,14 @@ def inspect_garment_url(
                 image_url=resolved_scraped.image_url if resolved_scraped else None,
                 model_used=used_model,
             )
-            return _attach_size_guide_if_present(
+            res = _attach_size_guide_if_present(
                 res,
                 use_cache=use_cache,
                 cache_path=cache_path,
             )
+            if use_cache and _is_cacheable_inspection_result(res):
+                InspectorCache(cache_path).set_image_result(cache_key, res)
+            return res
         except Exception as exc:
             if _is_rate_limit_error(exc):
                 record_gemini_cooldown()

@@ -1044,22 +1044,38 @@ def get_visual_dupes(
     )
 
 
+def _is_truthy_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
 # ---------------------------------------------------------------------------
 # AI Garment Inspector Endpoints (Stage 2)
 # ---------------------------------------------------------------------------
 @app.post("/api/inspect/image")
 async def api_inspect_image(
+    request: Request,
     file: UploadFile = File(...),
+    bypass_cache: bool = Form(False),
 ):
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Empty image upload")
+    effective_bypass = bool(bypass_cache) or _is_truthy_flag(
+        request.query_params.get("bypass_cache")
+    )
     try:
         result = await asyncio.wait_for(
             asyncio.to_thread(
                 inspect_garment_image,
                 raw,
                 file.filename or "",
+                bypass_cache=effective_bypass,
             ),
             timeout=INSPECT_ENDPOINT_TIMEOUT_SECONDS,
         )
@@ -1090,15 +1106,25 @@ async def api_inspect_image(
 async def api_inspect_url(
     request: Request,
     url: Optional[str] = Form(None),
+    bypass_cache: bool = Form(False),
 ):
     raw_url = (url or "").strip()
-    if not raw_url and "application/json" in request.headers.get("content-type", "").lower():
+    effective_bypass = bool(bypass_cache) or _is_truthy_flag(
+        request.query_params.get("bypass_cache")
+    )
+    if "application/json" in request.headers.get("content-type", "").lower():
         try:
             body = await request.json()
             if isinstance(body, dict):
-                raw_url = str(body.get("url") or "").strip()
+                if not raw_url:
+                    raw_url = str(body.get("url") or "").strip()
+                if "bypass_cache" in body:
+                    effective_bypass = effective_bypass or _is_truthy_flag(
+                        body.get("bypass_cache")
+                    )
         except Exception:
-            raw_url = ""
+            if not raw_url:
+                raw_url = ""
 
     parsed = urlparse(raw_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -1133,6 +1159,7 @@ async def api_inspect_url(
             sources_cfg=cfg.sources,
             scraped=scraped,
             fetch_page=False,
+            bypass_cache=effective_bypass,
         )
 
     try:

@@ -2058,7 +2058,8 @@ def _():
             assert direct_vlm.estimated_size == "M"
             assert len(vlm_calls) == 1
 
-            # During active 429 cooldown, inspect_garment_image skips Tier 2 and runs Tier 3 MLX VLM, then caches in Tier 1!
+            # During active 429 cooldown, inspect_garment_image skips Tier 2 and runs Tier 3 MLX VLM,
+            # WITHOUT locking the local_vlm fallback result into image_inspection_cache.
             tier3_res = inspect_garment_image(
                 vlm_img,
                 "IMG_4411.png",
@@ -2074,17 +2075,30 @@ def _():
             assert 'Lyle & Scott Size M → Chest 96–101cm / 38–40"' in tier3_res.size_guide.display_summary
             assert len(vlm_calls) == 2
 
-            # Repeat upload of Tier-3 VLM image now hits Tier-1 SQLite cache (0 VLM & 0 Gemini calls!)
-            tier1_from_vlm = inspect_garment_image(
+            import hashlib
+
+            vlm_sha = hashlib.sha256(vlm_img).hexdigest()
+            c_vlm = sqlite3.connect(inspector_cache_db)
+            try:
+                vlm_cached_cnt = c_vlm.execute(
+                    "SELECT COUNT(*) FROM image_inspection_cache WHERE image_sha256 = ?",
+                    (vlm_sha,),
+                ).fetchone()[0]
+            finally:
+                c_vlm.close()
+            assert vlm_cached_cnt == 0, "Tier-3 local_vlm fallback must NOT be written to image_inspection_cache"
+
+            # Repeat upload while still in cooldown does NOT hit Tier-1 cache; runs local VLM again
+            tier3_repeat = inspect_garment_image(
                 vlm_img,
                 "IMG_4411_copy.png",
                 api_key="fake-key",
                 client=skipped_spy,
                 use_local_vlm=True,
             )
-            assert tier1_from_vlm.cached is True
-            assert tier1_from_vlm.engine_badge == "⚡ Cached"
-            assert len(vlm_calls) == 2
+            assert tier3_repeat.cached is False
+            assert tier3_repeat.source == "local_vlm"
+            assert len(vlm_calls) == 3
 
             # Fast failover to Tier-3 local VLM when cached: skip 2nd slow Gemini retry on ReadTimeout / 503 / 429
             class _SingleFailSpy:
@@ -2544,6 +2558,534 @@ def _():
             os.environ.pop("GEMINI_API_KEY", None)
 
     return "3-Tier Hybrid AI (Cache, Pure Gemini+Cooldown, Mocked MLX VLM, Free Web Lookup & Brand Size Guides) OK"
+
+
+# ------------------------------------------------------------------ Check 10
+@check("Clean-Gemini-only cache (no fallback/API-error caching, legacy purge) & bypass_cache Re-run support")
+def _():
+    import hashlib
+    import types as py_types
+    import google.genai as real_genai
+    from google.genai.errors import ServerError
+
+    orig_client_cls = real_genai.Client
+    orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
+    orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
+    orig_vlm_cached_fn = ai_inspector._is_local_vlm_cached
+    orig_ingest_url_fn = main_mod.ingest_single_product_url
+    orig_sys_mlx = sys.modules.get("mlx_vlm", ...)
+    orig_sys_mlx_prompt = sys.modules.get("mlx_vlm.prompt_utils", ...)
+    orig_sys_mlx_utils = sys.modules.get("mlx_vlm.utils", ...)
+    prev_model_env = os.environ.pop("GEMINI_MODEL", None)
+    prev_key = os.environ.pop("GEMINI_API_KEY", None)
+
+    class _Failing503Client:
+        def __init__(self):
+            self.calls: list[str] = []
+            self.models = SimpleNamespace(generate_content=self._generate_content)
+
+        def _generate_content(self, *, model, contents, config):
+            del contents, config
+            self.calls.append(model)
+            raise ServerError(
+                503,
+                {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Backend unavailable"}},
+            )
+
+        def close(self):
+            return None
+
+    class _VersionedGeminiSpy:
+        version_seq: list[str] = []
+        calls: list[dict] = []
+
+        def __init__(self, *, api_key=None, http_options=None, **kwargs):
+            del api_key, http_options, kwargs
+            self.models = SimpleNamespace(generate_content=self._generate_content)
+
+        def _generate_content(self, *, model, contents, config):
+            del contents, config
+            idx = len(type(self).calls)
+            label = (
+                type(self).version_seq[idx]
+                if idx < len(type(self).version_seq)
+                else f"V{idx + 1}"
+            )
+            type(self).calls.append({"model": model, "label": label})
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "title": f"{label} Merino Quarter-Zip",
+                        "brand": "Reiss",
+                        "sub_range": None,
+                        "category": "knitwear_top",
+                        "estimated_size": "M",
+                        "fabric_composition": "100% Merino Wool",
+                        "fabric_summary": "100% Extra-fine Merino Wool",
+                        "description": f"{label} fine merino knit.",
+                        "title_confidence": 92,
+                        "brand_confidence": 90,
+                        "category_confidence": 94,
+                        "size_confidence": 85,
+                        "fabric_confidence": 90,
+                        "reasoning_notes": f"Clean cloud inspection {label}.",
+                    }
+                )
+            )
+
+        def close(self):
+            return None
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cache_db = td_path / "inspector_cache.sqlite"
+            ai_inspector.GEMINI_MODEL_CACHE_PATH = td_path / ".gemini_model_cache.json"
+            ai_inspector.INSPECTOR_CACHE_PATH = cache_db
+            ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            ai_inspector._is_local_vlm_cached = lambda *a, **kw: False  # type: ignore[assignment]
+            reset_gemini_cooldown()
+            reset_local_vlm_cache()
+            reset_gemini_model_cache(clear_disk=True)
+            reset_inspector_cache()
+
+            img_err_fb = _png_bytes((20, 35, 65), (210, 210, 210))
+            img_err_vlm = _png_bytes((55, 25, 35), (220, 200, 140))
+            img_err_note = _png_bytes((35, 60, 45), (225, 225, 225))
+            img_refresh = _png_bytes((15, 25, 45), (200, 175, 70))
+
+            # (a1) Gemini API error -> local_fallback must NOT write to image_inspection_cache
+            failing_client = _Failing503Client()
+            res_fb_err = inspect_garment_image(
+                img_err_fb,
+                "Screenshot 2026-11-19 at 16.00.00.png",
+                api_key="fake-key",
+                client=failing_client,
+                use_cache=True,
+                use_local_vlm=False,
+            )
+            assert res_fb_err.source == "local_fallback"
+            assert "Gemini API error" in res_fb_err.reasoning_notes
+
+            # (a2) Gemini API error -> mocked local_vlm must NOT write to image_inspection_cache
+            fake_mlx_vlm = py_types.ModuleType("mlx_vlm")
+            fake_mlx_prompt = py_types.ModuleType("mlx_vlm.prompt_utils")
+            fake_mlx_utils = py_types.ModuleType("mlx_vlm.utils")
+            fake_mlx_vlm.load = lambda repo_id, **kw: (SimpleNamespace(repo=repo_id), SimpleNamespace(tok="proc"))  # type: ignore[attr-defined]
+            fake_mlx_utils.load_config = lambda repo_id, **kw: {"model_type": "qwen2_5_vl"}  # type: ignore[attr-defined]
+            fake_mlx_prompt.apply_chat_template = (  # type: ignore[attr-defined]
+                lambda processor, config, prompt, num_images=1, **kw: prompt
+            )
+            fake_mlx_vlm.generate = lambda *a, **kw: SimpleNamespace(  # type: ignore[attr-defined]
+                text=json.dumps(
+                    {
+                        "title": "Local VLM Fallback Jumper",
+                        "brand": "Generic",
+                        "sub_range": None,
+                        "category": "knitwear_top",
+                        "estimated_size": "",
+                        "fabric_composition": "100% Cotton",
+                        "fabric_summary": "100% Cotton knit",
+                        "description": "Fallback local VLM result.",
+                        "title_confidence": 75,
+                        "brand_confidence": 40,
+                        "category_confidence": 80,
+                        "size_confidence": 0,
+                        "fabric_confidence": 65,
+                        "reasoning_notes": "Local VLM guess.",
+                    }
+                )
+            )
+            sys.modules["mlx_vlm"] = fake_mlx_vlm
+            sys.modules["mlx_vlm.prompt_utils"] = fake_mlx_prompt
+            sys.modules["mlx_vlm.utils"] = fake_mlx_utils
+            ai_inspector._is_local_vlm_cached = lambda *a, **kw: True  # type: ignore[assignment]
+            reset_local_vlm_cache()
+
+            res_vlm_err = inspect_garment_image(
+                img_err_vlm,
+                "photo_vlm.png",
+                api_key="fake-key",
+                client=_Failing503Client(),
+                use_cache=True,
+                use_local_vlm=True,
+            )
+            assert res_vlm_err.source == "local_vlm"
+            assert "Gemini API error" in res_vlm_err.reasoning_notes
+
+            ai_inspector._is_local_vlm_cached = lambda *a, **kw: False  # type: ignore[assignment]
+            reset_local_vlm_cache()
+
+            # (a3) Gemini payload containing "Gemini API error" in reasoning_notes is also never cached
+            class _ErrorNoteGeminiClient:
+                def __init__(self):
+                    self.models = SimpleNamespace(generate_content=self._generate_content)
+
+                def _generate_content(self, *, model, contents, config):
+                    del model, contents, config
+                    return SimpleNamespace(
+                        text=json.dumps(
+                            {
+                                "title": "Degraded Note Item",
+                                "brand": "",
+                                "sub_range": None,
+                                "category": "knitwear_top",
+                                "estimated_size": "",
+                                "fabric_composition": "Cotton",
+                                "description": "Degraded response.",
+                                "title_confidence": 50,
+                                "brand_confidence": 0,
+                                "category_confidence": 50,
+                                "size_confidence": 0,
+                                "fabric_confidence": 40,
+                                "reasoning_notes": "Gemini API error: partial upstream response.",
+                            }
+                        )
+                    )
+
+            res_note_err = inspect_garment_image(
+                img_err_note,
+                "photo_note.png",
+                api_key="fake-key",
+                client=_ErrorNoteGeminiClient(),
+                use_cache=True,
+                use_local_vlm=False,
+            )
+            assert res_note_err.source == "gemini"
+            assert "Gemini API error" in res_note_err.reasoning_notes
+
+            # (a4) URL fallback after Gemini API error must NOT write to image_inspection_cache
+            err_url = "https://www.crewclothing.co.uk/p/error-test-jumper"
+            res_url_err = inspect_garment_url(
+                err_url,
+                api_key="fake-key",
+                fetch_page=False,
+                client=_Failing503Client(),
+                use_cache=True,
+            )
+            assert res_url_err.source == "local_fallback"
+            assert "Gemini API error" in res_url_err.reasoning_notes
+
+            c_check = sqlite3.connect(cache_db)
+            try:
+                total_err_rows = c_check.execute("SELECT COUNT(*) FROM image_inspection_cache").fetchone()[0]
+            finally:
+                c_check.close()
+            assert total_err_rows == 0, f"Expected 0 cached rows after degraded/error calls, got {total_err_rows}"
+
+            # (a5) Legacy degraded rows are ignored and purged on both get_image_result & InspectorCache init
+            cache = InspectorCache(cache_db)
+            legacy_err_sha = hashlib.sha256(img_refresh).hexdigest()
+            legacy_fb_sha = "deadbeef" * 8
+            legacy_vlm_sha = "cafebabe" * 8
+            poisoned_rows = [
+                (
+                    legacy_err_sha,
+                    ai_inspector.GarmentInspectionResult(
+                        title="Poisoned Error Guess",
+                        category="knitwear_top",
+                        reasoning_notes="Gemini API error: 429 RESOURCE_EXHAUSTED",
+                        source="local_fallback",
+                    ).model_dump_json(),
+                    "local_fallback",
+                    None,
+                ),
+                (
+                    legacy_fb_sha,
+                    ai_inspector.GarmentInspectionResult(
+                        title="Poisoned Local Fallback Guess",
+                        category="knitwear_top",
+                        reasoning_notes="Local fallback used (timeout).",
+                        source="gemini",
+                    ).model_dump_json(),
+                    "gemini",
+                    "gemini-3.5-flash-lite",
+                ),
+                (
+                    legacy_vlm_sha,
+                    ai_inspector.GarmentInspectionResult(
+                        title="Poisoned Local VLM Guess",
+                        category="knitwear_top",
+                        reasoning_notes="Analyzed locally.",
+                        source="local_vlm",
+                    ).model_dump_json(),
+                    "local_vlm",
+                    DEFAULT_LOCAL_VLM_MODEL,
+                ),
+            ]
+            c_ins = sqlite3.connect(cache_db)
+            try:
+                for k, js, src, mdl in poisoned_rows:
+                    c_ins.execute(
+                        "INSERT INTO image_inspection_cache (image_sha256, result_json, source, model_used, updated_at) "
+                        "VALUES (?, ?, ?, ?, '2026-11-19T00:00:00Z')",
+                        (k, js, src, mdl),
+                    )
+                c_ins.commit()
+            finally:
+                c_ins.close()
+
+            # Existing cache instance ignores and deletes each poisoned entry on get_image_result
+            for k, _, _, _ in poisoned_rows:
+                assert cache.get_image_result(k) is None
+
+            c_after_get = sqlite3.connect(cache_db)
+            try:
+                assert c_after_get.execute("SELECT COUNT(*) FROM image_inspection_cache").fetchone()[0] == 0
+                for k, js, src, mdl in poisoned_rows:
+                    c_after_get.execute(
+                        "INSERT INTO image_inspection_cache (image_sha256, result_json, source, model_used, updated_at) "
+                        "VALUES (?, ?, ?, ?, '2026-11-19T00:00:00Z')",
+                        (k, js, src, mdl),
+                    )
+                c_after_get.commit()
+            finally:
+                c_after_get.close()
+
+            # New InspectorCache instance purges all legacy poisoned entries during _init_schema
+            InspectorCache(cache_db)
+            c_after_init = sqlite3.connect(cache_db)
+            try:
+                assert c_after_init.execute("SELECT COUNT(*) FROM image_inspection_cache").fetchone()[0] == 0
+                # Re-insert poisoned row for img_refresh right before inspect_garment_image
+                c_after_init.execute(
+                    "INSERT INTO image_inspection_cache (image_sha256, result_json, source, model_used, updated_at) "
+                    "VALUES (?, ?, ?, ?, '2026-11-19T00:00:00Z')",
+                    (poisoned_rows[0][0], poisoned_rows[0][1], poisoned_rows[0][2], poisoned_rows[0][3]),
+                )
+                c_after_init.commit()
+            finally:
+                c_after_init.close()
+
+            # (b1) Direct inspect_garment_image: poisoned legacy ignored -> V1 cached -> bypass_cache=True refreshes to V2
+            _VersionedGeminiSpy.calls.clear()
+            _VersionedGeminiSpy.version_seq = ["V1", "V2"]
+            vspy = _VersionedGeminiSpy()
+
+            r_img_v1 = inspect_garment_image(
+                img_refresh,
+                "half_zip.png",
+                api_key="fake-key",
+                client=vspy,
+                use_local_vlm=False,
+            )
+            assert r_img_v1.cached is False
+            assert r_img_v1.title == "V1 Merino Quarter-Zip"
+            assert len(_VersionedGeminiSpy.calls) == 1
+
+            r_img_cached = inspect_garment_image(
+                img_refresh,
+                "half_zip.png",
+                api_key="fake-key",
+                client=vspy,
+                use_local_vlm=False,
+            )
+            assert r_img_cached.cached is True
+            assert r_img_cached.title == "V1 Merino Quarter-Zip"
+            assert len(_VersionedGeminiSpy.calls) == 1
+
+            r_img_bypass = inspect_garment_image(
+                img_refresh,
+                "half_zip.png",
+                api_key="fake-key",
+                client=vspy,
+                use_local_vlm=False,
+                bypass_cache=True,
+            )
+            assert r_img_bypass.cached is False
+            assert r_img_bypass.title == "V2 Merino Quarter-Zip"
+            assert len(_VersionedGeminiSpy.calls) == 2
+
+            r_img_refreshed_hit = inspect_garment_image(
+                img_refresh,
+                "half_zip.png",
+                api_key="fake-key",
+                client=vspy,
+                use_local_vlm=False,
+            )
+            assert r_img_refreshed_hit.cached is True
+            assert r_img_refreshed_hit.title == "V2 Merino Quarter-Zip"
+            assert len(_VersionedGeminiSpy.calls) == 2
+
+            # (b2) Direct inspect_garment_url: clean cache -> bypass_cache=True refreshes -> cache updated
+            _VersionedGeminiSpy.calls.clear()
+            _VersionedGeminiSpy.version_seq = ["URL_V1", "URL_V2"]
+            url_vspy = _VersionedGeminiSpy()
+            clean_url = "https://www.reiss.com/style/su123456/merino-quarter-zip"
+
+            r_url_v1 = inspect_garment_url(
+                clean_url,
+                api_key="fake-key",
+                fetch_page=False,
+                client=url_vspy,
+            )
+            assert r_url_v1.cached is False
+            assert r_url_v1.title == "URL_V1 Merino Quarter-Zip"
+            assert len(_VersionedGeminiSpy.calls) == 1
+
+            r_url_hit = inspect_garment_url(
+                clean_url,
+                api_key="fake-key",
+                fetch_page=False,
+                client=url_vspy,
+            )
+            assert r_url_hit.cached is True
+            assert r_url_hit.title == "URL_V1 Merino Quarter-Zip"
+            assert len(_VersionedGeminiSpy.calls) == 1
+
+            r_url_bypass = inspect_garment_url(
+                clean_url,
+                api_key="fake-key",
+                fetch_page=False,
+                client=url_vspy,
+                bypass_cache=True,
+            )
+            assert r_url_bypass.cached is False
+            assert r_url_bypass.title == "URL_V2 Merino Quarter-Zip"
+            assert len(_VersionedGeminiSpy.calls) == 2
+
+            r_url_refreshed_hit = inspect_garment_url(
+                clean_url,
+                api_key="fake-key",
+                fetch_page=False,
+                client=url_vspy,
+            )
+            assert r_url_refreshed_hit.cached is True
+            assert r_url_refreshed_hit.title == "URL_V2 Merino Quarter-Zip"
+            assert len(_VersionedGeminiSpy.calls) == 2
+
+            # (b3) FastAPI endpoints POST /api/inspect/image & POST /api/inspect/url with bypass_cache
+            ws_paths = _copy_workspace_to_temp(td_path / "ws")
+            os.environ["GEMINI_API_KEY"] = "fake-key"
+            reset_inspector_cache()
+            reset_gemini_cooldown()
+            _VersionedGeminiSpy.calls.clear()
+            _VersionedGeminiSpy.version_seq = [
+                "API_IMG_V1",
+                "API_IMG_V2",
+                "API_URL_V1",
+                "API_URL_V2",
+                "API_URL_V3",
+            ]
+            real_genai.Client = _VersionedGeminiSpy  # type: ignore[misc]
+
+            async def _mock_ingest_url(*args, **kwargs):
+                del args, kwargs
+                return None
+
+            main_mod.ingest_single_product_url = _mock_ingest_url  # type: ignore[assignment]
+            with _ScopedAppWorkspace(ws_paths):
+                with TestClient(app) as client:
+                    api_img_bytes = _png_bytes((24, 42, 74), (225, 220, 210))
+                    ri1 = client.post(
+                        "/api/inspect/image",
+                        files={"file": ("knit.png", api_img_bytes, "image/png")},
+                    )
+                    assert ri1.status_code == 200, ri1.text
+                    assert ri1.json()["cached"] is False
+                    assert ri1.json()["title"] == "API_IMG_V1 Merino Quarter-Zip"
+
+                    ri2 = client.post(
+                        "/api/inspect/image",
+                        files={"file": ("knit.png", api_img_bytes, "image/png")},
+                    )
+                    assert ri2.status_code == 200
+                    assert ri2.json()["cached"] is True
+                    assert ri2.json()["title"] == "API_IMG_V1 Merino Quarter-Zip"
+                    assert len(_VersionedGeminiSpy.calls) == 1
+
+                    ri_bypass = client.post(
+                        "/api/inspect/image",
+                        data={"bypass_cache": "true"},
+                        files={"file": ("knit.png", api_img_bytes, "image/png")},
+                    )
+                    assert ri_bypass.status_code == 200, ri_bypass.text
+                    assert ri_bypass.json()["cached"] is False
+                    assert ri_bypass.json()["title"] == "API_IMG_V2 Merino Quarter-Zip"
+                    assert len(_VersionedGeminiSpy.calls) == 2
+
+                    ri3 = client.post(
+                        "/api/inspect/image",
+                        files={"file": ("knit.png", api_img_bytes, "image/png")},
+                    )
+                    assert ri3.status_code == 200
+                    assert ri3.json()["cached"] is True
+                    assert ri3.json()["title"] == "API_IMG_V2 Merino Quarter-Zip"
+                    assert len(_VersionedGeminiSpy.calls) == 2
+
+                    api_url = "https://www.reiss.com/style/su999999/cashmere-knit"
+                    ru1 = client.post("/api/inspect/url", data={"url": api_url})
+                    assert ru1.status_code == 200, ru1.text
+                    assert ru1.json()["cached"] is False
+                    assert ru1.json()["title"] == "API_URL_V1 Merino Quarter-Zip"
+
+                    ru2 = client.post("/api/inspect/url", data={"url": api_url})
+                    assert ru2.status_code == 200
+                    assert ru2.json()["cached"] is True
+                    assert ru2.json()["title"] == "API_URL_V1 Merino Quarter-Zip"
+                    assert len(_VersionedGeminiSpy.calls) == 3
+
+                    ru_bypass_form = client.post(
+                        "/api/inspect/url",
+                        data={"url": api_url, "bypass_cache": "true"},
+                    )
+                    assert ru_bypass_form.status_code == 200, ru_bypass_form.text
+                    assert ru_bypass_form.json()["cached"] is False
+                    assert ru_bypass_form.json()["title"] == "API_URL_V2 Merino Quarter-Zip"
+                    assert len(_VersionedGeminiSpy.calls) == 4
+
+                    ru_bypass_json = client.post(
+                        "/api/inspect/url",
+                        json={"url": api_url, "bypass_cache": True},
+                    )
+                    assert ru_bypass_json.status_code == 200, ru_bypass_json.text
+                    assert ru_bypass_json.json()["cached"] is False
+                    assert ru_bypass_json.json()["title"] == "API_URL_V3 Merino Quarter-Zip"
+                    assert len(_VersionedGeminiSpy.calls) == 5
+
+                    ru3 = client.post("/api/inspect/url", data={"url": api_url})
+                    assert ru3.status_code == 200
+                    assert ru3.json()["cached"] is True
+                    assert ru3.json()["title"] == "API_URL_V3 Merino Quarter-Zip"
+                    assert len(_VersionedGeminiSpy.calls) == 5
+
+            # (b4) Frontend Re-run wiring sends bypass_cache=true
+            autofill_js = (
+                ROOT / "app" / "templates" / "partials" / "ai_autofill_script.html"
+            ).read_text(encoding="utf-8")
+            assert 'fd.append("bypass_cache", "true")' in autofill_js
+            assert "inspectImageFile(form, dropzone, f, { bypassCache: true })" in autofill_js
+            assert "inspectProductUrl(form, urlInput, btn, { bypassCache: isRerun })" in autofill_js
+    finally:
+        reset_gemini_cooldown()
+        reset_local_vlm_cache()
+        reset_gemini_model_cache(clear_disk=True)
+        ai_inspector._is_local_vlm_cached = orig_vlm_cached_fn  # type: ignore[assignment]
+        main_mod.ingest_single_product_url = orig_ingest_url_fn  # type: ignore[assignment]
+        for mod_name, orig_mod in (
+            ("mlx_vlm", orig_sys_mlx),
+            ("mlx_vlm.prompt_utils", orig_sys_mlx_prompt),
+            ("mlx_vlm.utils", orig_sys_mlx_utils),
+        ):
+            if orig_mod is ...:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = orig_mod
+        ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
+        ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
+        real_genai.Client = orig_client_cls  # type: ignore[misc]
+        if prev_model_env is not None:
+            os.environ["GEMINI_MODEL"] = prev_model_env
+        else:
+            os.environ.pop("GEMINI_MODEL", None)
+        if prev_key is not None:
+            os.environ["GEMINI_API_KEY"] = prev_key
+        else:
+            os.environ.pop("GEMINI_API_KEY", None)
+
+    return "Clean-Gemini-only cache (no degraded/error caching, legacy purge) & bypass_cache Re-run support OK"
 
 
 if __name__ == "__main__":
