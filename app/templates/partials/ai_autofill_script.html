@@ -99,14 +99,79 @@
     return "Custom size: " + raw;
   }
 
-  function updateSizePreview(form) {
+  function setSizePreviewResolved(form, previewEl, displayText) {
+    if (!previewEl) return;
+    if (form) {
+      if (form._sizeGuideTimer) {
+        window.clearTimeout(form._sizeGuideTimer);
+        form._sizeGuideTimer = null;
+      }
+      form._sizeGuideSeq = (form._sizeGuideSeq || 0) + 1;
+    }
+    previewEl.textContent = displayText;
+    previewEl.classList.remove("text-slate-500");
+    previewEl.classList.add("text-indigo-700", "font-medium");
+  }
+
+  function updateSizePreview(form, opts) {
     if (!form) return;
     const previewEl = form.querySelector("[data-size-preview]");
     const sizeInput = form.querySelector('input[name="size_label"], input[name="size_hint"]');
     if (!previewEl || !sizeInput) return;
+    const brandInput = form.querySelector('input[name="brand"]');
     const catSelect = form.querySelector('select[name="category"]');
-    const interpreted = interpretSizeLabel(sizeInput.value, catSelect ? catSelect.value : "");
+
+    if (form._sizeGuideTimer) {
+      window.clearTimeout(form._sizeGuideTimer);
+      form._sizeGuideTimer = null;
+    }
+    const reqSeq = (form._sizeGuideSeq = (form._sizeGuideSeq || 0) + 1);
+
+    const sizeVal = (sizeInput.value || "").trim();
+    const brandVal = brandInput ? brandInput.value.trim() : "";
+    const catVal = catSelect ? catSelect.value : "";
+
+    if (!sizeVal) {
+      previewEl.textContent = "";
+      previewEl.classList.remove("text-indigo-700", "font-medium");
+      previewEl.classList.add("text-slate-500");
+      return;
+    }
+
+    const interpreted = interpretSizeLabel(sizeVal, catVal);
     previewEl.textContent = interpreted ? "Interpreted as: " + interpreted : "";
+    previewEl.classList.remove("text-indigo-700", "font-medium");
+    previewEl.classList.add("text-slate-500");
+
+    if (opts && opts.skipRemote) return;
+
+    const hasTrouserSyntax = /(?:\bW\s*\d{2}|\b\d{2}(?:\.5)?\s*(?:[xX/]|W|R|S|L)\b)/i.test(sizeVal);
+    if (!brandVal && !hasTrouserSyntax) return;
+
+    const allowRemote = Boolean(opts && opts.allowRemote);
+    form._sizeGuideTimer = window.setTimeout(async function () {
+      form._sizeGuideTimer = null;
+      try {
+        const params = new URLSearchParams();
+        params.set("brand", brandVal);
+        params.set("category", catVal);
+        params.set("size_label", sizeVal);
+        params.set("allow_remote", allowRemote ? "true" : "false");
+        const resp = await fetch("/api/size-guide?" + params.toString());
+        if (!resp.ok) return;
+        const payload = await resp.json().catch(function () {
+          return null;
+        });
+        if (form._sizeGuideSeq !== reqSeq) return;
+        if (payload && payload.resolved && payload.display) {
+          previewEl.textContent = payload.display;
+          previewEl.classList.remove("text-slate-500");
+          previewEl.classList.add("text-indigo-700", "font-medium");
+        }
+      } catch (_err) {
+        // Keep plain-English interpretation on network errors
+      }
+    }, 180);
   }
 
   function setFormInspecting(form, isLoading) {
@@ -273,8 +338,10 @@
         ? "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white"
         : "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-200";
       if (isGemini) {
-        const baseModel = options.modelUsed ? "Gemini · " + options.modelUsed : "Gemini Flash";
-        sourceBadge.textContent = options.grounded ? baseModel + " · Grounded" : baseModel;
+        let label = options.modelUsed ? "Gemini · " + options.modelUsed : "Gemini Flash";
+        if (options.grounded) label += " · Grounded";
+        if (options.cached) label += " · Cached";
+        sourceBadge.textContent = label;
       } else {
         sourceBadge.textContent = "Offline Fallback";
       }
@@ -366,7 +433,12 @@
     }
     applyConfidenceBadge(form.querySelector('[data-conf-badge="fabric"]'), data.fabric_confidence);
 
-    updateSizePreview(form);
+    const previewEl = form.querySelector("[data-size-preview]");
+    if (data.size_guide && data.size_guide.display_summary && previewEl) {
+      setSizePreviewResolved(form, previewEl, data.size_guide.display_summary);
+    } else {
+      updateSizePreview(form, { allowRemote: false });
+    }
 
     const descNote = data.description && (!data.reasoning_notes || !data.reasoning_notes.includes(data.description))
       ? (data.reasoning_notes ? data.reasoning_notes + " (" + data.description + ")" : data.description)
@@ -376,6 +448,7 @@
       source: data.source,
       modelUsed: data.model_used || null,
       grounded: Boolean(data.grounded),
+      cached: Boolean(data.cached),
       matchedUrl: data.matched_url || null,
       notes: descNote,
       imageUrl: data.image_url || null,
@@ -491,6 +564,7 @@
     const brandInput = form.querySelector('input[name="brand"]');
     const titleInput = form.querySelector('input[name="name"], input[name="title"]');
     const catSelect = form.querySelector('select[name="category"]');
+    const sizeInput = form.querySelector('input[name="size_label"], input[name="size_hint"]');
     const fileInput = form.querySelector('input[type="file"]');
 
     const brandVal = brandInput ? brandInput.value.trim() : "";
@@ -514,6 +588,7 @@
       fd.append("brand", brandVal);
       fd.append("title", titleVal);
       if (catSelect && catSelect.value) fd.append("category", catSelect.value);
+      if (sizeInput && sizeInput.value.trim()) fd.append("size_label", sizeInput.value.trim());
       if (fileInput && fileInput.files && fileInput.files[0]) {
         fd.append("file", fileInput.files[0], fileInput.files[0].name || "garment.png");
       }
@@ -550,6 +625,7 @@
     const brandInput = form.querySelector('input[name="brand"]');
     const titleInput = form.querySelector('input[name="name"]');
     const catSelect = form.querySelector('select[name="category"]');
+    const sizeInput = form.querySelector('input[name="size_label"]');
     const fileInput = form.querySelector('input[type="file"]');
     const statusEl = form.querySelector("[data-edit-enrich-status]");
 
@@ -581,6 +657,7 @@
       fd.append("brand", brandVal);
       fd.append("title", titleVal);
       if (catSelect && catSelect.value) fd.append("category", catSelect.value);
+      if (sizeInput && sizeInput.value.trim()) fd.append("size_label", sizeInput.value.trim());
       if (itemId) fd.append("item_id", itemId);
       if (fileInput && fileInput.files && fileInput.files[0]) {
         fd.append("file", fileInput.files[0], fileInput.files[0].name || "garment.png");
@@ -643,11 +720,18 @@
         if (hasOption) catSelect.value = payload.category;
       }
 
+      const editSizePreview = form.querySelector("[data-size-preview]");
+      if (payload.size_guide && payload.size_guide.display_summary && editSizePreview) {
+        setSizePreviewResolved(form, editSizePreview, payload.size_guide.display_summary);
+      }
+
       if (statusEl) {
         if (payload.source === "gemini") {
-          statusEl.textContent = payload.grounded
+          let msg = payload.grounded
             ? "✓ Verified via Google Search"
             : "✓ Enriched via Gemini";
+          if (payload.cached) msg += " (cached)";
+          statusEl.textContent = msg;
           statusEl.className = "text-[10px] text-emerald-700 font-medium";
         } else {
           statusEl.textContent = payload.reasoning_notes || "Offline fallback used.";
@@ -950,18 +1034,31 @@
     const form = previewEl.closest("form");
     if (!form) return;
     const sizeInput = form.querySelector('input[name="size_label"], input[name="size_hint"]');
-    const catSelect = form.querySelector('select[name="category"]');
-    if (sizeInput) {
-      sizeInput.addEventListener("input", function () {
-        updateSizePreview(form);
-      });
+    if (sizeInput && previewEl.textContent.trim() === "" && (sizeInput.value || "").trim() !== "") {
+      updateSizePreview(form, { allowRemote: false });
     }
-    if (catSelect) {
-      catSelect.addEventListener("change", function () {
-        updateSizePreview(form);
-      });
+  });
+
+  document.addEventListener("input", function (evt) {
+    const target = evt.target;
+    if (!target || !target.matches) return;
+    if (target.matches('input[name="size_label"], input[name="size_hint"], input[name="brand"]')) {
+      const form = target.closest("form");
+      if (form && form.querySelector("[data-size-preview]")) {
+        updateSizePreview(form, { allowRemote: false });
+      }
     }
-    updateSizePreview(form);
+  });
+
+  document.addEventListener("change", function (evt) {
+    const target = evt.target;
+    if (!target || !target.matches) return;
+    if (target.matches('input[name="size_label"], input[name="size_hint"], input[name="brand"], select[name="category"]')) {
+      const form = target.closest("form");
+      if (form && form.querySelector("[data-size-preview]")) {
+        updateSizePreview(form, { allowRemote: true });
+      }
+    }
   });
 
   document.addEventListener("click", function (evt) {

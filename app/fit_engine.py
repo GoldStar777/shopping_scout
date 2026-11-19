@@ -19,10 +19,16 @@ All maths is local; body stats never leave the machine.
 
 from __future__ import annotations
 
+import json
 import math
 import re
+import sqlite3
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, Optional, Sequence
+
+from pydantic import BaseModel
 
 from app.config_loader import BenchmarkGarment, ProfileConfig
 
@@ -83,7 +89,14 @@ CUT_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
 TROUSER_CATEGORIES = {"smart_trousers", "chinos", "jeans", "shorts"}
 TOP_CATEGORIES = set(TOP_EASE)
 CIRCUMFERENCES = {"chest", "waist", "thigh"}
-LENGTHS = {"back_length", "inseam"}
+LENGTHS = {"back_length", "inseam", "sleeve"}
+
+BODY_TO_GARMENT_CHEST_EASE: dict[str, float] = {
+    "knitwear_top": 2.0,
+    "tshirt": 1.0,
+    "shirt": 2.5,
+    "outerwear": 5.0,
+}
 
 # Where to borrow a target from when a category has no benchmark.
 EXTRAPOLATE_FROM: dict[str, list[str]] = {
@@ -138,6 +151,7 @@ class CategoryTarget:
     measurements: dict[str, MeasurementRange] = field(default_factory=dict)
     recommended_sizes: list[str] = field(default_factory=list)
     benchmarks: list[str] = field(default_factory=list)
+    brand_guides: list[str] = field(default_factory=list)
     confidence: float = 0.0  # 0..1
     extrapolated_from: Optional[str] = None
 
@@ -466,6 +480,529 @@ def _intersect(a: Range, b: Range) -> Optional[Range]:
 
 
 # ---------------------------------------------------------------------------
+# Brand-Specific Size Charts & Resolution Helpers
+# ---------------------------------------------------------------------------
+class BrandSizeGuide(BaseModel):
+    """Exact brand-specific measurements (cm & inches) for a single size label."""
+
+    brand: str
+    category: str = ""
+    size_label: str
+    canonical_size: str = ""
+    chest_cm: Optional[tuple[float, float]] = None
+    chest_in: Optional[tuple[float, float]] = None
+    waist_cm: Optional[tuple[float, float]] = None
+    waist_in: Optional[tuple[float, float]] = None
+    sleeve_cm: Optional[tuple[float, float]] = None
+    sleeve_in: Optional[tuple[float, float]] = None
+    inseam_cm: Optional[tuple[float, float]] = None
+    inseam_in: Optional[tuple[float, float]] = None
+    back_length_cm: Optional[tuple[float, float]] = None
+    back_length_in: Optional[tuple[float, float]] = None
+    thigh_cm: Optional[tuple[float, float]] = None
+    thigh_in: Optional[tuple[float, float]] = None
+    collar_cm: Optional[tuple[float, float]] = None
+    collar_in: Optional[tuple[float, float]] = None
+    foot_length_cm: Optional[tuple[float, float]] = None
+    shoe_uk: Optional[float] = None
+    shoe_eu: Optional[float] = None
+    measurement_basis: Literal["body", "garment"] = "body"
+    display_summary: str = ""
+    source: Literal[
+        "builtin", "cache", "gemini_grounded", "gemini", "parsed_dimensions"
+    ] = "builtin"
+    notes: str = ""
+
+
+_BRAND_CANONICAL_NAMES: dict[str, str] = {
+    "lyle & scott": "Lyle & Scott",
+    "crew clothing": "Crew Clothing",
+    "castore": "Castore",
+    "gymshark": "Gymshark",
+    "m&s": "M&S",
+    "uniqlo": "Uniqlo",
+    "reiss": "Reiss",
+    "hollister": "Hollister",
+    "adidas": "Adidas",
+}
+
+_BRAND_SUBRANGE_KEYWORDS: tuple[tuple[str, str, str], ...] = (
+    ("m&s autograph", "m&s", "M&S Autograph"),
+    ("marks & spencer autograph", "m&s", "M&S Autograph"),
+    ("marks and spencer autograph", "m&s", "M&S Autograph"),
+    ("autograph", "m&s", "M&S Autograph"),
+    ("m&s goodmove", "m&s", "M&S GoodMove"),
+    ("goodmove", "m&s", "M&S GoodMove"),
+    ("m&s blue harbour", "m&s", "M&S Blue Harbour"),
+    ("blue harbour", "m&s", "M&S Blue Harbour"),
+    ("uniqlo airism", "uniqlo", "Uniqlo AIRism"),
+    ("uniqlo dry-ex", "uniqlo", "Uniqlo DRY-EX"),
+    ("uniqlo dry ex", "uniqlo", "Uniqlo DRY-EX"),
+    ("uniqlo heattech", "uniqlo", "Uniqlo Heattech"),
+    ("castore protek", "castore", "Castore Protek"),
+    ("adidas originals", "adidas", "Adidas Originals"),
+)
+
+_BRAND_ALIAS_PATTERNS: tuple[tuple[str, str, str], ...] = (
+    ("lyle & scott", "lyle & scott", "Lyle & Scott"),
+    ("lyle and scott", "lyle & scott", "Lyle & Scott"),
+    ("lyle&scott", "lyle & scott", "Lyle & Scott"),
+    ("lyle scott", "lyle & scott", "Lyle & Scott"),
+    ("crew clothing co", "crew clothing", "Crew Clothing"),
+    ("crew clothing", "crew clothing", "Crew Clothing"),
+    ("marks & spencer", "m&s", "M&S"),
+    ("marks and spencer", "m&s", "M&S"),
+    ("m&s", "m&s", "M&S"),
+    ("hollister co", "hollister", "Hollister"),
+    ("hollister", "hollister", "Hollister"),
+    ("castore", "castore", "Castore"),
+    ("gymshark", "gymshark", "Gymshark"),
+    ("uniqlo", "uniqlo", "Uniqlo"),
+    ("reiss", "reiss", "Reiss"),
+    ("adidas", "adidas", "Adidas"),
+)
+
+# Official/typical UK men's brand body size charts (cm & inches) across XS-XXL.
+BUILTIN_BRAND_SIZE_CHARTS: dict[str, dict[str, dict[str, Range]]] = {
+    "lyle & scott": {
+        "XS": {"chest_cm": (86.0, 91.0), "chest_in": (34.0, 36.0), "waist_cm": (71.0, 76.0), "waist_in": (28.0, 30.0), "sleeve_cm": (61.0, 62.5), "sleeve_in": (24.0, 24.6), "back_length_cm": (66.0, 68.0), "back_length_in": (26.0, 26.8), "inseam_cm": (76.0, 78.0), "inseam_in": (30.0, 30.7)},
+        "S":  {"chest_cm": (91.0, 96.0), "chest_in": (36.0, 38.0), "waist_cm": (76.0, 81.0), "waist_in": (30.0, 32.0), "sleeve_cm": (62.5, 64.0), "sleeve_in": (24.6, 25.2), "back_length_cm": (68.0, 70.0), "back_length_in": (26.8, 27.6), "inseam_cm": (76.5, 79.0), "inseam_in": (30.1, 31.1)},
+        "M":  {"chest_cm": (96.0, 101.0), "chest_in": (38.0, 40.0), "waist_cm": (81.0, 86.0), "waist_in": (32.0, 34.0), "sleeve_cm": (64.0, 65.5), "sleeve_in": (25.2, 25.8), "back_length_cm": (70.0, 72.0), "back_length_in": (27.5, 28.3), "inseam_cm": (77.0, 80.0), "inseam_in": (30.5, 31.5)},
+        "L":  {"chest_cm": (101.0, 107.0), "chest_in": (40.0, 42.0), "waist_cm": (86.0, 91.0), "waist_in": (34.0, 36.0), "sleeve_cm": (65.5, 67.0), "sleeve_in": (25.8, 26.4), "back_length_cm": (72.0, 74.0), "back_length_in": (28.3, 29.1), "inseam_cm": (78.0, 81.0), "inseam_in": (30.7, 31.9)},
+        "XL": {"chest_cm": (107.0, 112.0), "chest_in": (42.0, 44.0), "waist_cm": (91.0, 97.0), "waist_in": (36.0, 38.0), "sleeve_cm": (67.0, 68.5), "sleeve_in": (26.4, 27.0), "back_length_cm": (74.0, 76.0), "back_length_in": (29.1, 29.9), "inseam_cm": (79.0, 82.0), "inseam_in": (31.1, 32.3)},
+        "XXL": {"chest_cm": (112.0, 118.0), "chest_in": (44.0, 46.5), "waist_cm": (97.0, 102.0), "waist_in": (38.0, 40.0), "sleeve_cm": (68.5, 70.0), "sleeve_in": (27.0, 27.6), "back_length_cm": (75.0, 77.0), "back_length_in": (29.5, 30.3), "inseam_cm": (79.0, 82.0), "inseam_in": (31.1, 32.3)},
+    },
+    "crew clothing": {
+        "XS": {"chest_cm": (88.0, 93.0), "chest_in": (34.5, 36.5), "waist_cm": (74.0, 78.0), "waist_in": (29.0, 30.5), "sleeve_cm": (61.5, 63.0), "sleeve_in": (24.2, 24.8), "back_length_cm": (66.0, 68.0), "back_length_in": (26.0, 26.8), "inseam_cm": (76.0, 78.0), "inseam_in": (30.0, 30.7)},
+        "S":  {"chest_cm": (93.0, 98.0), "chest_in": (36.5, 38.5), "waist_cm": (78.0, 82.0), "waist_in": (30.5, 32.5), "sleeve_cm": (63.0, 64.5), "sleeve_in": (24.8, 25.4), "back_length_cm": (68.0, 70.0), "back_length_in": (26.8, 27.6), "inseam_cm": (77.0, 79.0), "inseam_in": (30.3, 31.1)},
+        "M":  {"chest_cm": (98.0, 104.0), "chest_in": (38.5, 41.0), "waist_cm": (82.0, 87.0), "waist_in": (32.5, 34.5), "sleeve_cm": (64.5, 66.0), "sleeve_in": (25.4, 26.0), "back_length_cm": (70.0, 72.0), "back_length_in": (27.5, 28.3), "inseam_cm": (78.0, 80.0), "inseam_in": (30.7, 31.5)},
+        "L":  {"chest_cm": (104.0, 112.0), "chest_in": (41.0, 44.0), "waist_cm": (87.0, 94.0), "waist_in": (34.5, 37.0), "sleeve_cm": (66.0, 67.5), "sleeve_in": (26.0, 26.6), "back_length_cm": (72.0, 74.5), "back_length_in": (28.3, 29.3), "inseam_cm": (79.0, 81.0), "inseam_in": (31.1, 31.9)},
+        "XL": {"chest_cm": (112.0, 118.0), "chest_in": (44.0, 46.5), "waist_cm": (94.0, 100.0), "waist_in": (37.0, 39.5), "sleeve_cm": (67.5, 69.0), "sleeve_in": (26.6, 27.2), "back_length_cm": (74.0, 76.0), "back_length_in": (29.1, 29.9), "inseam_cm": (79.0, 82.0), "inseam_in": (31.1, 32.3)},
+        "XXL": {"chest_cm": (118.0, 124.0), "chest_in": (46.5, 49.0), "waist_cm": (100.0, 107.0), "waist_in": (39.5, 42.0), "sleeve_cm": (69.0, 70.5), "sleeve_in": (27.2, 27.8), "back_length_cm": (75.0, 77.0), "back_length_in": (29.5, 30.3), "inseam_cm": (79.0, 82.0), "inseam_in": (31.1, 32.3)},
+    },
+    "castore": {
+        "XS": {"chest_cm": (86.0, 91.0), "chest_in": (34.0, 36.0), "waist_cm": (71.0, 76.0), "waist_in": (28.0, 30.0), "sleeve_cm": (61.5, 63.0), "sleeve_in": (24.2, 24.8), "back_length_cm": (67.0, 69.0), "back_length_in": (26.4, 27.2), "inseam_cm": (76.0, 78.0), "inseam_in": (29.9, 30.7)},
+        "S":  {"chest_cm": (91.0, 97.0), "chest_in": (36.0, 38.0), "waist_cm": (76.0, 81.0), "waist_in": (30.0, 32.0), "sleeve_cm": (63.0, 64.5), "sleeve_in": (24.8, 25.4), "back_length_cm": (68.5, 70.5), "back_length_in": (27.0, 27.8), "inseam_cm": (77.0, 79.0), "inseam_in": (30.3, 31.1)},
+        "M":  {"chest_cm": (97.0, 102.0), "chest_in": (38.0, 40.0), "waist_cm": (81.0, 86.0), "waist_in": (32.0, 34.0), "sleeve_cm": (64.5, 66.0), "sleeve_in": (25.4, 26.0), "back_length_cm": (70.0, 72.0), "back_length_in": (27.6, 28.3), "inseam_cm": (78.0, 80.0), "inseam_in": (30.7, 31.5)},
+        "L":  {"chest_cm": (102.0, 108.0), "chest_in": (40.0, 42.5), "waist_cm": (86.0, 92.0), "waist_in": (34.0, 36.0), "sleeve_cm": (66.0, 67.5), "sleeve_in": (26.0, 26.6), "back_length_cm": (72.0, 74.0), "back_length_in": (28.3, 29.1), "inseam_cm": (79.0, 81.0), "inseam_in": (31.1, 31.9)},
+        "XL": {"chest_cm": (108.0, 114.0), "chest_in": (42.5, 45.0), "waist_cm": (92.0, 98.0), "waist_in": (36.0, 38.5), "sleeve_cm": (67.5, 69.0), "sleeve_in": (26.6, 27.2), "back_length_cm": (74.0, 76.0), "back_length_in": (29.1, 29.9), "inseam_cm": (80.0, 82.0), "inseam_in": (31.5, 32.3)},
+        "XXL": {"chest_cm": (114.0, 121.0), "chest_in": (45.0, 47.5), "waist_cm": (98.0, 104.0), "waist_in": (38.5, 41.0), "sleeve_cm": (69.0, 70.5), "sleeve_in": (27.2, 27.8), "back_length_cm": (75.0, 77.0), "back_length_in": (29.5, 30.3), "inseam_cm": (80.0, 82.0), "inseam_in": (31.5, 32.3)},
+    },
+    "gymshark": {
+        "XS": {"chest_cm": (89.0, 94.0), "chest_in": (35.0, 37.0), "waist_cm": (71.0, 76.0), "waist_in": (28.0, 30.0), "sleeve_cm": (62.0, 63.5), "sleeve_in": (24.4, 25.0), "back_length_cm": (67.0, 69.0), "back_length_in": (26.4, 27.2), "inseam_cm": (76.0, 78.0), "inseam_in": (29.9, 30.7)},
+        "S":  {"chest_cm": (94.0, 99.0), "chest_in": (37.0, 39.0), "waist_cm": (76.0, 81.0), "waist_in": (30.0, 32.0), "sleeve_cm": (63.5, 65.0), "sleeve_in": (25.0, 25.6), "back_length_cm": (69.0, 71.0), "back_length_in": (27.2, 28.0), "inseam_cm": (77.0, 79.0), "inseam_in": (30.3, 31.1)},
+        "M":  {"chest_cm": (99.0, 104.0), "chest_in": (39.0, 41.0), "waist_cm": (81.0, 86.0), "waist_in": (32.0, 34.0), "sleeve_cm": (65.0, 66.5), "sleeve_in": (25.6, 26.2), "back_length_cm": (71.0, 73.0), "back_length_in": (28.0, 28.7), "inseam_cm": (78.0, 80.0), "inseam_in": (30.7, 31.5)},
+        "L":  {"chest_cm": (104.0, 110.0), "chest_in": (41.0, 43.5), "waist_cm": (86.0, 92.0), "waist_in": (34.0, 36.0), "sleeve_cm": (66.5, 68.0), "sleeve_in": (26.2, 26.8), "back_length_cm": (73.0, 75.0), "back_length_in": (28.7, 29.5), "inseam_cm": (79.0, 81.0), "inseam_in": (31.1, 31.9)},
+        "XL": {"chest_cm": (110.0, 117.0), "chest_in": (43.5, 46.0), "waist_cm": (92.0, 98.0), "waist_in": (36.0, 38.5), "sleeve_cm": (68.0, 69.5), "sleeve_in": (26.8, 27.4), "back_length_cm": (74.5, 76.5), "back_length_in": (29.3, 30.1), "inseam_cm": (80.0, 82.0), "inseam_in": (31.5, 32.3)},
+        "XXL": {"chest_cm": (117.0, 124.0), "chest_in": (46.0, 49.0), "waist_cm": (98.0, 104.0), "waist_in": (38.5, 41.0), "sleeve_cm": (69.5, 71.0), "sleeve_in": (27.4, 28.0), "back_length_cm": (76.0, 78.0), "back_length_in": (29.9, 30.7), "inseam_cm": (80.0, 82.0), "inseam_in": (31.5, 32.3)},
+    },
+    "m&s": {
+        "XS": {"chest_cm": (86.0, 91.0), "chest_in": (34.0, 36.0), "waist_cm": (71.0, 76.0), "waist_in": (28.0, 30.0), "sleeve_cm": (61.0, 62.5), "sleeve_in": (24.0, 24.6), "back_length_cm": (67.0, 69.0), "back_length_in": (26.4, 27.2), "inseam_cm": (74.0, 79.0), "inseam_in": (29.0, 31.0)},
+        "S":  {"chest_cm": (91.0, 97.0), "chest_in": (36.0, 38.0), "waist_cm": (76.0, 81.0), "waist_in": (30.0, 32.0), "sleeve_cm": (62.5, 64.0), "sleeve_in": (24.6, 25.2), "back_length_cm": (68.5, 70.5), "back_length_in": (27.0, 27.8), "inseam_cm": (74.0, 79.0), "inseam_in": (29.0, 31.0)},
+        "M":  {"chest_cm": (97.0, 102.0), "chest_in": (38.0, 40.0), "waist_cm": (81.0, 86.0), "waist_in": (32.0, 34.0), "sleeve_cm": (64.0, 65.5), "sleeve_in": (25.2, 25.8), "back_length_cm": (70.0, 72.0), "back_length_in": (27.6, 28.3), "inseam_cm": (76.0, 81.0), "inseam_in": (30.0, 31.9)},
+        "L":  {"chest_cm": (102.0, 107.0), "chest_in": (40.0, 42.0), "waist_cm": (86.0, 91.0), "waist_in": (34.0, 36.0), "sleeve_cm": (65.5, 67.0), "sleeve_in": (25.8, 26.4), "back_length_cm": (72.0, 74.0), "back_length_in": (28.3, 29.1), "inseam_cm": (76.0, 81.0), "inseam_in": (30.0, 31.9)},
+        "XL": {"chest_cm": (107.0, 114.0), "chest_in": (42.0, 45.0), "waist_cm": (91.0, 99.0), "waist_in": (36.0, 39.0), "sleeve_cm": (67.0, 68.5), "sleeve_in": (26.4, 27.0), "back_length_cm": (74.0, 76.0), "back_length_in": (29.1, 29.9), "inseam_cm": (78.0, 84.0), "inseam_in": (30.7, 33.1)},
+        "XXL": {"chest_cm": (114.0, 122.0), "chest_in": (45.0, 48.0), "waist_cm": (99.0, 107.0), "waist_in": (39.0, 42.0), "sleeve_cm": (68.5, 70.0), "sleeve_in": (27.0, 27.6), "back_length_cm": (75.0, 77.0), "back_length_in": (29.5, 30.3), "inseam_cm": (78.0, 84.0), "inseam_in": (30.7, 33.1)},
+    },
+    "uniqlo": {
+        "XS": {"chest_cm": (80.0, 88.0), "chest_in": (31.5, 34.5), "waist_cm": (68.0, 76.0), "waist_in": (27.0, 30.0), "sleeve_cm": (59.5, 61.5), "sleeve_in": (23.4, 24.2), "back_length_cm": (65.0, 67.0), "back_length_in": (25.6, 26.4), "inseam_cm": (74.0, 76.0), "inseam_in": (29.1, 29.9)},
+        "S":  {"chest_cm": (88.0, 96.0), "chest_in": (34.5, 38.0), "waist_cm": (76.0, 84.0), "waist_in": (30.0, 33.0), "sleeve_cm": (61.5, 63.5), "sleeve_in": (24.2, 25.0), "back_length_cm": (67.0, 69.0), "back_length_in": (26.4, 27.2), "inseam_cm": (75.0, 77.0), "inseam_in": (29.5, 30.3)},
+        "M":  {"chest_cm": (96.0, 104.0), "chest_in": (38.0, 41.0), "waist_cm": (84.0, 92.0), "waist_in": (33.0, 36.0), "sleeve_cm": (63.5, 65.5), "sleeve_in": (25.0, 25.8), "back_length_cm": (69.0, 71.0), "back_length_in": (27.2, 28.0), "inseam_cm": (76.0, 78.5), "inseam_in": (29.9, 30.9)},
+        "L":  {"chest_cm": (104.0, 112.0), "chest_in": (41.0, 44.0), "waist_cm": (92.0, 100.0), "waist_in": (36.0, 39.5), "sleeve_cm": (65.0, 67.0), "sleeve_in": (25.6, 26.4), "back_length_cm": (71.0, 73.5), "back_length_in": (28.0, 28.9), "inseam_cm": (77.0, 80.0), "inseam_in": (30.3, 31.5)},
+        "XL": {"chest_cm": (112.0, 120.0), "chest_in": (44.0, 47.0), "waist_cm": (100.0, 108.0), "waist_in": (39.5, 42.5), "sleeve_cm": (66.5, 68.5), "sleeve_in": (26.2, 27.0), "back_length_cm": (73.0, 75.5), "back_length_in": (28.7, 29.7), "inseam_cm": (78.0, 81.0), "inseam_in": (30.7, 31.9)},
+        "XXL": {"chest_cm": (120.0, 128.0), "chest_in": (47.0, 50.5), "waist_cm": (108.0, 116.0), "waist_in": (42.5, 45.5), "sleeve_cm": (68.0, 70.0), "sleeve_in": (26.8, 27.6), "back_length_cm": (74.5, 77.0), "back_length_in": (29.3, 30.3), "inseam_cm": (78.5, 81.5), "inseam_in": (30.9, 32.1)},
+    },
+    "reiss": {
+        "XS": {"chest_cm": (86.0, 91.0), "chest_in": (34.0, 36.0), "waist_cm": (71.0, 76.0), "waist_in": (28.0, 30.0), "sleeve_cm": (61.5, 63.0), "sleeve_in": (24.2, 24.8), "back_length_cm": (66.0, 68.0), "back_length_in": (26.0, 26.8), "inseam_cm": (77.0, 79.0), "inseam_in": (30.3, 31.1)},
+        "S":  {"chest_cm": (91.0, 97.0), "chest_in": (36.0, 38.0), "waist_cm": (76.0, 81.0), "waist_in": (30.0, 32.0), "sleeve_cm": (63.0, 64.5), "sleeve_in": (24.8, 25.4), "back_length_cm": (68.0, 70.0), "back_length_in": (26.8, 27.6), "inseam_cm": (78.0, 80.0), "inseam_in": (30.7, 31.5)},
+        "M":  {"chest_cm": (97.0, 102.0), "chest_in": (38.0, 40.0), "waist_cm": (81.0, 86.0), "waist_in": (32.0, 34.0), "sleeve_cm": (64.5, 66.0), "sleeve_in": (25.4, 26.0), "back_length_cm": (70.0, 72.0), "back_length_in": (27.6, 28.3), "inseam_cm": (79.0, 81.0), "inseam_in": (31.1, 31.9)},
+        "L":  {"chest_cm": (102.0, 107.0), "chest_in": (40.0, 42.0), "waist_cm": (86.0, 91.0), "waist_in": (34.0, 36.0), "sleeve_cm": (66.0, 67.5), "sleeve_in": (26.0, 26.6), "back_length_cm": (72.0, 74.0), "back_length_in": (28.3, 29.1), "inseam_cm": (79.0, 81.5), "inseam_in": (31.1, 32.1)},
+        "XL": {"chest_cm": (107.0, 112.0), "chest_in": (42.0, 44.0), "waist_cm": (91.0, 97.0), "waist_in": (36.0, 38.0), "sleeve_cm": (67.5, 69.0), "sleeve_in": (26.6, 27.2), "back_length_cm": (74.0, 76.0), "back_length_in": (29.1, 29.9), "inseam_cm": (80.0, 82.0), "inseam_in": (31.5, 32.3)},
+        "XXL": {"chest_cm": (112.0, 117.0), "chest_in": (44.0, 46.0), "waist_cm": (97.0, 102.0), "waist_in": (38.0, 40.0), "sleeve_cm": (69.0, 70.5), "sleeve_in": (27.2, 27.8), "back_length_cm": (75.0, 77.0), "back_length_in": (29.5, 30.3), "inseam_cm": (80.0, 82.0), "inseam_in": (31.5, 32.3)},
+    },
+    "hollister": {
+        "XS": {"chest_cm": (86.0, 89.0), "chest_in": (34.0, 35.0), "waist_cm": (69.0, 71.0), "waist_in": (27.0, 28.0), "sleeve_cm": (61.0, 62.5), "sleeve_in": (24.0, 24.6), "back_length_cm": (65.0, 67.0), "back_length_in": (25.6, 26.4), "inseam_cm": (75.0, 77.0), "inseam_in": (29.5, 30.3)},
+        "S":  {"chest_cm": (91.0, 94.0), "chest_in": (36.0, 37.0), "waist_cm": (74.0, 76.0), "waist_in": (29.0, 30.0), "sleeve_cm": (62.5, 64.0), "sleeve_in": (24.6, 25.2), "back_length_cm": (67.0, 69.0), "back_length_in": (26.4, 27.2), "inseam_cm": (76.0, 78.5), "inseam_in": (29.9, 30.9)},
+        "M":  {"chest_cm": (96.0, 101.0), "chest_in": (38.0, 40.0), "waist_cm": (79.0, 84.0), "waist_in": (31.0, 33.0), "sleeve_cm": (64.0, 65.5), "sleeve_in": (25.2, 25.8), "back_length_cm": (69.0, 71.0), "back_length_in": (27.2, 28.0), "inseam_cm": (77.0, 79.5), "inseam_in": (30.3, 31.3)},
+        "L":  {"chest_cm": (104.0, 109.0), "chest_in": (41.0, 43.0), "waist_cm": (86.0, 91.0), "waist_in": (34.0, 36.0), "sleeve_cm": (65.5, 67.0), "sleeve_in": (25.8, 26.4), "back_length_cm": (71.0, 73.0), "back_length_in": (28.0, 28.7), "inseam_cm": (78.0, 80.5), "inseam_in": (30.7, 31.7)},
+        "XL": {"chest_cm": (112.0, 117.0), "chest_in": (44.0, 46.0), "waist_cm": (94.0, 99.0), "waist_in": (37.0, 39.0), "sleeve_cm": (67.0, 68.5), "sleeve_in": (26.4, 27.0), "back_length_cm": (73.0, 75.0), "back_length_in": (28.7, 29.5), "inseam_cm": (79.0, 81.5), "inseam_in": (31.1, 32.1)},
+        "XXL": {"chest_cm": (119.0, 124.0), "chest_in": (47.0, 49.0), "waist_cm": (102.0, 107.0), "waist_in": (40.0, 42.0), "sleeve_cm": (68.5, 70.0), "sleeve_in": (27.0, 27.6), "back_length_cm": (74.0, 76.0), "back_length_in": (29.1, 29.9), "inseam_cm": (79.0, 81.5), "inseam_in": (31.1, 32.1)},
+    },
+    "adidas": {
+        "XS": {"chest_cm": (82.0, 87.0), "chest_in": (32.5, 34.5), "waist_cm": (71.0, 75.0), "waist_in": (28.0, 29.5), "sleeve_cm": (61.0, 62.5), "sleeve_in": (24.0, 24.6), "back_length_cm": (66.0, 68.0), "back_length_in": (26.0, 26.8), "inseam_cm": (77.0, 79.0), "inseam_in": (30.3, 31.1)},
+        "S":  {"chest_cm": (88.0, 94.0), "chest_in": (34.5, 37.0), "waist_cm": (76.0, 82.0), "waist_in": (30.0, 32.5), "sleeve_cm": (62.5, 64.0), "sleeve_in": (24.6, 25.2), "back_length_cm": (68.0, 70.0), "back_length_in": (26.8, 27.6), "inseam_cm": (78.0, 80.0), "inseam_in": (30.7, 31.5)},
+        "M":  {"chest_cm": (95.0, 102.0), "chest_in": (37.5, 40.0), "waist_cm": (83.0, 90.0), "waist_in": (32.5, 35.5), "sleeve_cm": (64.0, 65.5), "sleeve_in": (25.2, 25.8), "back_length_cm": (70.0, 72.0), "back_length_in": (27.6, 28.3), "inseam_cm": (79.0, 81.0), "inseam_in": (31.0, 32.0)},
+        "L":  {"chest_cm": (103.0, 111.0), "chest_in": (40.5, 43.5), "waist_cm": (91.0, 99.0), "waist_in": (36.0, 39.0), "sleeve_cm": (65.5, 67.0), "sleeve_in": (25.8, 26.4), "back_length_cm": (72.0, 74.0), "back_length_in": (28.3, 29.1), "inseam_cm": (80.0, 82.0), "inseam_in": (31.5, 32.3)},
+        "XL": {"chest_cm": (112.0, 121.0), "chest_in": (44.0, 47.5), "waist_cm": (100.0, 109.0), "waist_in": (39.5, 43.0), "sleeve_cm": (67.0, 68.5), "sleeve_in": (26.4, 27.0), "back_length_cm": (74.0, 76.0), "back_length_in": (29.1, 29.9), "inseam_cm": (80.5, 82.5), "inseam_in": (31.7, 32.5)},
+        "XXL": {"chest_cm": (122.0, 132.0), "chest_in": (48.0, 52.0), "waist_cm": (110.0, 121.0), "waist_in": (43.5, 47.5), "sleeve_cm": (68.5, 70.0), "sleeve_in": (27.0, 27.6), "back_length_cm": (75.5, 77.5), "back_length_in": (29.7, 30.5), "inseam_cm": (81.0, 83.0), "inseam_in": (31.9, 32.7)},
+    },
+}
+
+_BRAND_TROUSER_LEG_INCHES: dict[str, dict[str, float]] = {
+    "m&s": {"XS": 27.0, "S": 29.0, "R": 31.0, "L": 33.0, "XL": 35.0},
+    "reiss": {"S": 30.0, "R": 32.0, "L": 34.0},
+    "crew clothing": {"S": 30.0, "R": 32.0, "L": 34.0},
+    "lyle & scott": {"S": 30.0, "R": 32.0, "L": 34.0},
+    "_default": {"S": 29.0, "R": 31.0, "L": 33.0},
+}
+
+
+def normalize_brand_key(brand: Optional[str]) -> str:
+    """Normalize a brand or sub-range label to its canonical lookup key."""
+    raw = re.sub(r"\s+", " ", (brand or "").strip().lower())
+    if not raw:
+        return ""
+    for pat, key, _disp in _BRAND_SUBRANGE_KEYWORDS:
+        if raw == pat or re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", raw):
+            return key
+    for pat, key, _disp in _BRAND_ALIAS_PATTERNS:
+        if raw == pat or re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", raw):
+            return key
+    return raw
+
+
+def canonical_brand_display(brand: Optional[str]) -> str:
+    """Return a clean display name while preserving sub-range qualifiers like 'M&S Autograph'."""
+    cleaned = re.sub(r"\s+", " ", (brand or "").strip())
+    if not cleaned:
+        return ""
+    low = cleaned.lower()
+    for pat, _key, disp in _BRAND_SUBRANGE_KEYWORDS:
+        if low == pat or re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", low):
+            return disp
+    for pat, _key, disp in _BRAND_ALIAS_PATTERNS:
+        if low == pat:
+            return disp
+    return cleaned
+
+
+def detect_brand_from_text(text: str) -> str:
+    """Detect a known built-in UK brand from a garment name/title."""
+    low = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if not low:
+        return ""
+    for pat, _key, disp in _BRAND_SUBRANGE_KEYWORDS:
+        if re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", low):
+            return disp
+    for pat, _key, disp in _BRAND_ALIAS_PATTERNS:
+        if re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", low):
+            return disp
+    return ""
+
+
+def normalize_size_guide_cache_key(
+    brand: str,
+    category: Optional[str],
+    size_label: str,
+) -> tuple[str, str, str]:
+    b_norm = normalize_brand_key(brand)
+    c_raw = (category or "").strip().lower()
+    c_norm = _SINGLE_CATEGORY_FALLBACK.get(c_raw, c_raw) or "general"
+    s_norm = re.sub(r"\s+", " ", (size_label or "").strip()).upper()
+    return b_norm, c_norm, s_norm
+
+
+def _fmt_range(rng: Optional[tuple[float, float]], unit: str) -> str:
+    if rng is None:
+        return ""
+    lo, hi = float(rng[0]), float(rng[1])
+    if abs(lo - hi) < 1e-6:
+        return f"{lo:g}{unit}"
+    return f"{lo:g}–{hi:g}{unit}"
+
+
+def _fmt_metric_pair(
+    label: str,
+    cm_rng: Optional[tuple[float, float]],
+    in_rng: Optional[tuple[float, float]],
+) -> str:
+    cm_s = _fmt_range(cm_rng, "cm")
+    in_s = _fmt_range(in_rng, '"')
+    if cm_s and in_s:
+        return f"{label} {cm_s} / {in_s}"
+    if cm_s:
+        return f"{label} {cm_s}"
+    if in_s:
+        return f"{label} {in_s}"
+    return ""
+
+
+def populate_size_guide_units(guide: BrandSizeGuide) -> BrandSizeGuide:
+    """Fill missing cm/in conversions and formatted ``display_summary`` on ``guide``."""
+    data = guide.model_dump()
+    for prefix in ("chest", "waist", "sleeve", "inseam", "back_length", "thigh", "collar"):
+        cm_val = data.get(f"{prefix}_cm")
+        in_val = data.get(f"{prefix}_in")
+        if cm_val is not None and in_val is None:
+            data[f"{prefix}_in"] = (round(cm_val[0] / 2.54, 1), round(cm_val[1] / 2.54, 1))
+        elif in_val is not None and cm_val is None:
+            data[f"{prefix}_cm"] = (round(in_val[0] * 2.54, 1), round(in_val[1] * 2.54, 1))
+    updated = BrandSizeGuide.model_validate(data)
+    if not updated.display_summary:
+        updated.display_summary = format_size_guide_summary(updated)
+    return updated
+
+
+def format_size_guide_summary(guide: BrandSizeGuide) -> str:
+    """Format a concise UI-friendly brand size summary (e.g. 'Lyle & Scott Size M → Chest 96–101cm / 38–40\"')."""
+    cat = (guide.category or "").strip().lower()
+    mapped_cat = _SINGLE_CATEGORY_FALLBACK.get(cat, cat)
+    parts: list[str] = []
+
+    if mapped_cat == "footwear" or guide.shoe_uk is not None or guide.shoe_eu is not None:
+        shoe_bits: list[str] = []
+        if guide.shoe_uk is not None:
+            shoe_bits.append(f"UK {guide.shoe_uk:g}")
+        if guide.shoe_eu is not None:
+            shoe_bits.append(f"EU {guide.shoe_eu:g}")
+        shoe_txt = " / ".join(shoe_bits)
+        if guide.foot_length_cm is not None:
+            foot_txt = _fmt_range(guide.foot_length_cm, "cm")
+            shoe_txt = f"{shoe_txt} ({foot_txt})" if shoe_txt else f"Foot {foot_txt}"
+        if shoe_txt:
+            parts.append(shoe_txt)
+    elif mapped_cat in (TROUSER_CATEGORIES | {"track_pants"}):
+        for lbl, cm_f, in_f in (
+            ("Waist", guide.waist_cm, guide.waist_in),
+            ("Inseam", guide.inseam_cm, guide.inseam_in),
+            ("Thigh", guide.thigh_cm, guide.thigh_in),
+        ):
+            txt = _fmt_metric_pair(lbl, cm_f, in_f)
+            if txt:
+                parts.append(txt)
+    else:
+        for lbl, cm_f, in_f in (
+            ("Collar", guide.collar_cm, guide.collar_in),
+            ("Chest", guide.chest_cm, guide.chest_in),
+            ("Sleeve", guide.sleeve_cm, guide.sleeve_in),
+        ):
+            txt = _fmt_metric_pair(lbl, cm_f, in_f)
+            if txt:
+                parts.append(txt)
+        if not parts:
+            txt = _fmt_metric_pair("Length", guide.back_length_cm, guide.back_length_in)
+            if txt:
+                parts.append(txt)
+        if not parts:
+            for lbl, cm_f, in_f in (
+                ("Waist", guide.waist_cm, guide.waist_in),
+                ("Inseam", guide.inseam_cm, guide.inseam_in),
+            ):
+                txt = _fmt_metric_pair(lbl, cm_f, in_f)
+                if txt:
+                    parts.append(txt)
+
+    if not parts:
+        return ""
+    brand_part = guide.brand.strip()
+    size_part = (guide.canonical_size or guide.size_label).strip()
+    prefix = f"{brand_part} Size {size_part}" if brand_part else f"Size {size_part}"
+    return f"{prefix} → {' · '.join(parts)}"
+
+
+def lookup_builtin_brand_size_guide(
+    brand: str,
+    category: Optional[str],
+    size_label: str,
+) -> Optional[BrandSizeGuide]:
+    """Resolve size measurements instantaneously from built-in UK brand charts or exact dimensions."""
+    raw_size = (size_label or "").strip()
+    if not raw_size:
+        return None
+    cat_raw = (category or "").strip().lower()
+    mapped_cat = _SINGLE_CATEGORY_FALLBACK.get(cat_raw, cat_raw)
+    if mapped_cat == "accessories":
+        return None
+
+    brand_disp = canonical_brand_display(brand)
+    brand_key = normalize_brand_key(brand)
+    is_builtin_brand = brand_key in BUILTIN_BRAND_SIZE_CHARTS
+
+    # 1) Footwear dimensions (UK / EU + Mondopoint cm)
+    if mapped_cat == "footwear" or re.search(r"\b(?:UK|EU)\s*\d", raw_size, re.I):
+        uk, eu = parse_shoe_size(raw_size)
+        if uk is None and eu is None:
+            return None
+        resolved_uk = uk if uk is not None else round((eu - 33.5) * 2.0) / 2.0  # type: ignore[operator]
+        resolved_eu = eu if eu is not None else round(uk_to_eu(resolved_uk) * 2.0) / 2.0
+        foot_cm = round(20.3 + resolved_uk * 0.8, 1)
+        g = BrandSizeGuide(
+            brand=brand_disp,
+            category=mapped_cat or "footwear",
+            size_label=raw_size,
+            canonical_size=f"UK {resolved_uk:g} / EU {resolved_eu:g}",
+            shoe_uk=resolved_uk,
+            shoe_eu=resolved_eu,
+            foot_length_cm=(foot_cm, foot_cm),
+            measurement_basis="garment",
+            source="builtin" if is_builtin_brand else "parsed_dimensions",
+        )
+        return populate_size_guide_units(g)
+
+    # 2) Shirt collar inches (e.g. 16", 15.5", 16 inch collar)
+    collar = parse_collar_size(raw_size, allow_bare=(mapped_cat == "shirt"))
+    if collar is not None:
+        alpha_equiv: Optional[str] = None
+        if collar <= 14.5:
+            alpha_equiv = "XS"
+        elif collar <= 15.0:
+            alpha_equiv = "S"
+        elif collar <= 16.0:
+            alpha_equiv = "M"
+        elif collar <= 17.0:
+            alpha_equiv = "L"
+        elif collar <= 18.0:
+            alpha_equiv = "XL"
+        else:
+            alpha_equiv = "XXL"
+        row = BUILTIN_BRAND_SIZE_CHARTS.get(brand_key, {}).get(alpha_equiv, {})
+        g = BrandSizeGuide(
+            brand=brand_disp,
+            category=mapped_cat or "shirt",
+            size_label=raw_size,
+            canonical_size=f'{collar:g}"',
+            collar_in=(collar, collar),
+            collar_cm=(round(collar * 2.54, 1), round(collar * 2.54, 1)),
+            chest_cm=row.get("chest_cm"),
+            chest_in=row.get("chest_in"),
+            sleeve_cm=row.get("sleeve_cm"),
+            sleeve_in=row.get("sleeve_in"),
+            measurement_basis="body",
+            source="builtin" if is_builtin_brand else "parsed_dimensions",
+        )
+        return populate_size_guide_units(g)
+
+    # 3) Trouser / bottom waist x inseam or short/regular/long leg code (e.g. 32x30, 32R)
+    is_bottom = mapped_cat in (TROUSER_CATEGORIES | {"track_pants"})
+    has_trouser_syntax = bool(
+        re.search(
+            r"(?:\bW\s*\d{2}|\b\d{2}(?:\.5)?\s*(?:W|R|S|L|[xX/]|WAIST)\b|\b\d{2}(?:\.5)?\s+L\s*\d{2}\b)",
+            raw_size,
+            re.I,
+        )
+    )
+    if has_trouser_syntax or (is_bottom and parse_alpha_size(raw_size) is None):
+        waist, inseam = parse_waist_inseam(raw_size)
+        if waist is not None:
+            canon = f"{waist:g}x{inseam:g}" if inseam is not None else raw_size.upper()
+            if inseam is None and mapped_cat != "shorts":
+                m_leg = re.search(r"\b(?:W\s*)?\d{2}(?:\.5)?\s*(XS|S|R|L|XL)\b", raw_size, re.I)
+                if m_leg:
+                    leg_map = _BRAND_TROUSER_LEG_INCHES.get(brand_key, _BRAND_TROUSER_LEG_INCHES["_default"])
+                    inseam = leg_map.get(m_leg.group(1).upper())
+            g = BrandSizeGuide(
+                brand=brand_disp,
+                category=mapped_cat or "smart_trousers",
+                size_label=raw_size,
+                canonical_size=canon,
+                waist_in=(waist, waist),
+                waist_cm=(round(waist * 2.54, 1), round(waist * 2.54, 1)),
+                inseam_in=(inseam, inseam) if (inseam is not None and mapped_cat != "shorts") else None,
+                inseam_cm=(
+                    (round(inseam * 2.54, 1), round(inseam * 2.54, 1))
+                    if (inseam is not None and mapped_cat != "shorts")
+                    else None
+                ),
+                measurement_basis="garment",
+                source="builtin" if is_builtin_brand else "parsed_dimensions",
+            )
+            return populate_size_guide_units(g)
+
+    # 4) Built-in UK brand alpha chart lookup (XS-XXL)
+    alpha = parse_alpha_size(raw_size)
+    if alpha is not None and is_builtin_brand:
+        row = BUILTIN_BRAND_SIZE_CHARTS[brand_key].get(alpha)
+        if row is not None:
+            if mapped_cat in (TROUSER_CATEGORIES | {"track_pants"}):
+                g = BrandSizeGuide(
+                    brand=brand_disp,
+                    category=mapped_cat,
+                    size_label=raw_size,
+                    canonical_size=alpha,
+                    waist_cm=row.get("waist_cm"),
+                    waist_in=row.get("waist_in"),
+                    inseam_cm=None if mapped_cat == "shorts" else row.get("inseam_cm"),
+                    inseam_in=None if mapped_cat == "shorts" else row.get("inseam_in"),
+                    measurement_basis="body",
+                    source="builtin",
+                )
+            else:
+                g = BrandSizeGuide(
+                    brand=brand_disp,
+                    category=mapped_cat or "knitwear_top",
+                    size_label=raw_size,
+                    canonical_size=alpha,
+                    chest_cm=row.get("chest_cm"),
+                    chest_in=row.get("chest_in"),
+                    sleeve_cm=row.get("sleeve_cm"),
+                    sleeve_in=row.get("sleeve_in"),
+                    back_length_cm=row.get("back_length_cm"),
+                    back_length_in=row.get("back_length_in"),
+                    measurement_basis="body",
+                    source="builtin",
+                )
+            return populate_size_guide_units(g)
+
+    return None
+
+
+def _default_inspector_cache_path() -> Path:
+    ai_mod = sys.modules.get("app.ai_inspector")
+    if ai_mod is not None and hasattr(ai_mod, "INSPECTOR_CACHE_PATH"):
+        return Path(getattr(ai_mod, "INSPECTOR_CACHE_PATH"))
+    return Path(__file__).resolve().parent.parent / "data" / "inspector_cache.sqlite"
+
+
+def _read_cached_size_guide_sqlite(
+    brand: str,
+    category: Optional[str],
+    size_label: str,
+    *,
+    cache_path: Optional[Path] = None,
+) -> Optional[BrandSizeGuide]:
+    """Read a previously cached brand size guide from ``data/inspector_cache.sqlite`` without network calls."""
+    if not (brand or "").strip() or not (size_label or "").strip():
+        return None
+    db_path = Path(cache_path) if cache_path is not None else _default_inspector_cache_path()
+    if not db_path.is_file():
+        return None
+    b_norm, c_norm, s_norm = normalize_size_guide_cache_key(brand, category, size_label)
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        row = conn.execute(
+            "SELECT guide_json FROM brand_size_guide_cache "
+            "WHERE brand_norm = ? AND category_norm = ? AND size_norm = ?",
+            (b_norm, c_norm, s_norm),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+    if not row or not row[0]:
+        return None
+    try:
+        guide = BrandSizeGuide.model_validate_json(row[0])
+        return populate_size_guide_units(guide)
+    except Exception:
+        return None
+
+
+def _coerce_size_guide(raw: Any) -> Optional[BrandSizeGuide]:
+    if raw is None:
+        return None
+    if isinstance(raw, BrandSizeGuide):
+        return populate_size_guide_units(raw)
+    if isinstance(raw, dict):
+        try:
+            return populate_size_guide_units(BrandSizeGuide.model_validate(raw))
+        except Exception:
+            return None
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Per-benchmark deduction
 # ---------------------------------------------------------------------------
 @dataclass
@@ -476,6 +1013,7 @@ class _Deduced:
     size_labels: list[str]
     hard_mins: dict[str, float] = field(default_factory=dict)
     weight: float = 1.0
+    brand_guide_summary: Optional[str] = None
 
 
 def _apply_feedback(d: _Deduced, fb: str) -> None:
@@ -516,93 +1054,276 @@ def _apply_feedback(d: _Deduced, fb: str) -> None:
         d.weight = 0.6
 
 
-def _deduce_one(g: BenchmarkGarment, profile: ProfileConfig, flags: list[FitFlag]) -> Optional[_Deduced]:
+def _resolve_guide_for_garment(
+    brand: Optional[str],
+    name: str,
+    category: str,
+    size_label: str,
+    size_guide: Optional[Any] = None,
+) -> Optional[BrandSizeGuide]:
+    explicit = _coerce_size_guide(size_guide)
+    if explicit is not None:
+        return explicit
+    resolved_brand = (brand or "").strip() or detect_brand_from_text(name)
+    if not resolved_brand:
+        return None
+    cached = _read_cached_size_guide_sqlite(resolved_brand, category, size_label)
+    if cached is not None:
+        return cached
+    return lookup_builtin_brand_size_guide(resolved_brand, category, size_label)
+
+
+def _deduce_one(
+    g: BenchmarkGarment,
+    profile: ProfileConfig,
+    flags: list[FitFlag],
+    *,
+    brand: Optional[str] = None,
+    size_guide: Optional[Any] = None,
+    strict_parse_conflict: bool = True,
+) -> Optional[_Deduced]:
     cat = _SINGLE_CATEGORY_FALLBACK.get(g.category, g.category)
     user = profile.user
     if cat == "accessories":
         return None
 
+    guide = _resolve_guide_for_garment(
+        brand or getattr(g, "brand", None),
+        g.name,
+        cat,
+        g.size_label,
+        size_guide=size_guide,
+    )
+    guide_summary = (
+        guide.display_summary
+        if (guide is not None and guide.brand.strip() and guide.display_summary)
+        else None
+    )
+
     if cat in TOP_CATEGORIES:
         size = parse_alpha_size(g.size_label)
         if size is not None:
             ce, le = TOP_EASE[cat]
-            d = _Deduced(cat, g.name, {
-                "chest": _shift(TOP_CHEST[size], ce),
-                "back_length": _shift(TOP_BACK_LENGTH[size], le),
-            }, [size])
+            if guide is not None and guide.chest_in is not None:
+                chest_ease = (
+                    BODY_TO_GARMENT_CHEST_EASE[cat]
+                    if guide.measurement_basis == "body"
+                    else 0.0
+                )
+                chest_rng = _shift(guide.chest_in, chest_ease)
+            else:
+                chest_rng = _shift(TOP_CHEST[size], ce)
+
+            if guide is not None and guide.back_length_in is not None:
+                len_ease = le if guide.measurement_basis == "body" else 0.0
+                back_rng = _shift(guide.back_length_in, len_ease)
+            else:
+                back_rng = _shift(TOP_BACK_LENGTH[size], le)
+
+            meas: dict[str, Range] = {
+                "chest": chest_rng,
+                "back_length": back_rng,
+            }
+            if guide is not None and guide.sleeve_in is not None and cat != "tshirt":
+                meas["sleeve"] = guide.sleeve_in
+            d = _Deduced(cat, g.name, meas, [size], brand_guide_summary=guide_summary)
         elif cat == "shirt":
             collar = parse_collar_size(g.size_label, allow_bare=True)
             if collar is None:
-                flags.append(FitFlag("conflict", cat, f"Can't parse shirt size '{g.size_label}' "
-                                     "(expected XS–XXL or collar inches e.g. 16\").", True, g.name))
+                if strict_parse_conflict:
+                    flags.append(
+                        FitFlag(
+                            "conflict",
+                            cat,
+                            f"Can't parse shirt size '{g.size_label}' "
+                            '(expected XS–XXL or collar inches e.g. 16").',
+                            True,
+                            g.name,
+                        )
+                    )
                 return None
             chest_mid = round(2.0 * collar + 9.0, 1)
-            d = _Deduced(cat, g.name, {
+            if guide is not None and guide.chest_in is not None:
+                chest_ease = (
+                    BODY_TO_GARMENT_CHEST_EASE["shirt"]
+                    if guide.measurement_basis == "body"
+                    else 0.0
+                )
+                chest_rng = _shift(guide.chest_in, chest_ease)
+            else:
+                chest_rng = (chest_mid - 1.25, chest_mid + 1.25)
+            meas = {
                 "collar": (collar, collar),
-                "chest": (chest_mid - 1.25, chest_mid + 1.25),
+                "chest": chest_rng,
                 "back_length": (28.5, 30.0),
-            }, [f'{collar:g}"'])
+            }
+            if guide is not None and guide.sleeve_in is not None:
+                meas["sleeve"] = guide.sleeve_in
+            d = _Deduced(cat, g.name, meas, [f'{collar:g}"'], brand_guide_summary=guide_summary)
         else:
-            flags.append(FitFlag("conflict", cat, f"Can't parse top size '{g.size_label}' "
-                                 "(expected XS–XXL).", True, g.name))
+            if strict_parse_conflict:
+                flags.append(
+                    FitFlag(
+                        "conflict",
+                        cat,
+                        f"Can't parse top size '{g.size_label}' (expected XS–XXL).",
+                        True,
+                        g.name,
+                    )
+                )
             return None
 
     elif cat == "track_pants":
         size = parse_alpha_size(g.size_label)
         if size is None:
-            flags.append(FitFlag("conflict", cat, f"Can't parse size '{g.size_label}'.", True, g.name))
+            if strict_parse_conflict:
+                flags.append(
+                    FitFlag("conflict", cat, f"Can't parse size '{g.size_label}'.", True, g.name)
+                )
             return None
-        d = _Deduced(cat, g.name, {
-            "waist": ELASTIC_WAIST[size],
-            "inseam": ELASTIC_INSEAM[size],
-            "thigh": ELASTIC_THIGH[size],
-        }, [size])
+        waist_rng = (
+            guide.waist_in
+            if (guide is not None and guide.waist_in is not None)
+            else ELASTIC_WAIST[size]
+        )
+        inseam_rng = (
+            guide.inseam_in
+            if (guide is not None and guide.inseam_in is not None)
+            else ELASTIC_INSEAM[size]
+        )
+        thigh_rng = (
+            guide.thigh_in
+            if (guide is not None and guide.thigh_in is not None)
+            else ELASTIC_THIGH[size]
+        )
+        d = _Deduced(
+            cat,
+            g.name,
+            {
+                "waist": waist_rng,
+                "inseam": inseam_rng,
+                "thigh": thigh_rng,
+            },
+            [size],
+            brand_guide_summary=guide_summary,
+        )
 
     elif cat in TROUSER_CATEGORIES:
         waist, inseam = parse_waist_inseam(g.size_label)
+        if waist is None and guide is not None and guide.waist_in is not None:
+            waist = round((guide.waist_in[0] + guide.waist_in[1]) / 2.0, 1)
         if waist is None:
-            flags.append(FitFlag("conflict", cat, f"Can't parse waist from '{g.size_label}' "
-                                 "(expected e.g. 32x30).", True, g.name))
+            if strict_parse_conflict:
+                flags.append(
+                    FitFlag(
+                        "conflict",
+                        cat,
+                        f"Can't parse waist from '{g.size_label}' (expected e.g. 32x30).",
+                        True,
+                        g.name,
+                    )
+                )
             return None
         cut = detect_cut(g.name)
-        thigh = _shift(THIGH_AT_W32[cut], (waist - 32) * THIGH_PER_WAIST_INCH)
-        m: dict[str, Range] = {"waist": (waist, waist), "thigh": thigh}
-        if inseam is not None:
+        thigh = (
+            guide.thigh_in
+            if (guide is not None and guide.thigh_in is not None)
+            else _shift(THIGH_AT_W32[cut], (waist - 32) * THIGH_PER_WAIST_INCH)
+        )
+        waist_rng = (
+            guide.waist_in
+            if (guide is not None and guide.waist_in is not None)
+            else (waist, waist)
+        )
+        m: dict[str, Range] = {"waist": waist_rng, "thigh": thigh}
+        if inseam is not None and cat != "shorts":
             m["inseam"] = (inseam, inseam)
+        elif guide is not None and guide.inseam_in is not None and cat != "shorts":
+            m["inseam"] = guide.inseam_in
         elif cat != "shorts":
             m["inseam"] = user.inseam_range
-            flags.append(FitFlag("info", cat, f"No inseam in '{g.size_label}'; using profile "
-                                 f"inseam {user.inseam_range[0]:g}–{user.inseam_range[1]:g}in.",
-                                 False, g.name))
-        d = _Deduced(cat, g.name, m, [g.size_label])
-        if cut in ("slim", "skinny") and g.fit_feedback == "ideal" and "thigh" in user.build_notes.lower():
-            flags.append(FitFlag("conflict", cat,
-                                 f"'{g.name}' looks like a {cut} cut rated ideal, but build notes "
-                                 "say slim trousers bind on the thighs. Which is right?",
-                                 True, g.name))
+            if strict_parse_conflict:
+                flags.append(
+                    FitFlag(
+                        "info",
+                        cat,
+                        f"No inseam in '{g.size_label}'; using profile "
+                        f"inseam {user.inseam_range[0]:g}–{user.inseam_range[1]:g}in.",
+                        False,
+                        g.name,
+                    )
+                )
+        d = _Deduced(cat, g.name, m, [g.size_label], brand_guide_summary=guide_summary)
+        if (
+            strict_parse_conflict
+            and cut in ("slim", "skinny")
+            and g.fit_feedback == "ideal"
+            and "thigh" in user.build_notes.lower()
+        ):
+            flags.append(
+                FitFlag(
+                    "conflict",
+                    cat,
+                    f"'{g.name}' looks like a {cut} cut rated ideal, but build notes "
+                    "say slim trousers bind on the thighs. Which is right?",
+                    True,
+                    g.name,
+                )
+            )
 
     elif cat == "footwear":
         uk, eu = parse_shoe_size(g.size_label)
         if uk is None and eu is None:
-            flags.append(FitFlag("conflict", cat, f"Can't parse shoe size '{g.size_label}'.", True, g.name))
+            if strict_parse_conflict:
+                flags.append(
+                    FitFlag("conflict", cat, f"Can't parse shoe size '{g.size_label}'.", True, g.name)
+                )
             return None
         if uk is None:
             uk = eu - 33.5  # type: ignore[operator]
         if eu is None:
             eu = uk_to_eu(uk)
-        elif abs(uk_to_eu(uk) - eu) > 1.0:
-            flags.append(FitFlag("warning", cat, f"'{g.size_label}': UK {uk:g} and EU {eu:g} "
-                                 "don't match a standard conversion — check the label.", True, g.name))
+        elif strict_parse_conflict and abs(uk_to_eu(uk) - eu) > 1.0:
+            flags.append(
+                FitFlag(
+                    "warning",
+                    cat,
+                    f"'{g.size_label}': UK {uk:g} and EU {eu:g} "
+                    "don't match a standard conversion — check the label.",
+                    True,
+                    g.name,
+                )
+            )
         puk = (min(user.shoe_size_uk), max(user.shoe_size_uk))
         peu = (min(user.shoe_size_eu), max(user.shoe_size_eu))
-        if not puk[0] - 0.5 <= uk <= puk[1] + 0.5:
-            flags.append(FitFlag("conflict", cat, f"'{g.name}' is UK {uk:g}, outside profile UK sizes "
-                                 f"{user.shoe_size_uk}. Update profile or check the label?", True, g.name))
-        if not peu[0] - 1.0 <= eu <= peu[1] + 1.0:
-            flags.append(FitFlag("conflict", cat, f"'{g.name}' is EU {eu:g}, outside profile EU sizes "
-                                 f"{user.shoe_size_eu}.", True, g.name))
-        d = _Deduced(cat, g.name, {"uk_size": (uk, uk), "eu_size": (eu, eu)},
-                     [f"UK {uk:g}", f"EU {eu:g}"])
+        if strict_parse_conflict and not puk[0] - 0.5 <= uk <= puk[1] + 0.5:
+            flags.append(
+                FitFlag(
+                    "conflict",
+                    cat,
+                    f"'{g.name}' is UK {uk:g}, outside profile UK sizes "
+                    f"{user.shoe_size_uk}. Update profile or check the label?",
+                    True,
+                    g.name,
+                )
+            )
+        if strict_parse_conflict and not peu[0] - 1.0 <= eu <= peu[1] + 1.0:
+            flags.append(
+                FitFlag(
+                    "conflict",
+                    cat,
+                    f"'{g.name}' is EU {eu:g}, outside profile EU sizes {user.shoe_size_eu}.",
+                    True,
+                    g.name,
+                )
+            )
+        d = _Deduced(
+            cat,
+            g.name,
+            {"uk_size": (uk, uk), "eu_size": (eu, eu)},
+            [f"UK {uk:g}", f"EU {eu:g}"],
+            brand_guide_summary=guide_summary,
+        )
     else:  # pragma: no cover - guarded by Literal in config_loader
         return None
 
@@ -639,6 +1360,11 @@ def _merge(cat: str, items: list[_Deduced], flags: list[FitFlag]) -> CategoryTar
             if s not in labels:
                 labels.append(s)
     t.recommended_sizes = labels
+    brand_guides: list[str] = []
+    for i in items:
+        if i.brand_guide_summary and i.brand_guide_summary not in brand_guides:
+            brand_guides.append(i.brand_guide_summary)
+    t.brand_guides = brand_guides
     avg_w = sum(i.weight for i in items) / len(items)
     t.confidence = round(min(1.0, 0.6 + 0.15 * (len(items) - 1)) * avg_w, 2)
     return t
@@ -787,6 +1513,8 @@ def _extrapolate(targets: dict[str, CategoryTarget], flags: list[FitFlag]) -> No
                 lo, hi = lo + d, hi + d
             if cat == "shorts" and name == "inseam":
                 continue
+            if cat == "tshirt" and name == "sleeve":
+                continue
             t.measurements[name] = MeasurementRange(name, lo, hi, r.unit, r.hard_min)
         if cat == "shorts" and "waist" in t.measurements:
             w = t.measurements["waist"]
@@ -847,12 +1575,68 @@ def _body_checks(profile: ProfileConfig, targets: dict[str, CategoryTarget],
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
-def deduce_fit_profile(profile: ProfileConfig) -> FitProfile:
+def deduce_fit_profile(
+    profile: ProfileConfig,
+    wardrobe_items: Optional[Sequence[Any]] = None,
+) -> FitProfile:
     flags: list[FitFlag] = []
     by_cat: dict[str, list[_Deduced]] = {}
+
+    wi_by_name: dict[str, Any] = {}
+    for wi in wardrobe_items or ():
+        wname = (getattr(wi, "name", "") or "").strip()
+        if wname:
+            wi_by_name[wname.lower()] = wi
+
+    seen_names: set[str] = set()
     for g in profile.benchmark_garments:
-        d = _deduce_one(g, profile, flags)
+        seen_names.add(g.name.lower())
+        matched_wi = wi_by_name.get(g.name.lower())
+        d = _deduce_one(
+            g,
+            profile,
+            flags,
+            brand=getattr(matched_wi, "brand", None) or getattr(g, "brand", None),
+            size_guide=getattr(matched_wi, "size_guide", None),
+        )
         if d is not None:
+            by_cat.setdefault(d.category, []).append(d)
+
+    for wi in wardrobe_items or ():
+        wname = (getattr(wi, "name", "") or "").strip()
+        if not wname or wname.lower() in seen_names:
+            continue
+        wsize = (getattr(wi, "size_label", None) or "").strip()
+        if not wsize:
+            continue
+        raw_cat = (getattr(wi, "category", "") or "").strip().lower()
+        mapped_cat = _SINGLE_CATEGORY_FALLBACK.get(raw_cat, raw_cat)
+        if mapped_cat not in (TOP_CATEGORIES | TROUSER_CATEGORIES | {"track_pants", "footwear"}):
+            continue
+        raw_fit = getattr(wi, "fit_rating", None)
+        if raw_fit is None:
+            raw_fit = getattr(wi, "fit_feedback", None)
+        fb = normalize_fit_feedback(raw_fit)
+        try:
+            bm_wi = BenchmarkGarment(
+                name=wname,
+                brand=getattr(wi, "brand", None),
+                category=mapped_cat,  # type: ignore[arg-type]
+                size_label=wsize,
+                fit_feedback=fb,  # type: ignore[arg-type]
+            )
+        except Exception:
+            continue
+        d = _deduce_one(
+            bm_wi,
+            profile,
+            flags,
+            brand=getattr(wi, "brand", None),
+            size_guide=getattr(wi, "size_guide", None),
+            strict_parse_conflict=False,
+        )
+        if d is not None:
+            seen_names.add(wname.lower())
             by_cat.setdefault(d.category, []).append(d)
 
     targets: dict[str, CategoryTarget] = {}
@@ -888,6 +1672,9 @@ def deduce_single_garment_measurements(
     fit_feedback: Optional[str],
     profile: ProfileConfig,
     fit_profile: Optional[FitProfile] = None,
+    *,
+    brand: Optional[str] = None,
+    size_guide: Optional[Any] = None,
 ) -> Optional[dict[str, dict[str, Any]]]:
     """Deduce JSON-serializable measurement ranges for a single owned wardrobe item."""
     cat = (category or "").strip().lower()
@@ -901,11 +1688,19 @@ def deduce_single_garment_measurements(
         try:
             bm = BenchmarkGarment(
                 name=name.strip() or "Wardrobe Item",
+                brand=brand.strip() if isinstance(brand, str) and brand.strip() else None,
                 category=mapped_cat,  # type: ignore[arg-type]
                 size_label=size_label.strip(),
                 fit_feedback=fb,  # type: ignore[arg-type]
             )
-            deduced = _deduce_one(bm, profile, [])
+            deduced = _deduce_one(
+                bm,
+                profile,
+                [],
+                brand=brand,
+                size_guide=size_guide,
+                strict_parse_conflict=False,
+            )
         except Exception:
             deduced = None
 

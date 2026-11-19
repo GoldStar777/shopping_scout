@@ -1504,7 +1504,10 @@ def score_product(
     prof = profile or load_profile()
     disc = discounts_cfg or load_discounts()
     srcs = sources_cfg or load_sources()
-    fp = fit_profile or deduce_fit_profile(prof)
+    fp = fit_profile or deduce_fit_profile(
+        prof,
+        wardrobe_items=session.scalars(select(WardrobeItem)).all() if session is not None else None,
+    )
 
     if low_90d is None and session is not None and product.id is not None:
         low_90d = get_90_day_low(session, product.id)
@@ -1670,7 +1673,7 @@ def score_all_products(
     prof = load_profile()
     disc = load_discounts()
     srcs = load_sources()
-    fp = deduce_fit_profile(prof)
+    fp = deduce_fit_profile(prof, wardrobe_items=session.scalars(select(WardrobeItem)).all())
 
     taste_centroid = get_positive_taste_centroid(
         session, anchor_dir=anchor_dir, cache_path=cache_path, engine=vision_engine

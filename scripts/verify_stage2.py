@@ -199,8 +199,8 @@ class _FakeGeminiClient:
 @check("Gemini Flash self-healing discovery, .env override, structured extraction & privacy isolation")
 def _():
     assert ENV_PATH == ROOT / ".env"
-    assert DEFAULT_GEMINI_MODEL == "gemini-3.8-flash"
-    assert GEMINI_MODEL == "gemini-3.8-flash"
+    assert DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
+    assert GEMINI_MODEL == "gemini-3.5-flash-lite"
 
     inspector_src = (ROOT / "app" / "ai_inspector.py").read_text(encoding="utf-8")
     assert "gemini-2." + "5-flash" not in inspector_src
@@ -226,14 +226,16 @@ def _():
     }
 
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     try:
         with tempfile.TemporaryDirectory() as td:
             temp_cache = Path(td) / ".gemini_model_cache.json"
             ai_inspector.GEMINI_MODEL_CACHE_PATH = temp_cache
+            ai_inspector.INSPECTOR_CACHE_PATH = Path(td) / "inspector_cache.sqlite"
             reset_gemini_model_cache(clear_disk=True)
 
-            # 1) Default model ("gemini-3.8-flash") succeeds without hitting models.list()
+            # 1) Default model ("gemini-3.5-flash-lite") succeeds without hitting models.list()
             fake_img_client = _FakeGeminiClient(img_payload)
             res_img = inspect_garment_image(
                 img_bytes,
@@ -241,9 +243,10 @@ def _():
                 api_key="fake-key",
                 client=fake_img_client,
                 auto_enrich=False,
+                use_cache=False,
             )
             assert res_img.source == "gemini"
-            assert res_img.model_used == "gemini-3.8-flash"
+            assert res_img.model_used == "gemini-3.5-flash-lite"
             assert res_img.title == "Autograph Extra-Fine Merino Half-Zip"
             assert res_img.brand == "M&S" and res_img.sub_range == "Autograph"
             assert res_img.brand_display == "M&S Autograph"
@@ -252,7 +255,7 @@ def _():
             assert res_img.fabric_confidence == 88
             assert res_img.size_confidence == 62
             assert "Extra-Fine Merino" in res_img.fabric_summary
-            assert fake_img_client.models.calls[0]["model"] == "gemini-3.8-flash"
+            assert fake_img_client.models.calls[0]["model"] == "gemini-3.5-flash-lite"
             assert fake_img_client.models.list_calls == 0
 
             # 2) Optional GEMINI_MODEL override in .env / environment is honored
@@ -264,6 +267,7 @@ def _():
                 api_key="fake-key",
                 client=ovr_client,
                 auto_enrich=False,
+                use_cache=False,
             )
             assert res_ovr.source == "gemini"
             assert res_ovr.model_used == "gemini-4.1-flash"
@@ -285,7 +289,7 @@ def _():
             ]
             fb_client = _FakeGeminiClient(
                 img_payload,
-                fail_by_model={"gemini-3.8-flash": RuntimeError("404 NOT_FOUND models/gemini-3.8-flash")},
+                fail_by_model={"gemini-3.5-flash-lite": RuntimeError("404 NOT_FOUND models/gemini-3.5-flash-lite")},
                 available_models=discovered_catalog,
             )
             res_fb = inspect_garment_image(
@@ -294,11 +298,12 @@ def _():
                 api_key="fake-key",
                 client=fb_client,
                 auto_enrich=False,
+                use_cache=False,
             )
             assert res_fb.source == "gemini"
             assert res_fb.model_used == "gemini-3.9-flash"
             assert [c["model"] for c in fb_client.models.calls] == [
-                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
                 "gemini-3.9-flash",
             ]
             assert fb_client.models.list_calls == 1
@@ -314,6 +319,7 @@ def _():
                 api_key="fake-key",
                 client=mem_client,
                 auto_enrich=False,
+                use_cache=False,
             )
             assert res_mem.model_used == "gemini-3.9-flash"
             assert [c["model"] for c in mem_client.models.calls] == ["gemini-3.9-flash"]
@@ -328,6 +334,7 @@ def _():
                 api_key="fake-key",
                 client=disk_client,
                 auto_enrich=False,
+                use_cache=False,
             )
             assert res_disk.model_used == "gemini-3.9-flash"
             assert [c["model"] for c in disk_client.models.calls] == ["gemini-3.9-flash"]
@@ -433,6 +440,7 @@ def _():
     finally:
         reset_gemini_model_cache(clear_disk=False)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:
@@ -454,9 +462,11 @@ def _():
     prev_key = os.environ.pop("GEMINI_API_KEY", None)
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
     try:
         with tempfile.TemporaryDirectory() as td:
             ai_inspector.GEMINI_MODEL_CACHE_PATH = Path(td) / ".gemini_model_cache.json"
+            ai_inspector.INSPECTOR_CACHE_PATH = Path(td) / "inspector_cache.sqlite"
             reset_gemini_model_cache(clear_disk=True)
 
             # 1) Descriptive filename + offline mode
@@ -513,7 +523,7 @@ def _():
             )
             assert res_err.source == "local_fallback"
             assert [c["model"] for c in failing_client.models.calls] == [
-                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
                 "gemini-3.9-flash",
             ]
             assert failing_client.models.list_calls == 1
@@ -522,7 +532,7 @@ def _():
             assert res_err.category == "track_pants"
             assert res_err.estimated_size == "L"
 
-            # Transient 429 retries once against gemini-3.5-flash-lite without calling models.list(), then falls back cleanly
+            # Transient 429 retries once against gemini-3.8-flash without calling models.list(), then falls back cleanly
             reset_gemini_model_cache(clear_disk=True)
             rate_limit_client = _FakeGeminiClient(
                 {},
@@ -533,11 +543,12 @@ def _():
                 "castore_woven_track_pants_l.png",
                 api_key="fake-key",
                 client=rate_limit_client,
+                use_cache=False,
             )
             assert res_429.source == "local_fallback"
             assert [c["model"] for c in rate_limit_client.models.calls] == [
-                "gemini-3.8-flash",
                 "gemini-3.5-flash-lite",
+                "gemini-3.8-flash",
             ]
             assert rate_limit_client.models.list_calls == 0
             assert "429 RESOURCE_EXHAUSTED" in res_429.reasoning_notes
@@ -553,9 +564,10 @@ def _():
                 "castore_woven_track_pants_l.png",
                 api_key="fake-key",
                 client=perm_client,
+                use_cache=False,
             )
             assert res_403.source == "local_fallback"
-            assert [c["model"] for c in perm_client.models.calls] == ["gemini-3.8-flash"]
+            assert [c["model"] for c in perm_client.models.calls] == ["gemini-3.5-flash-lite"]
             assert perm_client.models.list_calls == 0
             assert "403 PERMISSION_DENIED" in res_403.reasoning_notes
 
@@ -589,6 +601,7 @@ def _():
     finally:
         reset_gemini_model_cache(clear_disk=False)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:
@@ -942,11 +955,12 @@ def _():
     prev_key = os.environ.pop("GEMINI_API_KEY", None)
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
-    orig_gemini_fn = ai_inspector._call_gemini_structured
-    orig_enrich_fn = ai_inspector.enrich_garment_from_details
+    orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
+    orig_grounded_fn = ai_inspector._call_gemini_grounded
     try:
         with tempfile.TemporaryDirectory() as td:
             ai_inspector.GEMINI_MODEL_CACHE_PATH = Path(td) / ".gemini_model_cache.json"
+            ai_inspector.INSPECTOR_CACHE_PATH = Path(td) / "inspector_cache.sqlite"
             reset_gemini_model_cache(clear_disk=True)
             paths = _copy_workspace_to_temp(Path(td))
             with _ScopedAppWorkspace(paths):
@@ -1000,45 +1014,42 @@ def _():
                         == 400
                     )
 
-                    # 3) POST /api/inspect/image mocked Gemini JSON
+                    # 3) POST /api/inspect/image mocked single-pass grounded Gemini JSON
                     os.environ["GEMINI_API_KEY"] = "test-mock-key"
 
-                    def _mock_gemini(contents, *, api_key, client=None):
-                        return {
-                            "title": "Crew Clothing Pique Polo",
-                            "brand": "Crew Clothing",
-                            "sub_range": None,
-                            "category": "shirts",
-                            "estimated_size": "M",
-                            "fabric_composition": "Heavy cotton pique",
-                            "description": "Breathable heavyweight cotton pique knit.",
-                            "title_confidence": 94,
-                            "brand_confidence": 96,
-                            "category_confidence": 92,
-                            "size_confidence": 62,
-                            "fabric_confidence": 84,
-                            "reasoning_notes": "Embroidered crossed-oars crest and pique weave visible.",
-                        }
-
-                    ai_inspector._call_gemini_structured = _mock_gemini
-                    ai_inspector.enrich_garment_from_details = (
-                        lambda b, t, category=None, image_bytes=None, **kw: ai_inspector.GarmentInspectionResult(
-                            title=t,
-                            brand=b,
-                            category=category or "shirts",
-                            fabric_composition="Heavy cotton pique",
-                            fabric_summary="Heavy cotton pique",
-                            description="Breathable heavyweight cotton pique knit.",
-                            title_confidence=94,
-                            brand_confidence=96,
-                            category_confidence=92,
-                            fabric_confidence=84,
-                            matched_url="https://www.crewclothing.co.uk/p/pique-polo",
-                            grounded=True,
-                            source="gemini",
-                            model_used="gemini-3.8-flash",
+                    def _mock_gemini_grounded(
+                        contents,
+                        *,
+                        api_key,
+                        client=None,
+                        preferred_model=None,
+                        response_schema=None,
+                    ):
+                        del contents, api_key, client, preferred_model, response_schema
+                        return (
+                            {
+                                "title": "Crew Clothing Pique Polo",
+                                "brand": "Crew Clothing",
+                                "sub_range": None,
+                                "category": "shirts",
+                                "estimated_size": "M",
+                                "fabric_composition": "Heavy cotton pique",
+                                "fabric_summary": "Heavy cotton pique",
+                                "description": "Breathable heavyweight cotton pique knit.",
+                                "matched_url": "https://www.crewclothing.co.uk/p/pique-polo",
+                                "title_confidence": 94,
+                                "brand_confidence": 96,
+                                "category_confidence": 92,
+                                "size_confidence": 62,
+                                "fabric_confidence": 84,
+                                "reasoning_notes": "Embroidered crossed-oars crest and pique weave visible.",
+                            },
+                            "gemini-3.5-flash-lite",
+                            True,
+                            "https://www.crewclothing.co.uk/p/pique-polo",
                         )
-                    )
+
+                    ai_inspector._call_gemini_grounded = _mock_gemini_grounded
                     r_gem = client.post(
                         "/api/inspect/image",
                         files={"file": ("photo.png", img_bytes, "image/png")},
@@ -1046,15 +1057,18 @@ def _():
                     assert r_gem.status_code == 200, r_gem.text
                     d_gem = r_gem.json()
                     assert d_gem["source"] == "gemini"
+                    assert d_gem["model_used"] == "gemini-3.5-flash-lite"
+                    assert d_gem["grounded"] is True
                     assert d_gem["brand_display"] == "Crew Clothing"
                     assert d_gem["brand_confidence"] == 96
                     assert d_gem["size_confidence"] == 62
                     assert d_gem["fabric_confidence"] == 84
+                    assert d_gem["size_guide"] is not None
+                    assert "Crew Clothing Size M" in d_gem["size_guide"]["display_summary"]
 
                     # 4) POST /api/inspect/url (both offline & mocked Gemini, form & JSON, blocked/invalid)
                     os.environ.pop("GEMINI_API_KEY", None)
-                    ai_inspector._call_gemini_structured = orig_gemini_fn
-                    ai_inspector.enrich_garment_from_details = orig_enrich_fn
+                    ai_inspector._call_gemini_grounded = orig_grounded_fn
 
                     local_url = f"http://127.0.0.1:{server.server_port}/hollister/relaxed-fleece-hoodie"
                     r_url_form = client.post("/api/inspect/url", data={"url": local_url})
@@ -1180,8 +1194,8 @@ def _():
     finally:
         reset_gemini_model_cache(clear_disk=False)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
-        ai_inspector._call_gemini_structured = orig_gemini_fn
-        ai_inspector.enrich_garment_from_details = orig_enrich_fn
+        ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
+        ai_inspector._call_gemini_grounded = orig_grounded_fn
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:

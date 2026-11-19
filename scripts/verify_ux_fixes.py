@@ -35,11 +35,14 @@ from sqlalchemy.orm import Session  # noqa: E402
 import app.ai_inspector as ai_inspector  # noqa: E402
 import app.main as main_mod  # noqa: E402
 from app.ai_inspector import (  # noqa: E402
+    DEFAULT_GEMINI_FALLBACK_MODEL,
     DEFAULT_GEMINI_LITE_MODEL,
     DEFAULT_GEMINI_MODEL,
     GEMINI_HTTP_TIMEOUT_MS,
     GEMINI_MODEL,
+    INSPECTOR_CACHE_PATH,
     NO_API_KEY_MESSAGE,
+    InspectorCache,
     _prepare_image_for_gemini,
     discover_best_flash_model,
     enrich_garment_from_details,
@@ -47,6 +50,8 @@ from app.ai_inspector import (  # noqa: E402
     inspect_garment_url,
     is_screenshot_filename,
     reset_gemini_model_cache,
+    reset_inspector_cache,
+    resolve_brand_size_guide,
 )
 from app.config_loader import CONFIG_DIR, ProfileConfig, load_all_configs  # noqa: E402
 from app.database import (  # noqa: E402
@@ -59,6 +64,7 @@ from app.database import (  # noqa: E402
     init_db,
 )
 from app.fit_engine import (  # noqa: E402
+    BUILTIN_BRAND_SIZE_CHARTS,
     FIT_RATING_SCALE,
     FIT_RATING_TO_FEEDBACK,
     combine_wardrobe_notes,
@@ -408,9 +414,10 @@ def _():
 # ------------------------------------------------------------------ Check 3
 @check("AI Inspector self-healing discovery, HttpOptions timeout, no-key fast fallback & screenshot cleanup")
 def _():
-    assert DEFAULT_GEMINI_MODEL == "gemini-3.8-flash"
+    assert DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
+    assert DEFAULT_GEMINI_FALLBACK_MODEL == "gemini-3.8-flash"
     assert DEFAULT_GEMINI_LITE_MODEL == "gemini-3.5-flash-lite"
-    assert GEMINI_MODEL == "gemini-3.8-flash"
+    assert GEMINI_MODEL == "gemini-3.5-flash-lite"
     assert GEMINI_HTTP_TIMEOUT_MS == 12_000
     assert main_mod.INSPECT_ENDPOINT_TIMEOUT_SECONDS == 25.0
 
@@ -421,6 +428,7 @@ def _():
     captured_clients: list[dict] = []
     orig_client_cls = real_genai.Client
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
 
     class _SpyClient:
@@ -465,7 +473,7 @@ def _():
         def _generate_content(self, *, model, contents, config):
             del contents, config
             self.calls.append(model)
-            if model == "gemini-3.8-flash":
+            if model == "gemini-3.5-flash-lite":
                 raise ClientError(
                     404,
                     {"error": {"code": 404, "status": "NOT_FOUND", "message": "Model not found"}},
@@ -482,14 +490,15 @@ def _():
     try:
         with tempfile.TemporaryDirectory() as td:
             ai_inspector.GEMINI_MODEL_CACHE_PATH = Path(td) / ".gemini_model_cache.json"
+            ai_inspector.INSPECTOR_CACHE_PATH = Path(td) / "inspector_cache.sqlite"
             reset_gemini_model_cache(clear_disk=True)
 
             real_genai.Client = _SpyClient  # type: ignore[misc]
             res_spy = inspect_garment_image(
-                img_bytes, "reiss_merino.png", api_key="spy-key", auto_enrich=False
+                img_bytes, "reiss_merino.png", api_key="spy-key", auto_enrich=False, use_cache=False
             )
             assert res_spy.source == "gemini"
-            assert res_spy.model_used == "gemini-3.8-flash"
+            assert res_spy.model_used == "gemini-3.5-flash-lite"
             assert len(captured_clients) == 1
             opts = captured_clients[0]["http_options"]
             assert opts is not None and opts.timeout == 12_000
@@ -502,14 +511,16 @@ def _():
                 api_key="spy-key",
                 client=healing_client,
                 auto_enrich=False,
+                use_cache=False,
             )
             assert res_heal.source == "gemini"
             assert res_heal.model_used == "gemini-3.9-flash"
-            assert healing_client.calls == ["gemini-3.8-flash", "gemini-3.9-flash"]
+            assert healing_client.calls == ["gemini-3.5-flash-lite", "gemini-3.9-flash"]
             assert healing_client.list_calls == 1
     finally:
         reset_gemini_model_cache(clear_disk=False)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:
@@ -528,6 +539,7 @@ def _():
             "Screenshot 2026-11-18 at 23.45.12.png",
             api_key="",
             vision_engine=vis,
+            use_cache=False,
         )
         elapsed = time.monotonic() - t0
         assert elapsed < 1.0, f"No-key fallback took {elapsed:.2f}s"
@@ -543,7 +555,7 @@ def _():
             "Screenshot_20261118_120000.jpg",
         ):
             assert is_screenshot_filename(s_fn)
-            r_s = inspect_garment_image(img_bytes, s_fn, api_key="", use_vision_hints=False)
+            r_s = inspect_garment_image(img_bytes, s_fn, api_key="", use_vision_hints=False, use_cache=False)
             assert r_s.title == "Uploaded Garment", (s_fn, r_s.title)
 
         res_url_nokey = inspect_garment_url(
@@ -562,11 +574,15 @@ def _():
     orig_url_fn = main_mod.inspect_garment_url
 
     def _slow_img(*args, **kwargs):
-        time.sleep(1.0)
+        time.sleep(0.35)
+        kwargs.setdefault("api_key", "")
+        kwargs.setdefault("use_cache", False)
         return orig_img_fn(*args, **kwargs)
 
     def _slow_url(*args, **kwargs):
-        time.sleep(1.0)
+        time.sleep(0.35)
+        kwargs.setdefault("api_key", "")
+        kwargs.setdefault("fetch_page", False)
         return orig_url_fn(*args, **kwargs)
 
     try:
@@ -858,12 +874,14 @@ def _():
             return SimpleNamespace(text=valid_json)
 
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     try:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             cache_path = td_path / ".gemini_model_cache.json"
             ai_inspector.GEMINI_MODEL_CACHE_PATH = cache_path
+            ai_inspector.INSPECTOR_CACHE_PATH = td_path / "inspector_cache.sqlite"
             reset_gemini_model_cache(clear_disk=True)
 
             # Inspect 2400x3000 RGBA PNG -> Gemini receives compressed <=1024px JPEG Part
@@ -874,9 +892,10 @@ def _():
                 api_key="spy-key",
                 client=spy_payload_client,
                 auto_enrich=False,
+                use_cache=False,
             )
             assert res_comp.source == "gemini"
-            assert res_comp.model_used == "gemini-3.8-flash"
+            assert res_comp.model_used == "gemini-3.5-flash-lite"
             part = spy_payload_client.captured_contents[0][0]
             assert part.inline_data is not None
             assert part.inline_data.mime_type == "image/jpeg"
@@ -930,30 +949,31 @@ def _():
                     with Image.open(saved_wish_file) as disk_wish:
                         assert disk_wish.size == (2400, 3000)
 
-            # (b1) 503 UNAVAILABLE on gemini-3.8-flash -> retries once on gemini-3.5-flash-lite and succeeds
+            # (b1) 503 UNAVAILABLE on gemini-3.5-flash-lite -> fails over once to gemini-3.8-flash and succeeds
             reset_gemini_model_cache(clear_disk=True)
             err_503 = ServerError(
                 503,
                 {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Model overloaded"}},
             )
-            client_503 = _PayloadSpyClient(fail_map={"gemini-3.8-flash": err_503})
+            client_503 = _PayloadSpyClient(fail_map={"gemini-3.5-flash-lite": err_503})
             res_503 = inspect_garment_image(
                 small_png_bytes,
                 "reiss_merino.png",
                 api_key="spy-key",
                 client=client_503,
                 auto_enrich=False,
+                use_cache=False,
             )
             assert res_503.source == "gemini"
-            assert res_503.model_used == "gemini-3.5-flash-lite"
-            assert client_503.calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+            assert res_503.model_used == "gemini-3.8-flash"
+            assert client_503.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
             assert client_503.list_calls == 0
             assert not cache_path.exists(), "Transient 503 fallback must not pollute primary cache"
 
-            # (b2) httpx.ReadTimeout on gemini-3.8-flash -> retries once on gemini-3.5-flash-lite and succeeds
+            # (b2) httpx.ReadTimeout on gemini-3.5-flash-lite -> fails over once to gemini-3.8-flash and succeeds
             reset_gemini_model_cache(clear_disk=True)
             client_timeout = _PayloadSpyClient(
-                fail_map={"gemini-3.8-flash": httpx.ReadTimeout("read timed out")}
+                fail_map={"gemini-3.5-flash-lite": httpx.ReadTimeout("read timed out")}
             )
             res_to = inspect_garment_image(
                 small_png_bytes,
@@ -961,37 +981,39 @@ def _():
                 api_key="spy-key",
                 client=client_timeout,
                 auto_enrich=False,
+                use_cache=False,
             )
             assert res_to.source == "gemini"
-            assert res_to.model_used == "gemini-3.5-flash-lite"
-            assert client_timeout.calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+            assert res_to.model_used == "gemini-3.8-flash"
+            assert client_timeout.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
             assert client_timeout.list_calls == 0
             assert not cache_path.exists()
 
-            # (b3) 429 RESOURCE_EXHAUSTED on gemini-3.8-flash -> retries once on gemini-3.5-flash-lite and succeeds
+            # (b3) 429 RESOURCE_EXHAUSTED on gemini-3.5-flash-lite -> fails over once to gemini-3.8-flash and succeeds
             reset_gemini_model_cache(clear_disk=True)
             err_429 = ClientError(
                 429,
                 {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}},
             )
-            client_429 = _PayloadSpyClient(fail_map={"gemini-3.8-flash": err_429})
+            client_429 = _PayloadSpyClient(fail_map={"gemini-3.5-flash-lite": err_429})
             res_429 = inspect_garment_image(
                 small_png_bytes,
                 "reiss_merino.png",
                 api_key="spy-key",
                 client=client_429,
                 auto_enrich=False,
+                use_cache=False,
             )
             assert res_429.source == "gemini"
-            assert res_429.model_used == "gemini-3.5-flash-lite"
-            assert client_429.calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+            assert res_429.model_used == "gemini-3.8-flash"
+            assert client_429.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
             assert client_429.list_calls == 0
 
-            # (b4) 503 on gemini-3.8-flash + 404 on gemini-3.5-flash-lite -> discover_best_flash_model(..., prefer_lite=True)
+            # (b4) 503 on gemini-3.5-flash-lite + 404 on gemini-3.8-flash -> discover_best_flash_model(prefer_lite=False, write_cache=False)
             reset_gemini_model_cache(clear_disk=True)
             err_404 = ClientError(
                 404,
-                {"error": {"code": 404, "status": "NOT_FOUND", "message": "Lite model not found"}},
+                {"error": {"code": 404, "status": "NOT_FOUND", "message": "Fallback model not found"}},
             )
             lite_catalog = [
                 SimpleNamespace(name="models/gemini-3.9-flash", supported_actions=["generateContent"]),
@@ -1004,8 +1026,8 @@ def _():
 
             client_lite_404 = _PayloadSpyClient(
                 fail_map={
-                    "gemini-3.8-flash": err_503,
-                    "gemini-3.5-flash-lite": err_404,
+                    "gemini-3.5-flash-lite": err_503,
+                    "gemini-3.8-flash": err_404,
                 },
                 available_models=lite_catalog,
             )
@@ -1015,23 +1037,24 @@ def _():
                 api_key="spy-key",
                 client=client_lite_404,
                 auto_enrich=False,
+                use_cache=False,
             )
             assert res_disc_lite.source == "gemini"
-            assert res_disc_lite.model_used == "gemini-3.6-flash-lite"
+            assert res_disc_lite.model_used == "gemini-3.9-flash"
             assert client_lite_404.calls == [
-                "gemini-3.8-flash",
                 "gemini-3.5-flash-lite",
-                "gemini-3.6-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-3.9-flash",
             ]
             assert client_lite_404.list_calls == 1
             assert not cache_path.exists()
 
-            # (b5) Both primary and flash-lite failing with 503 -> clean local fallback with chained errors
+            # (b5) Both primary and failover failing with 503 -> clean local fallback with chained errors
             reset_gemini_model_cache(clear_disk=True)
             client_both_503 = _PayloadSpyClient(
                 fail_map={
-                    "gemini-3.8-flash": err_503,
                     "gemini-3.5-flash-lite": err_503,
+                    "gemini-3.8-flash": err_503,
                 }
             )
             res_both_fail = inspect_garment_image(
@@ -1040,15 +1063,17 @@ def _():
                 api_key="spy-key",
                 use_vision_hints=False,
                 client=client_both_503,
+                use_cache=False,
             )
             assert res_both_fail.source == "local_fallback"
-            assert client_both_503.calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+            assert client_both_503.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
             assert client_both_503.list_calls == 0
-            assert "gemini-3.8-flash" in res_both_fail.reasoning_notes
             assert "gemini-3.5-flash-lite" in res_both_fail.reasoning_notes
+            assert "gemini-3.8-flash" in res_both_fail.reasoning_notes
     finally:
         reset_gemini_model_cache(clear_disk=True)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:
@@ -1209,15 +1234,18 @@ def _():
     cfg = load_all_configs()
     img_bytes = _png_bytes((24, 38, 72), (225, 225, 225))
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     prev_key = os.environ.pop("GEMINI_API_KEY", None)
 
     class _GroundedSpyClient:
         init_count = 0
+        instances: list["_GroundedSpyClient"] = []
 
         def __init__(self, *, api_key=None, http_options=None, **kwargs):
             del api_key, http_options, kwargs
             type(self).init_count += 1
+            type(self).instances.append(self)
             self.calls: list[dict] = []
             self.models = SimpleNamespace(generate_content=self._generate_content)
 
@@ -1232,6 +1260,7 @@ def _():
                             "brand": "Hollister",
                             "sub_range": None,
                             "category": "hoodie_sweatshirt",
+                            "estimated_size": "M",
                             "fabric_composition": "70% Cotton, 30% Recycled Polyester",
                             "fabric_summary": "70% Cotton / 30% Recycled Polyester heavyweight fleece",
                             "description": "Soft brushed fleece pullover hoodie with double-lined hood.",
@@ -1239,6 +1268,7 @@ def _():
                             "title_confidence": 93,
                             "brand_confidence": 96,
                             "category_confidence": 95,
+                            "size_confidence": 88,
                             "fabric_confidence": 94,
                             "reasoning_notes": "Verified from Hollister product specification.",
                         }
@@ -1397,6 +1427,7 @@ def _():
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             ai_inspector.GEMINI_MODEL_CACHE_PATH = td_path / ".gemini_model_cache.json"
+            ai_inspector.INSPECTOR_CACHE_PATH = td_path / "inspector_cache.sqlite"
             reset_gemini_model_cache(clear_disk=True)
 
             # 1) Direct enrich_garment_from_details uses tools=[{"google_search": {}}] and returns grounded fields
@@ -1408,6 +1439,7 @@ def _():
                 image_bytes=img_bytes,
                 api_key="fake-key",
                 client=direct_client,
+                use_cache=False,
             )
             assert res_direct.source == "gemini"
             assert res_direct.grounded is True
@@ -1439,6 +1471,7 @@ def _():
                 "Merino Half-Zip",
                 api_key="fake-key",
                 client=conflict_client,
+                use_cache=False,
             )
             assert res_conflict.grounded is True
             assert res_conflict.matched_url == "https://www.crewclothing.co.uk/p/merino-half-zip"
@@ -1452,6 +1485,7 @@ def _():
                 "Merino Quarter-Zip",
                 api_key="fake-key",
                 client=noground_client,
+                use_cache=False,
             )
             assert res_noground.source == "gemini"
             assert res_noground.grounded is False
@@ -1460,29 +1494,39 @@ def _():
             assert noground_client.calls[0]["tools"] is not None
             assert noground_client.calls[1]["tools"] is None
 
-            # 4) inspect_garment_image automatically triggers grounded lookup when brand+title >= 55% with 1 client
+            # 4) inspect_garment_image performs ONE single unified grounded call when brand+title >= 55%
+            reset_inspector_cache()
             _GroundedSpyClient.init_count = 0
+            _GroundedSpyClient.instances.clear()
             real_genai.Client = _GroundedSpyClient  # type: ignore[misc]
             res_auto = inspect_garment_image(img_bytes, "hollister_hoodie.png", api_key="fake-key")
             assert _GroundedSpyClient.init_count == 1
+            assert len(_GroundedSpyClient.instances[-1].calls) == 1
             assert res_auto.source == "gemini"
+            assert res_auto.model_used == "gemini-3.5-flash-lite"
             assert res_auto.grounded is True
+            assert res_auto.cached is False
             assert res_auto.estimated_size == "M"
             assert res_auto.size_confidence == 88
             assert res_auto.fabric_composition == "70% Cotton, 30% Recycled Polyester"
             assert res_auto.fabric_confidence == 94
             assert res_auto.matched_url == "https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie"
+            assert res_auto.size_guide is not None
+            assert "Hollister Size M" in res_auto.size_guide.display_summary
             real_genai.Client = orig_client_cls  # type: ignore[misc]
 
-            # 5) Low-confidence / generic image skips grounded lookup (only 1 call)
+            # 5) Low-confidence / generic image disables grounding fields cleanly (only 1 call)
+            reset_inspector_cache()
             low_client = _LowConfImageClient()
             res_low = inspect_garment_image(
                 img_bytes, "photo.png", api_key="fake-key", client=low_client
             )
             assert len(low_client.calls) == 1
             assert res_low.grounded is False
+            assert res_low.matched_url is None
 
             # 6) POST /api/inspect/enrich endpoint (form, JSON, item_id photo attachment, 400 blank)
+            reset_inspector_cache()
             paths = _copy_workspace_to_temp(td_path / "ws")
             os.environ["GEMINI_API_KEY"] = "fake-key"
             real_genai.Client = _GroundedSpyClient  # type: ignore[misc]
@@ -1530,6 +1574,7 @@ def _():
     finally:
         reset_gemini_model_cache(clear_disk=True)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
         real_genai.Client = orig_client_cls  # type: ignore[misc]
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
@@ -1641,6 +1686,495 @@ def _():
                     assert saved.fit_rating == 4
 
     return "Copy-to-Notes, Re-enrich UI, single Clear All & Category/Fit/Unknown-Brand validation OK"
+
+
+# ------------------------------------------------------------------ Check 9
+@check("Single-pass grounded inspection, SQLite SHA-256 cache, 429 failover & brand size guide resolution into fit_engine")
+def _():
+    import google.genai as real_genai
+    from google.genai.errors import ClientError
+
+    cfg = load_all_configs()
+    orig_client_cls = real_genai.Client
+    orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
+    prev_model_env = os.environ.pop("GEMINI_MODEL", None)
+    prev_key = os.environ.pop("GEMINI_API_KEY", None)
+
+    class _SinglePassGroundedSpy:
+        init_count = 0
+        instances: list["_SinglePassGroundedSpy"] = []
+
+        def __init__(self, *, api_key=None, http_options=None, **kwargs):
+            del api_key, http_options, kwargs
+            type(self).init_count += 1
+            type(self).instances.append(self)
+            self.calls: list[dict] = []
+            self.models = SimpleNamespace(generate_content=self._generate_content)
+
+        def _generate_content(self, *, model, contents, config):
+            self.calls.append({"model": model, "contents": contents, "config": config})
+            tools = getattr(config, "tools", None)
+            if not tools:
+                raise AssertionError("Expected google_search grounding tool in single-pass inspect call")
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "title": "Lyle & Scott Harrington Jacket",
+                        "brand": "Lyle & Scott",
+                        "sub_range": None,
+                        "category": "outerwear",
+                        "estimated_size": "M",
+                        "fabric_composition": "100% Cotton Twill shell, Cotton Tartan lining",
+                        "fabric_summary": "100% Cotton Twill shell — durable water-repellent weave",
+                        "description": "Classic navy Harrington jacket with funnel collar and golden eagle crest.",
+                        "matched_url": "https://www.lyleandscott.com/uk/harrington-jacket-navy",
+                        "title_confidence": 92,
+                        "brand_confidence": 95,
+                        "category_confidence": 94,
+                        "size_confidence": 90,
+                        "fabric_confidence": 91,
+                        "reasoning_notes": "Golden eagle crest and funnel neck matched via Google Search.",
+                    }
+                ),
+                candidates=[
+                    SimpleNamespace(
+                        grounding_metadata=SimpleNamespace(
+                            grounding_chunks=[
+                                SimpleNamespace(
+                                    web=SimpleNamespace(
+                                        uri="https://www.lyleandscott.com/uk/harrington-jacket-navy"
+                                    )
+                                )
+                            ]
+                        )
+                    )
+                ],
+            )
+
+        def close(self):
+            return None
+
+    class _RateLimitFailoverSpy:
+        def __init__(self):
+            self.calls: list[str] = []
+            self.list_calls = 0
+            self.models = SimpleNamespace(
+                generate_content=self._generate_content,
+                list=self._list_models,
+            )
+
+        def _list_models(self):
+            self.list_calls += 1
+            return []
+
+        def _generate_content(self, *, model, contents, config):
+            del contents, config
+            self.calls.append(model)
+            if model == "gemini-3.5-flash-lite":
+                raise ClientError(
+                    429,
+                    {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Free-tier RPM quota exceeded"}},
+                )
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "title": "Crew Clothing Waxed Field Jacket",
+                        "brand": "Crew Clothing",
+                        "sub_range": None,
+                        "category": "outerwear",
+                        "estimated_size": "M",
+                        "fabric_composition": "100% Waxed Cotton",
+                        "fabric_summary": "100% Waxed Cotton canvas",
+                        "description": "Navy waxed cotton field jacket.",
+                        "matched_url": "https://www.crewclothing.co.uk/p/waxed-jacket",
+                        "title_confidence": 90,
+                        "brand_confidence": 92,
+                        "category_confidence": 93,
+                        "size_confidence": 85,
+                        "fabric_confidence": 88,
+                        "reasoning_notes": "Recovered via gemini-3.8-flash failover.",
+                    }
+                ),
+                candidates=[
+                    SimpleNamespace(
+                        grounding_metadata=SimpleNamespace(
+                            grounding_chunks=[
+                                SimpleNamespace(
+                                    web=SimpleNamespace(uri="https://www.crewclothing.co.uk/p/waxed-jacket")
+                                )
+                            ]
+                        )
+                    )
+                ],
+            )
+
+    class _UnknownBrandSizeGuideClient:
+        def __init__(self):
+            self.calls: list[dict] = []
+            self.models = SimpleNamespace(generate_content=self._generate_content)
+
+        def _generate_content(self, *, model, contents, config):
+            self.calls.append({"model": model, "contents": contents, "config": config})
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "chest_cm_min": 99.0,
+                        "chest_cm_max": 104.0,
+                        "chest_in_min": 39.0,
+                        "chest_in_max": 41.0,
+                        "waist_cm_min": None,
+                        "waist_cm_max": None,
+                        "waist_in_min": None,
+                        "waist_in_max": None,
+                        "sleeve_cm_min": 65.0,
+                        "sleeve_cm_max": 66.5,
+                        "sleeve_in_min": 25.6,
+                        "sleeve_in_max": 26.2,
+                        "inseam_cm_min": None,
+                        "inseam_cm_max": None,
+                        "inseam_in_min": None,
+                        "inseam_in_max": None,
+                        "back_length_cm_min": 74.0,
+                        "back_length_cm_max": 76.0,
+                        "back_length_in_min": 29.1,
+                        "back_length_in_max": 29.9,
+                        "measurement_basis": "body",
+                        "notes": "Barbour official men's jacket size chart (M = 39-41 in chest).",
+                    }
+                )
+            )
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cache_model_path = td_path / ".gemini_model_cache.json"
+            inspector_cache_db = td_path / "inspector_cache.sqlite"
+            ai_inspector.GEMINI_MODEL_CACHE_PATH = cache_model_path
+            ai_inspector.INSPECTOR_CACHE_PATH = inspector_cache_db
+            reset_gemini_model_cache(clear_disk=True)
+            reset_inspector_cache()
+
+            lyle_img = _png_bytes((22, 34, 58), (210, 175, 65))
+            other_img = _png_bytes((40, 62, 48), (225, 225, 225))
+
+            # (a) Single-pass unified inspection + SQLite SHA-256 cache hit on repeat upload
+            single_spy = _SinglePassGroundedSpy()
+            res1 = inspect_garment_image(
+                lyle_img,
+                "IMG_9901.png",
+                api_key="fake-key",
+                client=single_spy,
+            )
+            assert len(single_spy.calls) == 1, f"Expected 1 unified API call, got {len(single_spy.calls)}"
+            assert single_spy.calls[0]["model"] == "gemini-3.5-flash-lite"
+            assert res1.source == "gemini"
+            assert res1.model_used == "gemini-3.5-flash-lite"
+            assert res1.grounded is True
+            assert res1.cached is False
+            assert res1.brand == "Lyle & Scott"
+            assert res1.estimated_size == "M"
+            assert res1.matched_url == "https://www.lyleandscott.com/uk/harrington-jacket-navy"
+            assert res1.size_guide is not None
+            assert 'Lyle & Scott Size M → Chest 96–101cm / 38–40"' in res1.size_guide.display_summary
+
+            # Repeat upload of exact same image bytes -> 0 new API calls, cached=True
+            res2 = inspect_garment_image(
+                lyle_img,
+                "renamed_harrington.png",
+                api_key="fake-key",
+                client=single_spy,
+            )
+            assert len(single_spy.calls) == 1, "Repeat upload must hit SHA-256 SQLite cache with 0 API calls"
+            assert res2.cached is True
+            assert res2.source == "gemini"
+            assert res2.title == res1.title
+            assert res2.matched_url == res1.matched_url
+            assert res2.size_guide is not None
+
+            # Re-enrich lookup for cached (brand, title) -> 0 new API calls
+            res_enr = enrich_garment_from_details(
+                "Lyle & Scott",
+                "Harrington Jacket",
+                category="outerwear",
+                size_label="M",
+                api_key="fake-key",
+                client=single_spy,
+            )
+            assert len(single_spy.calls) == 1, "(brand, title) enrich lookup must hit SQLite cache with 0 API calls"
+            assert res_enr.cached is True
+            assert res_enr.size_guide is not None
+
+            assert inspector_cache_db.is_file()
+            c_conn = sqlite3.connect(inspector_cache_db)
+            try:
+                img_cnt = c_conn.execute("SELECT COUNT(*) FROM image_inspection_cache").fetchone()[0]
+                enr_cnt = c_conn.execute("SELECT COUNT(*) FROM product_enrichment_cache").fetchone()[0]
+            finally:
+                c_conn.close()
+            assert img_cnt >= 1 and enr_cnt >= 1
+
+            # (b) 429 RESOURCE_EXHAUSTED failover from gemini-3.5-flash-lite -> gemini-3.8-flash
+            failover_client = _RateLimitFailoverSpy()
+            res_429 = inspect_garment_image(
+                other_img,
+                "crew_jacket.png",
+                api_key="fake-key",
+                client=failover_client,
+                use_cache=False,
+            )
+            assert res_429.source == "gemini"
+            assert res_429.model_used == "gemini-3.8-flash"
+            assert res_429.grounded is True
+            assert failover_client.calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+            assert failover_client.list_calls == 0
+            assert not cache_model_path.exists()
+
+            # (c) Brand-specific size guide resolution & fit_engine.py integration
+            expected_9 = [
+                "Lyle & Scott",
+                "Crew Clothing",
+                "Castore",
+                "Gymshark",
+                "M&S",
+                "Uniqlo",
+                "Reiss",
+                "Hollister",
+                "Adidas",
+            ]
+            for b_name in expected_9:
+                g_b = resolve_brand_size_guide(b_name, "outerwear", "M", allow_gemini=False)
+                assert g_b is not None, f"Built-in chart missing for {b_name}"
+                assert g_b.source == "builtin", (b_name, g_b.source)
+                assert g_b.chest_cm is not None and g_b.chest_in is not None
+
+            g_lyle = resolve_brand_size_guide("Lyle & Scott", "outerwear", "M", allow_gemini=False)
+            assert g_lyle is not None
+            assert g_lyle.chest_cm == (96.0, 101.0)
+            assert g_lyle.chest_in == (38.0, 40.0)
+            assert g_lyle.sleeve_in == (25.2, 25.8)
+            assert 'Lyle & Scott Size M → Chest 96–101cm / 38–40"' in g_lyle.display_summary
+
+            g_ms = resolve_brand_size_guide("M&S Autograph", "smart_trousers", "32x30", allow_gemini=False)
+            assert g_ms is not None
+            assert g_ms.source == "builtin"
+            assert g_ms.waist_cm == (81.3, 81.3)
+            assert g_ms.waist_in == (32.0, 32.0)
+            assert g_ms.inseam_in == (30.0, 30.0)
+            assert 'M&S Autograph Size 32x30 → Waist 81.3cm / 32"' in g_ms.display_summary
+
+            # Unknown brand lookup -> 1 Gemini call then SQLite cache hit (0 API calls)
+            barbour_spy = _UnknownBrandSizeGuideClient()
+            g_barbour_1 = resolve_brand_size_guide(
+                "Barbour", "outerwear", "M", allow_gemini=True, api_key="fake-key", client=barbour_spy
+            )
+            assert g_barbour_1 is not None
+            assert len(barbour_spy.calls) == 1
+            assert g_barbour_1.source in ("gemini", "gemini_grounded")
+            assert g_barbour_1.chest_cm == (99.0, 104.0)
+            g_barbour_2 = resolve_brand_size_guide(
+                "Barbour", "outerwear", "M", allow_gemini=False, api_key=""
+            )
+            assert g_barbour_2 is not None
+            assert g_barbour_2.source == "cache"
+            assert g_barbour_2.chest_in == (39.0, 41.0)
+            assert len(barbour_spy.calls) == 1
+
+            # Feed Lyle & Scott Size M directly into fit_engine.py (differs from generic outerwear M 43.5-46")
+            generic_outerwear_m = deduce_single_garment_measurements(
+                "Generic Outerwear", "outerwear", "M", "ideal", cfg.profile
+            )
+            assert generic_outerwear_m is not None
+            assert generic_outerwear_m["chest"]["min"] == 43.5
+            assert generic_outerwear_m["chest"]["max"] == 46.0
+            assert "sleeve" not in generic_outerwear_m
+
+            lyle_outerwear_m = deduce_single_garment_measurements(
+                "Lyle & Scott Harrington",
+                "outerwear",
+                "M",
+                "ideal",
+                cfg.profile,
+                brand="Lyle & Scott",
+                size_guide=g_lyle,
+            )
+            assert lyle_outerwear_m is not None
+            assert lyle_outerwear_m["chest"]["min"] == 43.0
+            assert lyle_outerwear_m["chest"]["max"] == 45.0
+            assert lyle_outerwear_m["sleeve"]["min"] == 25.2
+            assert lyle_outerwear_m["sleeve"]["max"] == 25.8
+
+            lyle_item = WardrobeItem(
+                name="Lyle & Scott Harrington",
+                brand="Lyle & Scott",
+                category="outerwear",
+                size_label="M",
+                fit_feedback="ideal",
+                fit_rating=5,
+                size_guide=g_lyle.model_dump(mode="json"),
+            )
+            fp_lyle = deduce_fit_profile(cfg.profile, wardrobe_items=[lyle_item])
+            out_target = fp_lyle.targets["outerwear"]
+            assert out_target.extrapolated_from is None
+            assert out_target.measurements["chest"].min == 43.0
+            assert out_target.measurements["chest"].max == 45.0
+            assert out_target.measurements["sleeve"].min == 25.2
+            assert out_target.measurements["sleeve"].max == 25.8
+            assert any("Lyle & Scott Size M" in bg for bg in out_target.brand_guides)
+
+            # Verify legacy DB ALTER TABLE migration adds wardrobe_items.size_guide cleanly
+            legacy_sg_db = td_path / "legacy_sg.db"
+            eng_legacy = create_engine(f"sqlite:///{legacy_sg_db}", future=True)
+            try:
+                with eng_legacy.begin() as conn:
+                    conn.exec_driver_sql(
+                        """
+                        CREATE TABLE wardrobe_items (
+                            id INTEGER PRIMARY KEY,
+                            name VARCHAR(255) NOT NULL,
+                            brand VARCHAR(120),
+                            category VARCHAR(50) NOT NULL,
+                            size_label VARCHAR(50),
+                            fit_feedback VARCHAR(50),
+                            colour VARCHAR(50),
+                            is_benchmark BOOLEAN NOT NULL DEFAULT 0,
+                            use_as_visual_anchor BOOLEAN NOT NULL DEFAULT 1,
+                            image_path VARCHAR(500),
+                            embedding BLOB,
+                            measurements JSON,
+                            notes TEXT,
+                            rating INTEGER NOT NULL DEFAULT 4,
+                            user_notes TEXT,
+                            fabric_summary TEXT,
+                            fit_notes TEXT,
+                            fit_rating INTEGER,
+                            created_at DATETIME
+                        )
+                        """
+                    )
+            finally:
+                eng_legacy.dispose()
+
+            migrated_eng = init_db(legacy_sg_db)
+            try:
+                migrated_cols = {c["name"] for c in inspect(migrated_eng).get_columns("wardrobe_items")}
+                assert "size_guide" in migrated_cols
+            finally:
+                migrated_eng.dispose()
+
+            # End-to-end API & UI integration via FastAPI TestClient
+            ws_paths = _copy_workspace_to_temp(td_path / "ws")
+            os.environ["GEMINI_API_KEY"] = "fake-key"
+            reset_inspector_cache()
+            _SinglePassGroundedSpy.init_count = 0
+            _SinglePassGroundedSpy.instances.clear()
+            real_genai.Client = _SinglePassGroundedSpy  # type: ignore[misc]
+            with _ScopedAppWorkspace(ws_paths):
+                with TestClient(app) as client:
+                    # 1) GET /api/size-guide
+                    sg_resp = client.get(
+                        "/api/size-guide",
+                        params={"brand": "Lyle & Scott", "category": "outerwear", "size_label": "M"},
+                    )
+                    assert sg_resp.status_code == 200, sg_resp.text
+                    sg_json = sg_resp.json()
+                    assert sg_json["resolved"] is True
+                    assert 'Lyle & Scott Size M → Chest 96–101cm / 38–40"' in sg_json["display"]
+
+                    # 2) POST /api/inspect/image single pass + repeat SHA-256 cache hit
+                    api_img = _png_bytes((15, 25, 45), (200, 170, 60))
+                    r_up1 = client.post(
+                        "/api/inspect/image",
+                        files={"file": ("jacket1.png", api_img, "image/png")},
+                    )
+                    assert r_up1.status_code == 200, r_up1.text
+                    j_up1 = r_up1.json()
+                    assert j_up1["cached"] is False
+                    assert j_up1["grounded"] is True
+                    assert j_up1["model_used"] == "gemini-3.5-flash-lite"
+                    assert j_up1["size_guide"] is not None
+                    assert _SinglePassGroundedSpy.init_count == 1
+                    assert len(_SinglePassGroundedSpy.instances[-1].calls) == 1
+
+                    r_up2 = client.post(
+                        "/api/inspect/image",
+                        files={"file": ("jacket2.png", api_img, "image/png")},
+                    )
+                    assert r_up2.status_code == 200, r_up2.text
+                    j_up2 = r_up2.json()
+                    assert j_up2["cached"] is True
+                    assert j_up2["title"] == j_up1["title"]
+                    assert _SinglePassGroundedSpy.init_count == 1
+
+                    # 3) POST /api/wardrobe/upload persists size_guide, updates measurements & OOB fit panel
+                    real_genai.Client = orig_client_cls  # type: ignore[misc]
+                    w_up = client.post(
+                        "/api/wardrobe/upload",
+                        data={
+                            "name": "Lyle & Scott Pocket Jacket",
+                            "brand": "Lyle & Scott",
+                            "category": "outerwear",
+                            "size_label": "M",
+                            "fit_rating": "5",
+                            "rating": "5",
+                            "notes": "Fits well with medium knit beneath.",
+                        },
+                    )
+                    assert w_up.status_code == 200, w_up.text
+                    import html as html_lib
+
+                    w_up_html = html_lib.unescape(w_up.text)
+                    assert 'Lyle & Scott Size M → Chest 96–101cm / 38–40"' in w_up_html
+                    assert "Brand guide:" in w_up_html
+                    assert "43–45 in" in w_up_html
+
+                    with Session(app.state.engine) as s:
+                        saved_lyle = s.execute(
+                            select(WardrobeItem).where(WardrobeItem.name == "Lyle & Scott Pocket Jacket")
+                        ).scalar_one()
+                        saved_lyle_id = saved_lyle.id
+                        assert saved_lyle.size_guide is not None
+                        assert saved_lyle.measurements["chest"]["min"] == 43.0
+                        assert saved_lyle.measurements["chest"]["max"] == 45.0
+
+                    # 4) Edit size M -> L recalculates Lyle & Scott Size L measurements and fit tolerances OOB
+                    w_edit = client.post(
+                        f"/api/wardrobe/{saved_lyle_id}/edit",
+                        data={
+                            "name": "Lyle & Scott Pocket Jacket",
+                            "brand": "Lyle & Scott",
+                            "category": "outerwear",
+                            "size_label": "L",
+                            "fit_rating": "5",
+                            "rating": "5",
+                            "notes": "Sized up for heavy layering.",
+                        },
+                    )
+                    assert w_edit.status_code == 200, w_edit.text
+                    w_edit_html = html_lib.unescape(w_edit.text)
+                    assert 'Lyle & Scott Size L → Chest 101–107cm / 40–42"' in w_edit_html
+                    assert "45–47 in" in w_edit_html
+                    with Session(app.state.engine) as s:
+                        edited_lyle = s.get(WardrobeItem, saved_lyle_id)
+                        assert edited_lyle is not None
+                        assert edited_lyle.size_guide is not None
+                        assert edited_lyle.measurements["chest"]["min"] == 45.0
+                        assert edited_lyle.measurements["chest"]["max"] == 47.0
+    finally:
+        reset_gemini_model_cache(clear_disk=True)
+        ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
+        real_genai.Client = orig_client_cls  # type: ignore[misc]
+        if prev_model_env is not None:
+            os.environ["GEMINI_MODEL"] = prev_model_env
+        else:
+            os.environ.pop("GEMINI_MODEL", None)
+        if prev_key is not None:
+            os.environ["GEMINI_API_KEY"] = prev_key
+        else:
+            os.environ.pop("GEMINI_API_KEY", None)
+
+    return "Single-pass grounded inspection, SQLite SHA-256 cache, 429 failover & brand size guide resolution OK"
 
 
 if __name__ == "__main__":

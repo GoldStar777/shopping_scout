@@ -40,6 +40,11 @@
         </span>
         {% endfor %}
       </div>
+      {% if tgt.brand_guides %}
+      <div class="text-[10px] text-indigo-700 leading-snug pt-0.5" data-fit-brand-guides>
+        <span class="font-semibold">Brand guide:</span> {{ tgt.brand_guides|join(' · ') }}
+      </div>
+      {% endif %}
     </div>
     {% endfor %}
   </div>

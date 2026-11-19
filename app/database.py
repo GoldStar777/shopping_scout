@@ -77,6 +77,7 @@ class WardrobeItem(Base):
     image_path: Mapped[Optional[str]] = mapped_column(String(500))  # under data/anchor_images/
     embedding: Mapped[Optional[bytes]] = mapped_column(LargeBinary)  # float32 vector bytes
     measurements: Mapped[Optional[dict]] = mapped_column(JSON)  # deduced/measured inches
+    size_guide: Mapped[Optional[dict]] = mapped_column(JSON)
     notes: Mapped[Optional[str]] = mapped_column(Text)
     rating: Mapped[int] = mapped_column(Integer, default=4, nullable=False)
     user_notes: Mapped[Optional[str]] = mapped_column(Text)
@@ -241,6 +242,11 @@ def _ensure_wardrobe_columns(engine: Engine) -> None:
         statements.append(
             "ALTER TABLE wardrobe_items "
             "ADD COLUMN fit_rating INTEGER"
+        )
+    if "size_guide" not in cols:
+        statements.append(
+            "ALTER TABLE wardrobe_items "
+            "ADD COLUMN size_guide JSON"
         )
     if statements:
         with engine.begin() as conn:

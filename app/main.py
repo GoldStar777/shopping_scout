@@ -39,6 +39,7 @@ from app.ai_inspector import (
     inspect_garment_image,
     inspect_garment_url,
     is_screenshot_filename,
+    resolve_brand_size_guide,
 )
 from app.config_loader import (
     CONFIG_DIR,
@@ -73,6 +74,7 @@ from app.fit_engine import (
     fit_feedback_to_rating,
     fit_rating_short_label,
     normalize_fit_feedback,
+    parse_plain_english_size,
 )
 from app.ingestor import (
     USER_AGENT,
@@ -210,7 +212,7 @@ def _ensure_initial_state(
             )
         ).all()
         if unscored:
-            fp = deduce_fit_profile(cfg.profile)
+            fp = _deduce_fit_profile_for_session(session, cfg.profile)
             lw = session.execute(
                 select(LearnedWeights).where(LearnedWeights.name == "default")
             ).scalar_one_or_none()
@@ -521,6 +523,11 @@ def _nav_context(
     }
 
 
+def _deduce_fit_profile_for_session(session: Session, profile: ProfileConfig) -> FitProfile:
+    wardrobe_items = session.scalars(select(WardrobeItem).order_by(WardrobeItem.id.asc())).all()
+    return deduce_fit_profile(profile, wardrobe_items=wardrobe_items)
+
+
 def _score_single_card(
     session: Session,
     product: Product,
@@ -531,7 +538,7 @@ def _score_single_card(
     fit_note_prefs: Optional[ContextualFitNotesProfile] = None,
     styling_prefs: Optional[ContextualStylingProfile] = None,
 ) -> dict[str, Any]:
-    fp = fit_profile or deduce_fit_profile(cfg.profile)
+    fp = fit_profile or _deduce_fit_profile_for_session(session, cfg.profile)
     centroid = bytes_to_embedding(weights.taste_embedding)
     low_90d = get_90_day_low(session, product.id)
     fab_aff = fabric_affinities or load_contextual_fabric_affinities(session)
@@ -630,7 +637,7 @@ def _rescore_products_for_wardrobe(
     products = session.scalars(select(Product).order_by(Product.id)).all()
     if not products:
         return
-    fp = fit_profile or deduce_fit_profile(cfg.profile)
+    fp = fit_profile or _deduce_fit_profile_for_session(session, cfg.profile)
     lw = _get_weights(session)
     centroid = bytes_to_embedding(lw.taste_embedding)
     lows = get_90_day_lows(session)
@@ -755,7 +762,7 @@ def deals_page(
 ):
     config_dir, _, _ = _get_paths(request)
     cfg = load_all_configs(config_dir)
-    fp = deduce_fit_profile(cfg.profile)
+    fp = _deduce_fit_profile_for_session(session, cfg.profile)
     weights = _get_weights(session)
     centroid = bytes_to_embedding(weights.taste_embedding)
     lows = get_90_day_lows(session)
@@ -1152,12 +1159,82 @@ async def api_inspect_url(
     return JSONResponse(result.to_api_dict())
 
 
+@app.get("/api/size-guide")
+async def api_size_guide(
+    brand: str = Query(""),
+    category: str = Query(""),
+    size_label: str = Query(""),
+    allow_remote: bool = Query(False),
+):
+    raw_brand = brand.strip()
+    raw_cat = category.strip()
+    raw_size = size_label.strip()
+    plain = parse_plain_english_size(raw_size, raw_cat or None)
+    if not raw_size:
+        return JSONResponse(
+            {
+                "resolved": False,
+                "display": "",
+                "plain_english": plain,
+                "size_guide": None,
+            }
+        )
+
+    guide = None
+    if allow_remote:
+        try:
+            guide = await asyncio.wait_for(
+                asyncio.to_thread(
+                    resolve_brand_size_guide,
+                    raw_brand,
+                    raw_cat or None,
+                    raw_size,
+                    allow_gemini=True,
+                ),
+                timeout=10.0,
+            )
+        except TimeoutError:
+            guide = resolve_brand_size_guide(
+                raw_brand,
+                raw_cat or None,
+                raw_size,
+                allow_gemini=False,
+            )
+    else:
+        guide = resolve_brand_size_guide(
+            raw_brand,
+            raw_cat or None,
+            raw_size,
+            allow_gemini=False,
+        )
+
+    if guide is not None and guide.display_summary:
+        return JSONResponse(
+            {
+                "resolved": True,
+                "display": guide.display_summary,
+                "plain_english": plain,
+                "size_guide": guide.model_dump(mode="json"),
+            }
+        )
+
+    return JSONResponse(
+        {
+            "resolved": False,
+            "display": plain.get("display", ""),
+            "plain_english": plain,
+            "size_guide": None,
+        }
+    )
+
+
 @app.post("/api/inspect/enrich")
 async def api_inspect_enrich(
     request: Request,
     brand: str = Form(""),
     title: str = Form(""),
     category: Optional[str] = Form(None),
+    size_label: Optional[str] = Form(None),
     item_id: Optional[int] = Form(None),
     file: Optional[UploadFile] = File(None),
     session: Session = Depends(get_db),
@@ -1165,6 +1242,7 @@ async def api_inspect_enrich(
     raw_brand = brand.strip()
     raw_title = title.strip()
     raw_cat = category.strip() if isinstance(category, str) and category.strip() else None
+    raw_size = size_label.strip() if isinstance(size_label, str) and size_label.strip() else None
     resolved_item_id = item_id
 
     if (
@@ -1180,6 +1258,9 @@ async def api_inspect_enrich(
                 bcat = body.get("category")
                 if isinstance(bcat, str) and bcat.strip():
                     raw_cat = bcat.strip()
+                bsz = body.get("size_label")
+                if isinstance(bsz, str) and bsz.strip():
+                    raw_size = bsz.strip()
                 if body.get("item_id") is not None:
                     resolved_item_id = int(body.get("item_id"))
         except Exception:
@@ -1198,18 +1279,21 @@ async def api_inspect_enrich(
             image_bytes = raw_upload
     if image_bytes is None and resolved_item_id is not None:
         wi = session.get(WardrobeItem, resolved_item_id)
-        if wi is not None and wi.image_path:
-            _, anchor_dir, _ = _get_paths(request)
-            candidate = Path(wi.image_path)
-            if not candidate.is_absolute():
-                candidate = (PROJECT_ROOT / candidate).resolve()
-            if not candidate.is_file():
-                candidate = (anchor_dir / Path(wi.image_path).name).resolve()
-            if candidate.is_file():
-                try:
-                    image_bytes = candidate.read_bytes()
-                except OSError:
-                    image_bytes = None
+        if wi is not None:
+            if raw_size is None and wi.size_label:
+                raw_size = wi.size_label.strip() or None
+            if wi.image_path:
+                _, anchor_dir, _ = _get_paths(request)
+                candidate = Path(wi.image_path)
+                if not candidate.is_absolute():
+                    candidate = (PROJECT_ROOT / candidate).resolve()
+                if not candidate.is_file():
+                    candidate = (anchor_dir / Path(wi.image_path).name).resolve()
+                if candidate.is_file():
+                    try:
+                        image_bytes = candidate.read_bytes()
+                    except OSError:
+                        image_bytes = None
 
     try:
         result = await asyncio.wait_for(
@@ -1219,6 +1303,7 @@ async def api_inspect_enrich(
                 raw_title,
                 raw_cat,
                 image_bytes,
+                size_label=raw_size,
             ),
             timeout=INSPECT_ENDPOINT_TIMEOUT_SECONDS,
         )
@@ -1277,12 +1362,11 @@ def _wardrobe_context(
     oob_fit_profile: bool = False,
 ) -> dict[str, Any]:
     sync_benchmark_wardrobe(session, profile=cfg.profile, anchor_dir=anchor_dir)
-    fp = deduce_fit_profile(cfg.profile)
-    weights = _get_weights(session)
-
     items = session.scalars(
         select(WardrobeItem).order_by(WardrobeItem.id.asc())
     ).all()
+    fp = deduce_fit_profile(cfg.profile, wardrobe_items=items)
+    weights = _get_weights(session)
     enriched_items = []
     for wi in items:
         img_src = _anchor_image_url(wi.image_path, anchor_dir=anchor_dir)
@@ -1422,8 +1506,18 @@ async def upload_wardrobe_photo(
     # Derive visual anchor automatically from has_image and rating > 1
     visual_anchor_flag = bool(rel_path is not None and int(rating) > 1)
 
-    fp = deduce_fit_profile(cfg.profile)
     clean_size = size_label.strip() or None
+    resolved_guide = (
+        resolve_brand_size_guide(
+            clean_brand,
+            clean_cat,
+            clean_size,
+            allow_gemini=False,
+        )
+        if clean_size
+        else None
+    )
+    fp = _deduce_fit_profile_for_session(session, cfg.profile)
     meas = deduce_single_garment_measurements(
         clean_name,
         clean_cat,
@@ -1431,6 +1525,8 @@ async def upload_wardrobe_photo(
         clean_fb,
         cfg.profile,
         fit_profile=fp,
+        brand=clean_brand,
+        size_guide=resolved_guide,
     )
 
     clean_notes = notes.strip() or None
@@ -1448,6 +1544,7 @@ async def upload_wardrobe_photo(
         use_as_visual_anchor=visual_anchor_flag,
         image_path=rel_path,
         measurements=meas,
+        size_guide=resolved_guide.model_dump(mode="json") if resolved_guide else None,
         notes=clean_notes,
         rating=int(rating),
         user_notes=clean_notes,
@@ -1462,7 +1559,8 @@ async def upload_wardrobe_photo(
         anchor_dir=anchor_dir,
         cache_path=cache_path,
     )
-    _rescore_products_for_wardrobe(session, cfg, fit_profile=fp)
+    updated_fp = _deduce_fit_profile_for_session(session, cfg.profile)
+    _rescore_products_for_wardrobe(session, cfg, fit_profile=updated_fp)
     session.commit()
 
     if rel_path and visual_anchor_flag:
@@ -1481,7 +1579,7 @@ async def upload_wardrobe_photo(
             f"{fit_rating_short_label(resolved_fit_rating, clean_fb)}) to My Wardrobe."
         )
 
-    ctx = _wardrobe_context(session, cfg, anchor_dir, upload_message=msg)
+    ctx = _wardrobe_context(session, cfg, anchor_dir, upload_message=msg, oob_fit_profile=True)
     return templates.TemplateResponse(
         request=request,
         name="partials/wardrobe_items.html",
@@ -1595,7 +1693,18 @@ async def edit_wardrobe_item(
         wi.fabric_summary = fabric_summary.strip() or None
 
     wi.use_as_visual_anchor = is_effective_visual_anchor(wi, anchor_dir=anchor_dir)
-    fp = deduce_fit_profile(updated_profile)
+    resolved_guide = (
+        resolve_brand_size_guide(
+            wi.brand or "",
+            wi.category,
+            wi.size_label,
+            allow_gemini=False,
+        )
+        if wi.size_label
+        else None
+    )
+    wi.size_guide = resolved_guide.model_dump(mode="json") if resolved_guide else None
+    fp = _deduce_fit_profile_for_session(session, updated_profile)
     wi.measurements = deduce_single_garment_measurements(
         wi.name,
         wi.category,
@@ -1603,6 +1712,8 @@ async def edit_wardrobe_item(
         wi.fit_feedback,
         updated_profile,
         fit_profile=fp,
+        brand=wi.brand,
+        size_guide=resolved_guide,
     )
     session.flush()
 
@@ -1613,7 +1724,8 @@ async def edit_wardrobe_item(
         cache_path=cache_path,
     )
     refreshed_cfg = load_all_configs(config_dir)
-    _rescore_products_for_wardrobe(session, refreshed_cfg, fit_profile=fp)
+    updated_fp = _deduce_fit_profile_for_session(session, refreshed_cfg.profile)
+    _rescore_products_for_wardrobe(session, refreshed_cfg, fit_profile=updated_fp)
     session.commit()
 
     ctx = _wardrobe_context(
@@ -1773,7 +1885,7 @@ def delete_wardrobe_item(
         refreshed_cfg,
         anchor_dir,
         upload_message=f"Removed '{item_name}' from My Wardrobe and recomputed your taste centroid.",
-        oob_fit_profile=was_benchmark,
+        oob_fit_profile=True,
     )
     return templates.TemplateResponse(
         request=request,
@@ -1836,7 +1948,7 @@ def _wishlist_items(
     cfg: AppConfig,
     weights: LearnedWeights,
 ) -> list[dict[str, Any]]:
-    fp = deduce_fit_profile(cfg.profile)
+    fp = _deduce_fit_profile_for_session(session, cfg.profile)
     centroid = bytes_to_embedding(weights.taste_embedding)
     saved_rows = session.scalars(
         select(UserFeedback)
@@ -2629,7 +2741,7 @@ def scout_inspect_url(
 
     config_dir, anchor_dir, cache_path = _get_paths(request)
     cfg = load_all_configs(config_dir)
-    fp = deduce_fit_profile(cfg.profile)
+    fp = _deduce_fit_profile_for_session(session, cfg.profile)
     weights = _get_weights(session)
     centroid = bytes_to_embedding(weights.taste_embedding)
     if centroid is None:
@@ -2858,7 +2970,7 @@ async def scout_inspect_photo(
 
     config_dir, anchor_dir, cache_path = _get_paths(request)
     cfg = load_all_configs(config_dir)
-    fp = deduce_fit_profile(cfg.profile)
+    fp = _deduce_fit_profile_for_session(session, cfg.profile)
     weights = _get_weights(session)
     vis = get_vision_engine()
 

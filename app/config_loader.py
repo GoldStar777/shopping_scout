@@ -110,10 +110,18 @@ class UserStats(_Strict):
 
 class BenchmarkGarment(_Strict):
     name: str = Field(min_length=1)
+    brand: Optional[str] = None
     category: GarmentCategory
     size_label: str = Field(min_length=1)
     fit_feedback: FitFeedback = "ideal"
     visual_anchor: bool = True
+
+    @field_validator("brand", mode="before")
+    @classmethod
+    def _blank_brand_to_none(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
     @field_validator("fit_feedback", mode="before")
     @classmethod
