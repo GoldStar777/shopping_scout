@@ -61,11 +61,12 @@ ENV_PATH = PROJECT_ROOT / ".env"
 load_dotenv(dotenv_path=ENV_PATH, override=False)
 
 GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
 )
 GEMINI_MODEL = GEMINI_MODELS[0]
+GEMINI_HTTP_TIMEOUT_MS = 10_000
+NO_API_KEY_MESSAGE = "No GEMINI_API_KEY found in .env — used local classifier"
 
 VALID_INSPECTOR_CATEGORIES: tuple[str, ...] = (
     "knitwear_top",
@@ -360,9 +361,18 @@ _SUBRANGE_BRAND_MAP: tuple[tuple[str, str, Optional[str]], ...] = (
     ("gel-resolution", "Gel-Resolution", "Asics"),
 )
 
+_SCREENSHOT_FILENAME_RE = re.compile(
+    r"^(?:screen[\s_-]?shot|screenshot|snip|capture|screen[\s_-]?recording)(?:[\s_.-].*)?$",
+    re.I,
+)
 _GENERIC_FILENAME_RE = re.compile(
-    r"^(?:img|dsc|pxl|photo|image|pic|upload|screenshot|screen[_\s-]?shot|capture|untitled|garment|item)"
-    r"(?:[_\s-]?\d+)*$",
+    r"^(?:"
+    r"(?:img|dsc|pxl|mvimg|dji)(?:[_\s.-]?\d+)+(?:[_\s.-]+(?:portrait|night|hdr|burst\d*|cover|edit\d*))?"
+    r"|(?:img|dsc|pxl|photo|image|pic|upload|untitled|garment|item)(?:[_\s-]?\d+)*"
+    r"|whatsapp[\s_-]?image(?:[\s_.-].*)?"
+    r"|\d{4}[-_.]\d{2}[-_.]\d{2}(?:[\s_.-].*)?"
+    r"|\d+"
+    r")$",
     re.I,
 )
 
@@ -472,6 +482,32 @@ class GarmentInspectionResult(BaseModel):
 # ---------------------------------------------------------------------------
 # Normalization & Parsing Helpers
 # ---------------------------------------------------------------------------
+def is_screenshot_filename(filename: Optional[str]) -> bool:
+    """Return True when ``filename`` looks like an OS screenshot/screen-capture filename."""
+    stem = Path(filename).stem.strip() if filename else ""
+    if not stem:
+        return False
+    return bool(_SCREENSHOT_FILENAME_RE.match(stem))
+
+
+def clean_garment_filename_title(filename: Optional[str], default: str = "Uploaded Garment") -> str:
+    """Turn a garment filename into a readable title, avoiding raw screenshot/camera names."""
+    stem = Path(filename).stem.strip() if filename else ""
+    if not stem or is_screenshot_filename(filename) or _GENERIC_FILENAME_RE.match(stem):
+        return default
+    cleaned = re.sub(r"[_\-]+", " ", stem).strip()
+    return cleaned.title()[:120] if cleaned else default
+
+
+def _format_fallback_note(fallback_reason: Optional[str]) -> str:
+    if not fallback_reason or not fallback_reason.strip():
+        return f"{NO_API_KEY_MESSAGE}."
+    cleaned = fallback_reason.strip()
+    if "used local classifier" in cleaned.lower():
+        return cleaned if cleaned.endswith((".", "!")) else f"{cleaned}."
+    return f"Local fallback used ({cleaned})."
+
+
 def _clamp_conf(val: Any, default: int = 50) -> int:
     try:
         num = int(round(float(val)))
@@ -721,7 +757,10 @@ def _call_gemini_structured(
     local_client = None
     active_client = client
     if active_client is None:
-        local_client = genai.Client(api_key=api_key)
+        local_client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=GEMINI_HTTP_TIMEOUT_MS),
+        )
         active_client = local_client
 
     try:
@@ -773,8 +812,12 @@ def _build_result_from_gemini_payload(
         else _clamp_conf(raw_size_conf, 0 if not est_size else 40)
     )
 
+    raw_title = str(payload.get("title") or "Inspected Garment").strip() or "Inspected Garment"
+    if _SCREENSHOT_FILENAME_RE.match(Path(raw_title).stem.strip()) or _SCREENSHOT_FILENAME_RE.match(raw_title):
+        raw_title = "Uploaded Garment"
+
     return GarmentInspectionResult(
-        title=str(payload.get("title") or "Inspected Garment").strip() or "Inspected Garment",
+        title=raw_title,
         brand=str(payload.get("brand") or "").strip(),
         sub_range=sub_range,
         category=cat,
@@ -824,15 +867,16 @@ def _fallback_inspect_image(
 ) -> GarmentInspectionResult:
     stem = Path(filename).stem if filename else ""
     clean_stem = re.sub(r"[_\-]+", " ", stem).strip()
-    is_generic_name = not clean_stem or bool(_GENERIC_FILENAME_RE.match(stem.strip()))
+    is_screenshot = is_screenshot_filename(filename)
+    is_generic_name = is_screenshot or not clean_stem or bool(_GENERIC_FILENAME_RE.match(stem.strip()))
 
-    brand, sub_range, brand_conf = _detect_brand_and_subrange(clean_stem)
-
-    # Category from filename keywords + optional FashionSigLIP zero-shot hint
-    raw_cls = classify_category(clean_stem) if not is_generic_name else "other"
-    text_cat: Optional[InspectorCategory] = (
-        normalize_inspector_category(raw_cls) if raw_cls != "other" else None
-    )
+    if is_generic_name:
+        brand, sub_range, brand_conf = "", None, 0
+        text_cat: Optional[InspectorCategory] = None
+    else:
+        brand, sub_range, brand_conf = _detect_brand_and_subrange(clean_stem)
+        raw_cls = classify_category(clean_stem)
+        text_cat = normalize_inspector_category(raw_cls) if raw_cls != "other" else None
 
     vision_cat: Optional[InspectorCategory] = None
     vision_conf = 0
@@ -859,15 +903,22 @@ def _fallback_inspect_image(
     if not is_generic_name and len(clean_stem) >= 3:
         title = clean_stem.title()[:120]
         title_conf = 72
+    elif is_screenshot:
+        title = "Uploaded Garment"
+        title_conf = 25
     else:
         cat_label = category.replace("_", " ").title()
         prefix = f"{brand} " if brand else ""
         title = f"{prefix}{colour_hint} {cat_label}".strip()
         title_conf = 42
 
-    est_size, size_conf = _extract_size_from_text(clean_stem, category)
+    if is_generic_name:
+        est_size, size_conf = "", 0
+        parsed_fabric = None
+    else:
+        est_size, size_conf = _extract_size_from_text(clean_stem, category)
+        parsed_fabric = extract_fabric(clean_stem) if clean_stem else None
 
-    parsed_fabric = extract_fabric(clean_stem) if clean_stem else None
     typical_comp, typical_desc = _CATEGORY_TYPICAL_FABRIC[category]
     if parsed_fabric:
         fabric_comp = parsed_fabric
@@ -878,11 +929,7 @@ def _fallback_inspect_image(
         fabric_conf = 28
         desc = f"{colour_hint} {category.replace('_', ' ')} — {typical_desc.lower()}."
 
-    notes_parts = [
-        "Offline local fallback used (no Gemini API call)."
-        if not fallback_reason
-        else f"Local fallback used ({fallback_reason})."
-    ]
+    notes_parts = [_format_fallback_note(fallback_reason)]
     if text_cat is not None and vision_cat is not None:
         notes_parts.append(
             f"Filename matched '{text_cat}' and FashionSigLIP visual hint suggested '{vision_cat}'."
@@ -1062,11 +1109,7 @@ def _fallback_inspect_url(
         fabric_conf = 28
         desc = (scraped.description[:220] if scraped and scraped.description else typical_desc)
 
-    notes_parts = [
-        "Offline/metadata local fallback used."
-        if not fallback_reason
-        else f"Local fallback used ({fallback_reason})."
-    ]
+    notes_parts = [_format_fallback_note(fallback_reason)]
     if scraped is not None:
         notes_parts.append("Parsed public product metadata from listing.")
     else:
@@ -1093,6 +1136,40 @@ def _fallback_inspect_url(
     )
 
 
+def fallback_inspect_image_fast(
+    image_bytes: bytes,
+    filename: str = "",
+    *,
+    fallback_reason: Optional[str] = None,
+) -> GarmentInspectionResult:
+    """Immediate deterministic image fallback without network calls or heavy vision inference."""
+    pil_img, _, _ = _prepare_image(image_bytes)
+    return _fallback_inspect_image(
+        pil_img,
+        filename=filename,
+        use_vision_hints=False,
+        fallback_reason=fallback_reason,
+    )
+
+
+def fallback_inspect_url_fast(
+    url: str,
+    *,
+    sources_cfg: Optional[SourcesConfig] = None,
+    scraped: Optional[ScrapedProduct] = None,
+    fallback_reason: Optional[str] = None,
+) -> GarmentInspectionResult:
+    """Immediate deterministic URL fallback without remote API or scraping calls."""
+    cfg = sources_cfg or load_sources()
+    canon = canonical_url((url or "").strip())
+    return _fallback_inspect_url(
+        canon,
+        scraped=scraped,
+        sources_cfg=cfg,
+        fallback_reason=fallback_reason,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -1112,7 +1189,11 @@ def inspect_garment_image(
     if client is not None or key:
         from google.genai import types
 
-        safe_hint = Path(filename).name if filename else "garment_photo"
+        safe_hint = (
+            "uploaded_garment"
+            if is_screenshot_filename(filename)
+            else (Path(filename).name if filename else "garment_photo")
+        )
         prompt = f"{_IMAGE_PROMPT}\nFilename hint (may be generic): {safe_hint}"
         contents = [
             types.Part.from_bytes(data=normalized_bytes, mime_type=mime_type),
@@ -1141,6 +1222,7 @@ def inspect_garment_image(
         filename=filename,
         use_vision_hints=use_vision_hints,
         vision_engine=vision_engine,
+        fallback_reason=NO_API_KEY_MESSAGE,
     )
 
 
@@ -1223,4 +1305,9 @@ def inspect_garment_url(
                 fallback_reason=f"Gemini API error: {err_detail[:320]}",
             )
 
-    return _fallback_inspect_url(canon, scraped=resolved_scraped, sources_cfg=cfg)
+    return _fallback_inspect_url(
+        canon,
+        scraped=resolved_scraped,
+        sources_cfg=cfg,
+        fallback_reason=NO_API_KEY_MESSAGE,
+    )

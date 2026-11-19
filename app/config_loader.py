@@ -33,16 +33,22 @@ GarmentCategory = Literal[
     "knitwear_top",
     "tshirt",
     "shirt",
+    "shirts",
     "outerwear",
     "smart_trousers",
     "chinos",
     "jeans",
     "track_pants",
     "shorts",
+    "hoodie_sweatshirt",
     "footwear",
+    "accessories",
 ]
 FitFeedback = Literal[
     "ideal",
+    "good",
+    "layering_relaxed",
+    "poor",
     "ideal_thigh_room",
     "slightly_tight",
     "slightly_loose",
@@ -108,6 +114,22 @@ class BenchmarkGarment(_Strict):
     size_label: str = Field(min_length=1)
     fit_feedback: FitFeedback = "ideal"
     visual_anchor: bool = True
+
+    @field_validator("fit_feedback", mode="before")
+    @classmethod
+    def _coerce_fit_rating_to_feedback(cls, v: Any) -> Any:
+        rating_map = {
+            5: "ideal",
+            4: "good",
+            3: "layering_relaxed",
+            2: "slightly_tight",
+            1: "poor",
+        }
+        if isinstance(v, int) and not isinstance(v, bool) and v in rating_map:
+            return rating_map[v]
+        if isinstance(v, str) and v.strip() in {"1", "2", "3", "4", "5"}:
+            return rating_map[int(v.strip())]
+        return v
 
 
 class Palette(_Strict):

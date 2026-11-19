@@ -73,7 +73,7 @@ from app.database import (
     init_db,
     utcnow,
 )
-from app.fit_engine import deduce_fit_profile
+from app.fit_engine import deduce_fit_profile, fit_feedback_to_rating
 from app.ingestor import USER_AGENT, is_blocked_domain
 
 log = logging.getLogger(__name__)
@@ -545,6 +545,7 @@ def sync_benchmark_wardrobe(
                 category=bm.category,
                 size_label=bm.size_label,
                 fit_feedback=bm.fit_feedback,
+                fit_rating=fit_feedback_to_rating(bm.fit_feedback),
                 is_benchmark=True,
                 use_as_visual_anchor=bool(allow_visual and img_rel is not None),
                 image_path=img_rel,
@@ -555,6 +556,7 @@ def sync_benchmark_wardrobe(
             row.category = bm.category
             row.size_label = bm.size_label
             row.fit_feedback = bm.fit_feedback
+            row.fit_rating = fit_feedback_to_rating(bm.fit_feedback)
             row.is_benchmark = True
             if not allow_visual:
                 row.use_as_visual_anchor = False

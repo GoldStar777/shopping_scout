@@ -1,0 +1,61 @@
+<div
+  id="fit-tolerances-panel"
+  {% if hx_swap_oob is defined and hx_swap_oob %}hx-swap-oob="outerHTML"{% endif %}
+  class="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4"
+>
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div>
+      <h1 class="text-lg font-semibold text-slate-900">Deduced Fit Tolerances (<code>fit_engine.py</code>)</h1>
+      <p class="text-xs text-slate-500">
+        Automatically inferred from your <code>benchmark_garments</code> in <code>config/profile.yaml</code> without needing a tape measure.
+      </p>
+    </div>
+    <span class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-medium tabular-nums">
+      {{ fit_profile.targets|length }} categories · {{ fit_profile.conflicts|length }} conflicts
+    </span>
+  </div>
+
+  <!-- Category Targets Grid -->
+  <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+    {% for cat, tgt in fit_profile.targets.items()|sort %}
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-xs font-semibold text-slate-900 uppercase tracking-wide">{{ cat.replace('_', ' ') }}</span>
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium tabular-nums {% if tgt.extrapolated_from %}bg-amber-50 text-amber-700 border border-amber-200{% else %}bg-emerald-50 text-emerald-700 border border-emerald-200{% endif %}">
+          {{ "%.0f"|format(tgt.confidence * 100) }}% conf{% if tgt.extrapolated_from %} · from {{ tgt.extrapolated_from }}{% endif %}
+        </span>
+      </div>
+      <div class="text-[11px] text-slate-600">
+        <span class="font-medium text-slate-700">Sizes:</span>
+        {{ tgt.recommended_sizes|join(', ') if tgt.recommended_sizes else '—' }}
+      </div>
+      <div class="flex flex-wrap gap-1.5">
+        {% for m_name, rng in tgt.measurements.items() %}
+        <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] text-slate-700 tabular-nums">
+          {{ m_name.replace('_', ' ') }}:
+          <strong>{{ "%g"|format(rng.min) }}–{{ "%g"|format(rng.max) }} {{ rng.unit }}</strong>
+          {% if rng.hard_min is not none %}
+          <span class="text-amber-700 font-medium">(min {{ "%g"|format(rng.hard_min) }})</span>
+          {% endif %}
+        </span>
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+
+  <!-- Fit Flags -->
+  {% if fit_profile.flags %}
+  <div class="pt-2 border-t border-slate-100 space-y-1.5">
+    <div class="text-xs font-semibold text-slate-700">Fit Notes &amp; Flags</div>
+    <div class="space-y-1">
+      {% for flag in fit_profile.flags %}
+      <div class="px-3 py-1.5 rounded-lg text-xs border {% if flag.severity == 'conflict' %}bg-rose-50 border-rose-200 text-rose-800{% elif flag.severity == 'warning' %}bg-amber-50 border-amber-200 text-amber-800{% else %}bg-slate-50 border-slate-200 text-slate-600{% endif %}">
+        <span class="font-semibold uppercase text-[10px] mr-1">{{ flag.severity }}</span>
+        <span class="font-medium">{{ flag.category }}:</span> {{ flag.message }}
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+</div>

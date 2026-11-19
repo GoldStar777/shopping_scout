@@ -70,6 +70,7 @@ class WardrobeItem(Base):
     category: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     size_label: Mapped[Optional[str]] = mapped_column(String(50))
     fit_feedback: Mapped[Optional[str]] = mapped_column(String(50))
+    fit_rating: Mapped[Optional[int]] = mapped_column(Integer)
     colour: Mapped[Optional[str]] = mapped_column(String(50))
     is_benchmark: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     use_as_visual_anchor: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -235,6 +236,11 @@ def _ensure_wardrobe_columns(engine: Engine) -> None:
         statements.append(
             "ALTER TABLE wardrobe_items "
             "ADD COLUMN fit_notes TEXT"
+        )
+    if "fit_rating" not in cols:
+        statements.append(
+            "ALTER TABLE wardrobe_items "
+            "ADD COLUMN fit_rating INTEGER"
         )
     if statements:
         with engine.begin() as conn:

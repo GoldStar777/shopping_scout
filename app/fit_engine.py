@@ -190,6 +190,80 @@ class FitProfile:
 
 
 # ---------------------------------------------------------------------------
+# 1-5 Fit Rating Scale & Legacy Feedback Compatibility
+# ---------------------------------------------------------------------------
+FIT_RATING_SCALE: tuple[tuple[int, str, str], ...] = (
+    (5, "ideal", "5 — Ideal Fit (Spot on everywhere)"),
+    (4, "good", "4 — Good Fit (Comfortable, minor leeway)"),
+    (3, "layering_relaxed", "3 — Wearable / Slightly Off (Good for layering or casual)"),
+    (2, "slightly_tight", "2 — Tight / Restrictive in Key Areas"),
+    (1, "poor", "1 — Poor Fit (Too tight, short, or long)"),
+)
+FIT_RATING_TO_FEEDBACK: dict[int, str] = {
+    score: code for score, code, _ in FIT_RATING_SCALE
+}
+FIT_FEEDBACK_TO_RATING: dict[str, int] = {
+    "ideal": 5,
+    "ideal_thigh_room": 5,
+    "good": 4,
+    "layering_relaxed": 3,
+    "slightly_loose": 3,
+    "slightly_tight": 2,
+    "tight_thigh": 2,
+    "loose_waist": 2,
+    "poor": 1,
+    "too_tight": 1,
+    "too_loose": 1,
+    "too_short": 1,
+    "too_long": 1,
+}
+FIT_RATING_SHORT_LABELS: dict[int, str] = {
+    5: "5/5 Ideal Fit",
+    4: "4/5 Good Fit",
+    3: "3/5 Wearable / Layering",
+    2: "2/5 Tight / Restrictive",
+    1: "1/5 Poor Fit",
+}
+_VALID_FIT_FEEDBACKS = frozenset(FIT_FEEDBACK_TO_RATING)
+
+
+def normalize_fit_feedback(raw: Optional[str | int]) -> str:
+    """Map numeric 1–5 fit rating or string feedback to a canonical fit_feedback code."""
+    if raw is None:
+        return "ideal"
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return FIT_RATING_TO_FEEDBACK.get(raw, "ideal")
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        return "ideal"
+    if cleaned in {"1", "2", "3", "4", "5"}:
+        return FIT_RATING_TO_FEEDBACK[int(cleaned)]
+    return cleaned if cleaned in _VALID_FIT_FEEDBACKS else "ideal"
+
+
+def fit_feedback_to_rating(
+    fit_feedback: Optional[str],
+    fit_rating: Optional[int] = None,
+) -> int:
+    """Return 1–5 fit rating from explicit ``fit_rating`` or legacy ``fit_feedback``."""
+    if fit_rating is not None:
+        return max(1, min(5, int(fit_rating)))
+    cleaned = (fit_feedback or "ideal").strip().lower()
+    if cleaned in {"1", "2", "3", "4", "5"}:
+        return int(cleaned)
+    return FIT_FEEDBACK_TO_RATING.get(cleaned, 5)
+
+
+def fit_rating_short_label(
+    fit_rating: Optional[int],
+    fit_feedback: Optional[str] = None,
+) -> str:
+    """Return a concise pill label for a 1–5 fit rating."""
+    score = fit_feedback_to_rating(fit_feedback, fit_rating)
+    return FIT_RATING_SHORT_LABELS.get(score, "5/5 Ideal Fit")
+
+
+# ---------------------------------------------------------------------------
 # Parsing helpers
 # ---------------------------------------------------------------------------
 def _norm_label(s: str) -> str:
@@ -405,10 +479,19 @@ class _Deduced:
 
 
 def _apply_feedback(d: _Deduced, fb: str) -> None:
+    fb = normalize_fit_feedback(fb)
     m = d.measurements
     if fb == "ideal_thigh_room" and "thigh" in m:
         d.hard_mins["thigh"] = m["thigh"][0]
         m["thigh"] = (m["thigh"][0], m["thigh"][1] + 1.5)
+    elif fb == "good":
+        d.weight = 0.9
+    elif fb == "layering_relaxed":
+        for k in CIRCUMFERENCES & m.keys():
+            m[k] = (m[k][0], round(m[k][1] + 0.5, 2))
+        d.weight = 0.75
+    elif fb == "poor":
+        d.weight = 0.25
     elif fb in ("slightly_tight", "too_tight"):
         step = 1.0 if fb == "slightly_tight" else 2.0
         for k in CIRCUMFERENCES & m.keys():
@@ -434,7 +517,10 @@ def _apply_feedback(d: _Deduced, fb: str) -> None:
 
 
 def _deduce_one(g: BenchmarkGarment, profile: ProfileConfig, flags: list[FitFlag]) -> Optional[_Deduced]:
-    cat, user = g.category, profile.user
+    cat = _SINGLE_CATEGORY_FALLBACK.get(g.category, g.category)
+    user = profile.user
+    if cat == "accessories":
+        return None
 
     if cat in TOP_CATEGORIES:
         size = parse_alpha_size(g.size_label)
@@ -806,21 +892,7 @@ def deduce_single_garment_measurements(
     """Deduce JSON-serializable measurement ranges for a single owned wardrobe item."""
     cat = (category or "").strip().lower()
     mapped_cat = _SINGLE_CATEGORY_FALLBACK.get(cat, cat)
-    fb = (fit_feedback or "ideal").strip().lower()
-    valid_fbs = {
-        "ideal",
-        "ideal_thigh_room",
-        "slightly_tight",
-        "slightly_loose",
-        "too_tight",
-        "too_loose",
-        "tight_thigh",
-        "loose_waist",
-        "too_short",
-        "too_long",
-    }
-    if fb not in valid_fbs:
-        fb = "ideal"
+    fb = normalize_fit_feedback(fit_feedback)
 
     deduced: Optional[_Deduced] = None
     if size_label and size_label.strip() and mapped_cat in (
@@ -915,8 +987,16 @@ _FIT_POS_TERMS: tuple[str, ...] = (
     "comfy",
     "roomy",
     "plenty of room",
+    "great room",
+    "nice room",
+    "ample room",
+    "extra room",
     "good room",
     "ideal room",
+    "fits well",
+    "fits great",
+    "good fit",
+    "great fit",
     "stretchy",
     "stretch",
     "relaxed",
@@ -1056,6 +1136,27 @@ class ContextualFitNotesProfile:
     labels: dict[str, str] = field(default_factory=dict)
 
 
+def combine_wardrobe_notes(wi: Any) -> str:
+    """Combine unified ``user_notes``/``notes`` and any legacy ``fit_notes`` without duplication."""
+    primary = (
+        getattr(wi, "user_notes", None)
+        if getattr(wi, "user_notes", None) is not None
+        else getattr(wi, "notes", None)
+    )
+    parts: list[str] = []
+    seen_low: list[str] = []
+    for raw in (primary, getattr(wi, "fit_notes", None)):
+        text = (raw or "").strip() if isinstance(raw, str) else ""
+        if not text:
+            continue
+        low = text.lower()
+        if any(low == s or low in s for s in seen_low):
+            continue
+        seen_low.append(low)
+        parts.append(text)
+    return ". ".join(parts)
+
+
 def _category_body_region(category: Optional[str]) -> str:
     cat = (category or "").strip().lower()
     if cat in _UPPER_FIT_CATEGORIES:
@@ -1124,7 +1225,7 @@ def learn_fit_note_preferences(wardrobe_items: Sequence[Any]) -> ContextualFitNo
     labels: dict[str, str] = {}
 
     for wi in wardrobe_items:
-        notes_val = getattr(wi, "fit_notes", None)
+        notes_val = combine_wardrobe_notes(wi)
         if not notes_val:
             continue
         cues = parse_fit_notes(notes_val)

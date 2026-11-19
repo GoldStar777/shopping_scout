@@ -51,10 +51,12 @@ from app.fit_engine import (
     TROUSER_CATEGORIES,
     ContextualFitNotesProfile,
     FitProfile,
+    combine_wardrobe_notes,
     deduce_fit_profile,
     detect_cut,
     evaluate_product_fit_notes,
     learn_fit_note_preferences,
+    parse_fit_notes,
 )
 from app.ingestor import get_90_day_low, get_90_day_lows
 from app.vision_engine import (
@@ -409,6 +411,8 @@ _GENERATED_BADGE_PREFIXES = (
     "Disliked Brand:",
     "Matches Loved Fabric Feel (",
     "Fabric Feel Caution (",
+    "Matches Styling Note (",
+    "Styling Caution (",
 )
 
 
@@ -877,7 +881,7 @@ def learn_contextual_fabric_affinities(
     evidence: dict[tuple[str, str], list[str]] = {}
 
     for wi in wardrobe_items:
-        note_text = (wi.user_notes if wi.user_notes is not None else wi.notes) or ""
+        note_text = combine_wardrobe_notes(wi)
         polarity, pos_hits, neg_hits = parse_sensory_signals(note_text)
         if abs(polarity) < 1e-6:
             continue
@@ -927,6 +931,383 @@ def load_fit_note_preferences(session: Optional[Session]) -> ContextualFitNotesP
         return ContextualFitNotesProfile()
     items = session.scalars(select(WardrobeItem)).all()
     return learn_fit_note_preferences(items)
+
+
+# ---------------------------------------------------------------------------
+# Unified Styling & Usage Cue Parsing & Learning
+# ---------------------------------------------------------------------------
+# Each spec: key -> (display_label, note_triggers, product_keywords, applicable_categories)
+STYLING_USAGE_SPECS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...], frozenset[str]]] = {
+    "overshirt_shacket": (
+        "Overshirt / Shacket",
+        (
+            "overshirt",
+            "overshirts",
+            "shacket",
+            "shackets",
+            "wear open",
+            "worn open",
+            "wear unbuttoned",
+            "unbuttoned over",
+            "open over a tee",
+            "open over t-shirt",
+            "shirt jacket",
+            "chore jacket",
+            "chore coat",
+        ),
+        (
+            "overshirt",
+            "shacket",
+            "shirt jacket",
+            "chore jacket",
+            "chore coat",
+            "twill shirt",
+            "heavyweight shirt",
+            "flannel shirt",
+            "utility shirt",
+            "corduroy shirt",
+            "workwear shirt",
+            "structured shirt",
+            "brushed cotton shirt",
+            "oxford overshirt",
+            "denim shirt",
+        ),
+        frozenset({"shirts", "shirt", "outerwear"}),
+    ),
+    "layering": (
+        "Layering",
+        (
+            "layering",
+            "for layering",
+            "mid-layer",
+            "midlayer",
+            "mid layer",
+            "base layer",
+            "under a jacket",
+            "under coats",
+            "over a tee",
+            "over t-shirt",
+            "layer over",
+            "layer under",
+        ),
+        (
+            "overshirt",
+            "shacket",
+            "quarter-zip",
+            "quarter zip",
+            "half-zip",
+            "half zip",
+            "gilet",
+            "vest",
+            "cardigan",
+            "layering",
+            "mid-layer",
+            "midlayer",
+            "lightweight knit",
+            "fine knit",
+            "merino",
+            "zip neck",
+        ),
+        frozenset(
+            {
+                "shirts",
+                "shirt",
+                "knitwear_top",
+                "outerwear",
+                "hoodie_sweatshirt",
+                "sweatshirt_hoodie",
+                "tshirt",
+                "polo",
+                "base_layer",
+            }
+        ),
+    ),
+    "loungewear": (
+        "Loungewear",
+        (
+            "loungewear",
+            "lounge wear",
+            "lounging",
+            "around the house",
+            "home wear",
+            "homewear",
+            "weekend chill",
+            "relaxed lounge",
+        ),
+        (
+            "loungewear",
+            "lounge",
+            "hoodie",
+            "sweatshirt",
+            "jogger",
+            "joggers",
+            "french terry",
+            "fleece",
+            "relaxed fit",
+            "jersey",
+            "sweatpants",
+        ),
+        frozenset({"hoodie_sweatshirt", "sweatshirt_hoodie", "track_pants", "shorts", "tshirt"}),
+    ),
+    "formal_smart": (
+        "Smart / Formal",
+        (
+            "formal",
+            "office wear",
+            "for work",
+            "smart casual",
+            "smart-casual",
+            "dressy",
+            "tailored look",
+            "evening wear",
+            "dinner",
+            "dressed up",
+        ),
+        (
+            "tailored",
+            "pleated",
+            "smart",
+            "merino",
+            "blazer",
+            "trousers",
+            "oxford",
+            "poplin",
+            "structured",
+            "wool blend",
+            "fine knit",
+            "minimalist",
+            "smart-casual",
+        ),
+        frozenset(
+            {
+                "smart_trousers",
+                "chinos",
+                "shirts",
+                "shirt",
+                "knitwear_top",
+                "outerwear",
+                "footwear",
+            }
+        ),
+    ),
+    "sport_active": (
+        "Sport / Active",
+        (
+            "sport",
+            "sports",
+            "gym",
+            "training",
+            "running",
+            "workout",
+            "tennis",
+            "activewear",
+            "athletic wear",
+            "pitch",
+            "court",
+        ),
+        (
+            "training",
+            "gym",
+            "active",
+            "activewear",
+            "running",
+            "athletic",
+            "performance",
+            "4-way stretch",
+            "four-way stretch",
+            "sweat-wicking",
+            "moisture-wicking",
+            "quick-dry",
+            "dry-ex",
+            "goodmove",
+            "protek",
+            "mesh",
+            "track",
+        ),
+        frozenset(
+            {
+                "track_pants",
+                "tracksuit",
+                "shorts",
+                "tshirt",
+                "base_layer",
+                "footwear",
+                "outerwear",
+                "polo",
+            }
+        ),
+    ),
+}
+_STYLING_NEGATION_TOKENS = _NEGATION_TOKENS | {"avoid", "skip", "hate", "dislike"}
+
+
+@dataclass
+class StylingUsageCue:
+    key: str
+    label: str
+    polarity: float
+    matched_terms: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ContextualStylingProfile:
+    """Learned styling/usage habit scores in [-1.0, +1.0] across wardrobe notes."""
+
+    affinities: dict[str, float] = field(default_factory=dict)
+    evidence: dict[str, list[str]] = field(default_factory=dict)
+    labels: dict[str, str] = field(default_factory=dict)
+
+
+def parse_styling_usage_cues(notes: Optional[str]) -> list[StylingUsageCue]:
+    """Extract styling and usage cues (overshirt/shacket, layering, loungewear, formal, sport)."""
+    raw = (notes or "").strip()
+    if not raw:
+        return []
+
+    clauses = [
+        c.strip()
+        for c in re.split(r"[.;!\n]+|,|\b(?:but|yet|though)\b", raw, flags=re.I)
+        if c and c.strip()
+    ]
+    out: list[StylingUsageCue] = []
+    for clause in clauses:
+        low = clause.lower()
+        for key, (label, triggers, _, _) in STYLING_USAGE_SPECS.items():
+            matched: list[str] = []
+            first_start: Optional[int] = None
+            for trig in triggers:
+                m = re.search(rf"(?<![a-z0-9]){re.escape(trig)}(?![a-z0-9])", low)
+                if m:
+                    matched.append(trig)
+                    if first_start is None or m.start() < first_start:
+                        first_start = m.start()
+            if not matched or first_start is None:
+                continue
+            prev_tokens = re.findall(r"[a-z0-9']+", low[:first_start])[-3:]
+            negated = any(tok in _STYLING_NEGATION_TOKENS for tok in prev_tokens)
+            polarity = -1.0 if negated else 1.0
+            out.append(
+                StylingUsageCue(
+                    key=key,
+                    label=label,
+                    polarity=polarity,
+                    matched_terms=matched,
+                )
+            )
+    return out
+
+
+def parse_unified_wardrobe_notes(notes: Optional[str]) -> dict[str, Any]:
+    """Parse fit cues, fabric/sensory cues, and styling/usage cues from unified wardrobe notes."""
+    return {
+        "fit_cues": parse_fit_notes(notes),
+        "sensory": parse_sensory_signals(notes),
+        "styling_cues": parse_styling_usage_cues(notes),
+    }
+
+
+def learn_styling_usage_preferences(wardrobe_items: Sequence[Any]) -> ContextualStylingProfile:
+    """Aggregate styling/usage affinities from unified wardrobe notes weighted by item love rating."""
+    raw_scores: dict[str, float] = {}
+    evidence: dict[str, list[str]] = {}
+    labels: dict[str, str] = {}
+
+    for wi in wardrobe_items:
+        note_text = combine_wardrobe_notes(wi)
+        if not note_text:
+            continue
+        cues = parse_styling_usage_cues(note_text)
+        if not cues:
+            continue
+
+        rating = max(1, min(5, int(getattr(wi, "rating", 4) or 4)))
+        pos_scale = _POS_RATING_SCALE.get(rating, 1.0)
+        neg_scale = _NEG_RATING_SCALE.get(rating, 1.0)
+        name = getattr(wi, "name", None) or "Wardrobe Item"
+
+        seen_in_item: dict[str, tuple[str, float, list[str]]] = {}
+        for cue in cues:
+            prev = seen_in_item.get(cue.key)
+            if prev is None:
+                seen_in_item[cue.key] = (cue.label, cue.polarity, list(cue.matched_terms))
+            else:
+                _, prev_pol, prev_terms = prev
+                seen_in_item[cue.key] = (
+                    cue.label,
+                    prev_pol + cue.polarity,
+                    list(dict.fromkeys([*prev_terms, *cue.matched_terms])),
+                )
+
+        for key, (label, pol_sum, terms) in seen_in_item.items():
+            if abs(pol_sum) < 1e-6:
+                continue
+            pol = 1.0 if pol_sum > 0 else -1.0
+            scale = pos_scale if pol > 0 else neg_scale
+            if scale <= 0.0:
+                continue
+            labels[key] = label
+            raw_scores[key] = raw_scores.get(key, 0.0) + pol * scale
+            evidence.setdefault(key, []).append(f"{name} ({', '.join(terms[:3])})")
+
+    affinities = {
+        key: round(math.tanh(val), 4)
+        for key, val in raw_scores.items()
+        if abs(val) > 1e-6
+    }
+    return ContextualStylingProfile(affinities=affinities, evidence=evidence, labels=labels)
+
+
+def load_styling_usage_preferences(session: Optional[Session]) -> ContextualStylingProfile:
+    """Load and compute styling/usage affinities from ``WardrobeItem`` rows in ``session``."""
+    if session is None:
+        return ContextualStylingProfile()
+    items = session.scalars(select(WardrobeItem)).all()
+    return learn_styling_usage_preferences(items)
+
+
+def _compute_styling_usage_adjustment(
+    product: Product,
+    blob: str,
+    styling_prefs: Optional[ContextualStylingProfile],
+) -> tuple[float, list[str]]:
+    if styling_prefs is None or not styling_prefs.affinities:
+        return 0.0, []
+
+    cat = (product.category or "").strip().lower()
+    pos_matches: list[tuple[str, str, float, int]] = []
+    neg_matches: list[tuple[str, str, float, int]] = []
+
+    for key, val in styling_prefs.affinities.items():
+        spec = STYLING_USAGE_SPECS.get(key)
+        if spec is None:
+            continue
+        label, _, prod_kws, cats = spec
+        if cats and cat and cat not in cats:
+            continue
+        hits = [kw for kw in prod_kws if _term_matches(blob, kw)]
+        if not hits:
+            continue
+        if val >= 0.30:
+            pos_matches.append((key, label, val, len(hits)))
+        elif val <= -0.30:
+            neg_matches.append((key, label, val, len(hits)))
+
+    if pos_matches and (
+        not neg_matches
+        or max(m[2] for m in pos_matches) >= max(abs(m[2]) for m in neg_matches)
+    ):
+        pos_matches.sort(key=lambda m: (-m[2], -m[3], m[0]))
+        _, best_label, best_val, best_hits = pos_matches[0]
+        delta = round(min(10.0, 8.0 * best_val + (1.5 if best_hits >= 2 else 0.0)), 1)
+        return delta, [f"Matches Styling Note ({best_label})"]
+
+    if neg_matches:
+        neg_matches.sort(key=lambda m: (m[2], -m[3], m[0]))
+        _, worst_label, worst_val, _ = neg_matches[0]
+        delta = round(max(-7.0, 6.0 * worst_val), 1)
+        return delta, [f"Styling Caution ({worst_label})"]
+
+    return 0.0, []
 
 
 def _compute_contextual_fabric_adjustment(
@@ -1114,6 +1495,7 @@ def score_product(
     weights: Optional[LearnedWeights] = None,
     fabric_affinities: Optional[ContextualFabricProfile] = None,
     fit_note_prefs: Optional[ContextualFitNotesProfile] = None,
+    styling_prefs: Optional[ContextualStylingProfile] = None,
     persist: bool = True,
 ) -> ScoredProduct:
     """Compute Goodness (G), Deal (D), effective price, bucket & soft badges for one product."""
@@ -1138,6 +1520,9 @@ def score_product(
 
     if fit_note_prefs is None and session is not None:
         fit_note_prefs = load_fit_note_preferences(session)
+
+    if styling_prefs is None and session is not None:
+        styling_prefs = load_styling_usage_preferences(session)
 
     sticker = float(product.current_price or 0.0)
     pb = calculate_effective_price(
@@ -1168,6 +1553,9 @@ def score_product(
     fit_notes_delta, fit_note_badges = evaluate_product_fit_notes(
         product.category, blob, fit_note_prefs
     )
+    styling_delta, styling_badges = _compute_styling_usage_adjustment(
+        product, blob, styling_prefs
+    )
 
     goodness = round(
         float(
@@ -1178,7 +1566,8 @@ def score_product(
                 + 0.20 * fit_sub
                 + affinity_delta
                 + fabric_affinity_delta
-                + fit_notes_delta,
+                + fit_notes_delta
+                + styling_delta,
                 0.0,
                 100.0,
             )
@@ -1205,7 +1594,14 @@ def score_product(
 
     # Assemble non-destructive soft context badges
     badges: list[str] = []
-    for b in [*affinity_badges, *fabric_affinity_badges, *fit_note_badges, *fabric_badges, *fit_badges]:
+    for b in [
+        *affinity_badges,
+        *fabric_affinity_badges,
+        *fit_note_badges,
+        *styling_badges,
+        *fabric_badges,
+        *fit_badges,
+    ]:
         if b not in badges:
             badges.append(b)
     if pb.student_code_applied:
@@ -1251,6 +1647,7 @@ def score_product(
             "brand_affinity": round(affinity_delta, 1),
             "fabric_affinity": round(fabric_affinity_delta, 1),
             "fit_notes_adj": round(fit_notes_delta, 1),
+            "styling_notes_adj": round(styling_delta, 1),
             "rrp_discount": round(rrp_sub, 1),
             "historical_low": round(low_sub, 1),
             "student_promo": round(promo_sub, 1),
@@ -1288,6 +1685,7 @@ def score_all_products(
     ).scalar_one_or_none()
     fabric_affinities = load_contextual_fabric_affinities(session)
     fit_note_prefs = load_fit_note_preferences(session)
+    styling_prefs = load_styling_usage_preferences(session)
 
     scored = [
         score_product(
@@ -1302,6 +1700,7 @@ def score_all_products(
             weights=weights,
             fabric_affinities=fabric_affinities,
             fit_note_prefs=fit_note_prefs,
+            styling_prefs=styling_prefs,
             persist=True,
         )
         for p in products

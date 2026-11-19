@@ -30,7 +30,14 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, selectinload
 
-from app.ai_inspector import inspect_garment_image, inspect_garment_url
+from app.ai_inspector import (
+    VALID_INSPECTOR_CATEGORIES,
+    fallback_inspect_image_fast,
+    fallback_inspect_url_fast,
+    inspect_garment_image,
+    inspect_garment_url,
+    is_screenshot_filename,
+)
 from app.config_loader import (
     CONFIG_DIR,
     AppConfig,
@@ -55,7 +62,16 @@ from app.database import (
     init_db,
     utcnow,
 )
-from app.fit_engine import FitProfile, deduce_fit_profile, deduce_single_garment_measurements
+from app.fit_engine import (
+    FIT_RATING_SCALE,
+    FitProfile,
+    combine_wardrobe_notes,
+    deduce_fit_profile,
+    deduce_single_garment_measurements,
+    fit_feedback_to_rating,
+    fit_rating_short_label,
+    normalize_fit_feedback,
+)
 from app.ingestor import (
     USER_AGENT,
     RuleEngine,
@@ -79,10 +95,12 @@ from app.scoring_engine import (
     _FIT_CATEGORY_FALLBACK,
     ContextualFabricProfile,
     ContextualFitNotesProfile,
+    ContextualStylingProfile,
     ScoredProduct,
     calculate_effective_price,
     load_contextual_fabric_affinities,
     load_fit_note_preferences,
+    load_styling_usage_preferences,
     predict_vfm_utility,
     record_feedback,
     score_all_products,
@@ -113,6 +131,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 DEFAULT_WISHLIST_DIR = PROJECT_ROOT / "data" / "wishlist_images"
+INSPECT_ENDPOINT_TIMEOUT_SECONDS = 15.0
 
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
@@ -123,6 +142,8 @@ PASS_REASONS: list[tuple[str, str]] = [
     ("overpriced", "Overpriced"),
     ("other", "Other"),
 ]
+
+WARDROBE_CATEGORIES: list[str] = list(VALID_INSPECTOR_CATEGORIES)
 
 VALID_CATEGORIES: list[str] = [
     "knitwear_top",
@@ -195,6 +216,7 @@ def _ensure_initial_state(
             lows = get_90_day_lows(session)
             fab_aff = load_contextual_fabric_affinities(session)
             fit_note_prefs = load_fit_note_preferences(session)
+            styling_prefs = load_styling_usage_preferences(session)
             for prod in unscored:
                 score_product(
                     prod,
@@ -208,6 +230,7 @@ def _ensure_initial_state(
                     weights=lw,
                     fabric_affinities=fab_aff,
                     fit_note_prefs=fit_note_prefs,
+                    styling_prefs=styling_prefs,
                     persist=True,
                 )
         session.commit()
@@ -504,12 +527,14 @@ def _score_single_card(
     fit_profile: Optional[FitProfile] = None,
     fabric_affinities: Optional[ContextualFabricProfile] = None,
     fit_note_prefs: Optional[ContextualFitNotesProfile] = None,
+    styling_prefs: Optional[ContextualStylingProfile] = None,
 ) -> dict[str, Any]:
     fp = fit_profile or deduce_fit_profile(cfg.profile)
     centroid = bytes_to_embedding(weights.taste_embedding)
     low_90d = get_90_day_low(session, product.id)
     fab_aff = fabric_affinities or load_contextual_fabric_affinities(session)
     fit_prefs = fit_note_prefs or load_fit_note_preferences(session)
+    style_prefs = styling_prefs or load_styling_usage_preferences(session)
     scored = score_product(
         product,
         session=session,
@@ -522,6 +547,7 @@ def _score_single_card(
         weights=weights,
         fabric_affinities=fab_aff,
         fit_note_prefs=fit_prefs,
+        styling_prefs=style_prefs,
         persist=True,
     )
     fb_map = _feedback_state_map(session)
@@ -556,6 +582,10 @@ def _update_profile_benchmark(
     config_dir: Path,
     name: str,
     *,
+    new_name: Optional[str] = None,
+    category: Optional[str] = None,
+    size_label: Optional[str] = None,
+    fit_feedback: Optional[str] = None,
     remove: bool = False,
     visual_anchor: Optional[bool] = None,
 ) -> ProfileConfig:
@@ -573,11 +603,92 @@ def _update_profile_benchmark(
         if len(benchmarks) <= 1:
             raise ValueError("At least one benchmark garment must remain in profile.yaml")
         benchmarks.pop(idx)
-    elif visual_anchor is not None:
-        benchmarks[idx]["visual_anchor"] = bool(visual_anchor)
+    else:
+        if new_name is not None:
+            benchmarks[idx]["name"] = new_name.strip()
+        if category is not None:
+            benchmarks[idx]["category"] = category.strip()
+        if size_label is not None:
+            benchmarks[idx]["size_label"] = size_label.strip()
+        if fit_feedback is not None:
+            benchmarks[idx]["fit_feedback"] = fit_feedback.strip()
+        if visual_anchor is not None:
+            benchmarks[idx]["visual_anchor"] = bool(visual_anchor)
     validated = ProfileConfig.model_validate(data)
     _write_yaml_text(path, validated.model_dump(mode="json", exclude_none=True))
     return validated
+
+
+def _rescore_products_for_wardrobe(
+    session: Session,
+    cfg: AppConfig,
+    *,
+    fit_profile: Optional[FitProfile] = None,
+) -> None:
+    products = session.scalars(select(Product).order_by(Product.id)).all()
+    if not products:
+        return
+    fp = fit_profile or deduce_fit_profile(cfg.profile)
+    lw = _get_weights(session)
+    centroid = bytes_to_embedding(lw.taste_embedding)
+    lows = get_90_day_lows(session)
+    fab_aff = load_contextual_fabric_affinities(session)
+    fit_prefs = load_fit_note_preferences(session)
+    styling_prefs = load_styling_usage_preferences(session)
+    for prod in products:
+        score_product(
+            prod,
+            session=session,
+            profile=cfg.profile,
+            discounts_cfg=cfg.discounts,
+            sources_cfg=cfg.sources,
+            fit_profile=fp,
+            taste_centroid=centroid,
+            low_90d=lows.get(prod.id),
+            weights=lw,
+            fabric_affinities=fab_aff,
+            fit_note_prefs=fit_prefs,
+            styling_prefs=styling_prefs,
+            persist=True,
+        )
+    session.flush()
+
+
+def _resolve_fit_rating_and_feedback(
+    fit_rating: Optional[int],
+    fit_feedback: Optional[str],
+) -> tuple[int, str]:
+    if fit_rating is not None:
+        if not (1 <= int(fit_rating) <= 5):
+            raise HTTPException(status_code=422, detail="fit_rating must be between 1 and 5")
+        rating_val = int(fit_rating)
+        return rating_val, normalize_fit_feedback(rating_val)
+    if fit_feedback is not None and fit_feedback.strip():
+        fb = normalize_fit_feedback(fit_feedback)
+        return fit_feedback_to_rating(fb), fb
+    return 5, "ideal"
+
+
+def _save_wardrobe_photo(raw: bytes, clean_name: str, anchor_dir: Path) -> tuple[str, str]:
+    try:
+        with Image.open(BytesIO(raw)) as im:
+            rgb = im.convert("RGB")
+    except (OSError, UnidentifiedImageError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
+
+    anchor_dir.mkdir(parents=True, exist_ok=True)
+    slug = _slugify(clean_name)
+    dest = anchor_dir / f"user_{slug}.png"
+    counter = 2
+    while dest.exists():
+        dest = anchor_dir / f"user_{slug}_{counter}.png"
+        counter += 1
+    rgb.save(dest, format="PNG")
+    try:
+        rel_path = str(dest.resolve().relative_to(PROJECT_ROOT.resolve()))
+    except ValueError:
+        rel_path = str(dest.resolve())
+    return rel_path, dest.name
 
 
 def _recompute_wardrobe_taste(
@@ -649,6 +760,7 @@ def deals_page(
     fb_map = _feedback_state_map(session)
     fab_aff = load_contextual_fabric_affinities(session)
     fit_prefs = load_fit_note_preferences(session)
+    styling_prefs = load_styling_usage_preferences(session)
 
     products = session.scalars(select(Product).order_by(Product.id)).all()
     all_cards: list[dict[str, Any]] = []
@@ -669,6 +781,7 @@ def deals_page(
             weights=weights,
             fabric_affinities=fab_aff,
             fit_note_prefs=fit_prefs,
+            styling_prefs=styling_prefs,
             persist=False,
         )
         all_cards.append(
@@ -933,11 +1046,30 @@ async def api_inspect_image(
     if not raw:
         raise HTTPException(status_code=400, detail="Empty image upload")
     try:
-        result = await asyncio.to_thread(
-            inspect_garment_image,
-            raw,
-            file.filename or "",
+        result = await asyncio.wait_for(
+            asyncio.to_thread(
+                inspect_garment_image,
+                raw,
+                file.filename or "",
+            ),
+            timeout=INSPECT_ENDPOINT_TIMEOUT_SECONDS,
         )
+    except TimeoutError:
+        log.warning(
+            "Image inspection timed out after %ss; returning fast local fallback",
+            INSPECT_ENDPOINT_TIMEOUT_SECONDS,
+        )
+        try:
+            result = fallback_inspect_image_fast(
+                raw,
+                file.filename or "",
+                fallback_reason=(
+                    f"AI inspection timed out after {INSPECT_ENDPOINT_TIMEOUT_SECONDS:g}s"
+                    " — used local classifier"
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return JSONResponse(result.to_api_dict())
@@ -969,18 +1101,46 @@ async def api_inspect_url(
             detail=f"Domain '{domain_of(raw_url)}' is in blocked_domains.",
         )
 
-    try:
-        scraped = await ingest_single_product_url(raw_url, cfg.sources, allow_crawl4ai=True)
-    except SourceBlocked as exc:
-        raise HTTPException(status_code=422, detail=f"Blocked domain: {exc}") from exc
+    async def _run_url_inspection():
+        scraped: Optional[ScrapedProduct] = None
+        scrape_timeout = min(6.0, INSPECT_ENDPOINT_TIMEOUT_SECONDS / 2.0)
+        try:
+            scraped = await asyncio.wait_for(
+                ingest_single_product_url(raw_url, cfg.sources, allow_crawl4ai=True),
+                timeout=scrape_timeout,
+            )
+        except TimeoutError:
+            log.warning(
+                "URL metadata scrape timed out after %ss; continuing with URL fallback",
+                scrape_timeout,
+            )
+            scraped = None
 
-    try:
-        result = await asyncio.to_thread(
+        return await asyncio.to_thread(
             inspect_garment_url,
             raw_url,
             sources_cfg=cfg.sources,
             scraped=scraped,
             fetch_page=False,
+        )
+
+    try:
+        result = await asyncio.wait_for(
+            _run_url_inspection(),
+            timeout=INSPECT_ENDPOINT_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        log.warning(
+            "URL inspection timed out after %ss; returning fast local fallback",
+            INSPECT_ENDPOINT_TIMEOUT_SECONDS,
+        )
+        result = fallback_inspect_url_fast(
+            raw_url,
+            sources_cfg=cfg.sources,
+            fallback_reason=(
+                f"AI inspection timed out after {INSPECT_ENDPOINT_TIMEOUT_SECONDS:g}s"
+                " — used local classifier"
+            ),
         )
     except SourceBlocked as exc:
         raise HTTPException(status_code=422, detail=f"Blocked domain: {exc}") from exc
@@ -1019,6 +1179,7 @@ def _wardrobe_context(
     *,
     upload_message: Optional[str] = None,
     upload_error: Optional[str] = None,
+    oob_fit_profile: bool = False,
 ) -> dict[str, Any]:
     sync_benchmark_wardrobe(session, profile=cfg.profile, anchor_dir=anchor_dir)
     fp = deduce_fit_profile(cfg.profile)
@@ -1036,6 +1197,7 @@ def _wardrobe_context(
         is_anchor = is_effective_visual_anchor(wi, anchor_dir=anchor_dir) or bool(
             img_src is not None and int(wi.rating or 4) > 1
         )
+        resolved_fit_rating = fit_feedback_to_rating(wi.fit_feedback, wi.fit_rating)
         enriched_items.append(
             {
                 "item": wi,
@@ -1044,7 +1206,11 @@ def _wardrobe_context(
                 "has_embedding": wi.embedding is not None,
                 "use_as_visual_anchor": is_anchor,
                 "is_visual_anchor": is_anchor,
-                "target": fp.targets.get(wi.category),
+                "fit_rating": resolved_fit_rating,
+                "fit_rating_label": fit_rating_short_label(resolved_fit_rating, wi.fit_feedback),
+                "combined_notes": combine_wardrobe_notes(wi),
+                "target": fp.targets.get(wi.category)
+                or fp.targets.get(_FIT_CATEGORY_FALLBACK.get(wi.category, wi.category)),
             }
         )
 
@@ -1056,10 +1222,13 @@ def _wardrobe_context(
         "owned_count": sum(1 for wi in items if not wi.is_benchmark),
         "visual_anchor_count": sum(1 for e in enriched_items if e["use_as_visual_anchor"]),
         "categories": VALID_CATEGORIES,
+        "wardrobe_categories": WARDROBE_CATEGORIES,
         "fit_feedback_options": FIT_FEEDBACK_OPTIONS,
+        "fit_rating_options": FIT_RATING_SCALE,
         "rating_weights": RATING_WEIGHTS,
         "upload_message": upload_message,
         "upload_error": upload_error,
+        "oob_fit_profile": oob_fit_profile,
     }
 
 
@@ -1081,7 +1250,8 @@ async def upload_wardrobe_photo(
     brand: str = Form(""),
     category: str = Form("knitwear_top"),
     size_label: str = Form(""),
-    fit_feedback: str = Form("ideal"),
+    fit_rating: Optional[int] = Form(None),
+    fit_feedback: Optional[str] = Form(None),
     fit_notes: str = Form(""),
     rating: int = Form(4),
     notes: str = Form(""),
@@ -1090,6 +1260,7 @@ async def upload_wardrobe_photo(
 ):
     if not (1 <= rating <= 5):
         raise HTTPException(status_code=422, detail="rating must be between 1 and 5")
+    resolved_fit_rating, clean_fb = _resolve_fit_rating_and_feedback(fit_rating, fit_feedback)
     config_dir, anchor_dir, cache_path = _get_paths(request)
     cfg = load_all_configs(config_dir)
 
@@ -1105,28 +1276,15 @@ async def upload_wardrobe_photo(
 
     rel_path: Optional[str] = None
     dest_name: Optional[str] = None
-    clean_name = name.strip() or Path((file.filename if file else None) or "wardrobe_item").stem.replace("_", " ").title()
+    if name.strip():
+        clean_name = name.strip()
+    elif file is not None and is_screenshot_filename(file.filename):
+        clean_name = "Uploaded Garment"
+    else:
+        clean_name = Path((file.filename if file else None) or "wardrobe_item").stem.replace("_", " ").title()
 
     if raw:
-        try:
-            with Image.open(BytesIO(raw)) as im:
-                rgb = im.convert("RGB")
-        except (OSError, UnidentifiedImageError) as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
-
-        anchor_dir.mkdir(parents=True, exist_ok=True)
-        slug = _slugify(clean_name)
-        dest = anchor_dir / f"user_{slug}.png"
-        counter = 2
-        while dest.exists():
-            dest = anchor_dir / f"user_{slug}_{counter}.png"
-            counter += 1
-        rgb.save(dest, format="PNG")
-        dest_name = dest.name
-        try:
-            rel_path = str(dest.resolve().relative_to(PROJECT_ROOT.resolve()))
-        except ValueError:
-            rel_path = str(dest.resolve())
+        rel_path, dest_name = _save_wardrobe_photo(raw, clean_name, anchor_dir)
 
     # Derive visual anchor automatically from has_image and rating > 1
     visual_anchor_flag = bool(rel_path is not None and int(rating) > 1)
@@ -1134,7 +1292,6 @@ async def upload_wardrobe_photo(
     fp = deduce_fit_profile(cfg.profile)
     clean_cat = category.strip() or "other"
     clean_size = size_label.strip() or None
-    clean_fb = fit_feedback.strip() or "ideal"
     meas = deduce_single_garment_measurements(
         clean_name,
         clean_cat,
@@ -1153,6 +1310,7 @@ async def upload_wardrobe_photo(
         category=clean_cat,
         size_label=clean_size,
         fit_feedback=clean_fb,
+        fit_rating=resolved_fit_rating,
         fit_notes=clean_fit_notes,
         is_benchmark=False,
         use_as_visual_anchor=visual_anchor_flag,
@@ -1172,6 +1330,7 @@ async def upload_wardrobe_photo(
         anchor_dir=anchor_dir,
         cache_path=cache_path,
     )
+    _rescore_products_for_wardrobe(session, cfg, fit_profile=fp)
     session.commit()
 
     if rel_path and visual_anchor_flag:
@@ -1185,9 +1344,156 @@ async def upload_wardrobe_photo(
             "and kept active for fit reference."
         )
     else:
-        msg = f"Added '{clean_name}' ({clean_cat}, size {clean_size or '—'}, {clean_fb}) to My Wardrobe."
+        msg = (
+            f"Added '{clean_name}' ({clean_cat}, size {clean_size or '—'}, "
+            f"{fit_rating_short_label(resolved_fit_rating, clean_fb)}) to My Wardrobe."
+        )
 
     ctx = _wardrobe_context(session, cfg, anchor_dir, upload_message=msg)
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/wardrobe_items.html",
+        context=ctx,
+    )
+
+
+@app.post("/api/wardrobe/{item_id}/edit", response_class=HTMLResponse)
+async def edit_wardrobe_item(
+    request: Request,
+    item_id: int,
+    name: str = Form(...),
+    brand: str = Form(""),
+    category: str = Form("knitwear_top"),
+    size_label: str = Form(""),
+    fit_rating: Optional[int] = Form(None),
+    fit_feedback: Optional[str] = Form(None),
+    rating: int = Form(4),
+    notes: Optional[str] = Form(None),
+    user_notes: Optional[str] = Form(None),
+    fabric_summary: Optional[str] = Form(None),
+    file: Optional[UploadFile] = File(None),
+    session: Session = Depends(get_db),
+):
+    if not (1 <= rating <= 5):
+        raise HTTPException(status_code=422, detail="rating must be between 1 and 5")
+
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+
+    wi = session.get(WardrobeItem, item_id)
+    if wi is None:
+        raise HTTPException(status_code=404, detail=f"Wardrobe item {item_id} not found")
+
+    clean_name = name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=422, detail="Title cannot be empty")
+
+    resolved_fit_rating, resolved_fit_feedback = _resolve_fit_rating_and_feedback(
+        fit_rating,
+        fit_feedback if fit_feedback is not None else wi.fit_feedback,
+    )
+    clean_cat = category.strip() or wi.category or "knitwear_top"
+    clean_size = size_label.strip() or None
+
+    raw_file = b""
+    has_filename = bool(file is not None and (file.filename or "").strip())
+    if file is not None:
+        raw_file = await file.read()
+        if has_filename and not raw_file:
+            raise HTTPException(status_code=400, detail="Empty file upload")
+
+    old_name = wi.name
+    old_image_path = wi.image_path
+    new_rel_path: Optional[str] = None
+    replaced_photo = False
+    if raw_file:
+        new_rel_path, _ = _save_wardrobe_photo(raw_file, clean_name, anchor_dir)
+        replaced_photo = True
+
+    updated_profile = cfg.profile
+    if wi.is_benchmark:
+        try:
+            updated_profile = _update_profile_benchmark(
+                config_dir,
+                old_name,
+                new_name=clean_name[:255],
+                category=clean_cat,
+                size_label=clean_size or "",
+                fit_feedback=resolved_fit_feedback,
+                visual_anchor=(True if (replaced_photo and int(rating) > 1) else None),
+            )
+        except (ValidationError, ValueError, ConfigError) as exc:
+            if new_rel_path:
+                _unlink_anchor_file(new_rel_path, anchor_dir)
+            ctx = _wardrobe_context(
+                session,
+                cfg,
+                anchor_dir,
+                upload_error=f"Could not update benchmark '{old_name}': {exc}",
+            )
+            return templates.TemplateResponse(
+                request=request,
+                name="partials/wardrobe_items.html",
+                context=ctx,
+                status_code=422,
+            )
+
+    if replaced_photo and new_rel_path:
+        if old_image_path and old_image_path != new_rel_path:
+            _unlink_anchor_file(old_image_path, anchor_dir)
+        wi.image_path = new_rel_path
+        wi.embedding = None
+
+    wi.name = clean_name[:255]
+    wi.brand = brand.strip() or None
+    wi.category = clean_cat
+    wi.size_label = clean_size
+    wi.fit_feedback = resolved_fit_feedback
+    wi.fit_rating = resolved_fit_rating
+    wi.rating = int(rating)
+
+    raw_notes = notes if notes is not None else user_notes
+    if raw_notes is not None:
+        clean_notes = raw_notes.strip() or None
+        wi.user_notes = clean_notes
+        wi.notes = clean_notes
+        wi.fit_notes = None
+
+    if fabric_summary is not None:
+        wi.fabric_summary = fabric_summary.strip() or None
+
+    wi.use_as_visual_anchor = is_effective_visual_anchor(wi, anchor_dir=anchor_dir)
+    fp = deduce_fit_profile(updated_profile)
+    wi.measurements = deduce_single_garment_measurements(
+        wi.name,
+        wi.category,
+        wi.size_label,
+        wi.fit_feedback,
+        updated_profile,
+        fit_profile=fp,
+    )
+    session.flush()
+
+    _recompute_wardrobe_taste(
+        session,
+        profile=updated_profile,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    refreshed_cfg = load_all_configs(config_dir)
+    _rescore_products_for_wardrobe(session, refreshed_cfg, fit_profile=fp)
+    session.commit()
+
+    ctx = _wardrobe_context(
+        session,
+        refreshed_cfg,
+        anchor_dir,
+        upload_message=(
+            f"Saved changes to '{wi.name}' ({fit_rating_short_label(resolved_fit_rating, resolved_fit_feedback)}), "
+            "recomputed fit targets, note affinities, and taste centroid."
+        ),
+        oob_fit_profile=True,
+    )
     return templates.TemplateResponse(
         request=request,
         name="partials/wardrobe_items.html",
@@ -1221,6 +1527,7 @@ def update_wardrobe_rating(
         anchor_dir=anchor_dir,
         cache_path=cache_path,
     )
+    _rescore_products_for_wardrobe(session, cfg)
     session.commit()
 
     weight_val = RATING_WEIGHTS[wi.rating]
@@ -1271,6 +1578,7 @@ def update_wardrobe_notes(
         anchor_dir=anchor_dir,
         cache_path=cache_path,
     )
+    _rescore_products_for_wardrobe(session, cfg)
     session.commit()
 
     ctx = _wardrobe_context(
@@ -1300,8 +1608,9 @@ def delete_wardrobe_item(
         raise HTTPException(status_code=404, detail=f"Wardrobe item {item_id} not found")
 
     item_name = wi.name
+    was_benchmark = bool(wi.is_benchmark)
     updated_profile = cfg.profile
-    if wi.is_benchmark:
+    if was_benchmark:
         try:
             updated_profile = _update_profile_benchmark(config_dir, wi.name, remove=True)
         except ValueError as exc:
@@ -1323,14 +1632,16 @@ def delete_wardrobe_item(
         anchor_dir=anchor_dir,
         cache_path=cache_path,
     )
+    refreshed_cfg = load_all_configs(config_dir)
+    _rescore_products_for_wardrobe(session, refreshed_cfg)
     session.commit()
 
-    refreshed_cfg = load_all_configs(config_dir)
     ctx = _wardrobe_context(
         session,
         refreshed_cfg,
         anchor_dir,
         upload_message=f"Removed '{item_name}' from My Wardrobe and recomputed your taste centroid.",
+        oob_fit_profile=was_benchmark,
     )
     return templates.TemplateResponse(
         request=request,
@@ -1423,6 +1734,7 @@ def _wishlist_items(
     lows = get_90_day_lows(session)
     fab_aff = load_contextual_fabric_affinities(session)
     fit_prefs = load_fit_note_preferences(session)
+    styling_prefs = load_styling_usage_preferences(session)
 
     items: list[dict[str, Any]] = []
     for pid in ordered_pids:
@@ -1442,6 +1754,7 @@ def _wishlist_items(
             weights=weights,
             fabric_affinities=fab_aff,
             fit_note_prefs=fit_prefs,
+            styling_prefs=styling_prefs,
             persist=False,
         )
         pb = scored.price_breakdown
@@ -1494,7 +1807,7 @@ def _wishlist_context(
     return {
         **_nav_context("wishlist", weights, cfg),
         "items": items,
-        "categories": VALID_CATEGORIES,
+        "categories": WARDROBE_CATEGORIES,
         "wishlist_message": wishlist_message,
         "wishlist_error": wishlist_error,
         "oob_wishlist_count": oob_wishlist_count,
@@ -1793,10 +2106,12 @@ async def add_wishlist_photo(
             return _err(f"Domain '{domain_of(raw_opt_url)}' is in blocked_domains.", 422)
         prod_url = canonical_url(raw_opt_url)
 
-    clean_title = (
-        title.strip()
-        or Path(file.filename or "Wishlist Item").stem.replace("_", " ").title()
-    )
+    if title.strip():
+        clean_title = title.strip()
+    elif is_screenshot_filename(file.filename):
+        clean_title = "Uploaded Garment"
+    else:
+        clean_title = Path(file.filename or "Wishlist Item").stem.replace("_", " ").title()
     slug = _slugify(clean_title)
     token = uuid.uuid4().hex[:8]
 
@@ -2330,6 +2645,7 @@ def scout_inspect_url(
         weights=weights,
         fabric_affinities=load_contextual_fabric_affinities(session),
         fit_note_prefs=load_fit_note_preferences(session),
+        styling_prefs=load_styling_usage_preferences(session),
         persist=persisted,
     )
 
@@ -2410,7 +2726,12 @@ async def scout_inspect_photo(
             session, anchor_dir=anchor_dir, cache_path=cache_path, engine=vis
         )
 
-    clean_title = title.strip() or Path(file.filename or "Uploaded Garment").stem.replace("_", " ").title()
+    if title.strip():
+        clean_title = title.strip()
+    elif is_screenshot_filename(file.filename):
+        clean_title = "Uploaded Garment"
+    else:
+        clean_title = Path(file.filename or "Uploaded Garment").stem.replace("_", " ").title()
     clean_brand = brand.strip() or None
     temp_prod = Product(
         url="https://local.wardrobescout/uploaded-photo",
@@ -2434,6 +2755,7 @@ async def scout_inspect_photo(
         weights=weights,
         fabric_affinities=load_contextual_fabric_affinities(session),
         fit_note_prefs=load_fit_note_preferences(session),
+        styling_prefs=load_styling_usage_preferences(session),
         persist=False,
     )
     budget = float(max_price) if max_price is not None else scored.price_breakdown.effective_price

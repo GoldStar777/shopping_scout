@@ -185,8 +185,8 @@ class _FakeGeminiClient:
 @check("Gemini Flash fallback chain, .env path, structured extraction & privacy isolation")
 def _():
     assert ENV_PATH == ROOT / ".env"
-    assert GEMINI_MODELS == ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen")
-    assert GEMINI_MODEL == "gemini-3.8-flash"
+    assert GEMINI_MODELS == ("gemini-2.5-flash", "gemini-2.0-flash")
+    assert GEMINI_MODEL == "gemini-2.5-flash"
 
     cfg = load_all_configs()
     img_bytes = _png_bytes((24, 38, 72), (210, 210, 210))
@@ -214,7 +214,7 @@ def _():
         client=fake_img_client,
     )
     assert res_img.source == "gemini"
-    assert res_img.model_used == "gemini-3.8-flash"
+    assert res_img.model_used == "gemini-2.5-flash"
     assert res_img.title == "Autograph Extra-Fine Merino Half-Zip"
     assert res_img.brand == "M&S" and res_img.sub_range == "Autograph"
     assert res_img.brand_display == "M&S Autograph"
@@ -225,10 +225,10 @@ def _():
     assert "Extra-Fine Merino" in res_img.fabric_summary
     assert fake_img_client.models.calls[0]["model"] == GEMINI_MODEL
 
-    # Verify fallback chain falls through gemini-3.8-flash -> gemini-3.5-flash-lite seamlessly
+    # Verify fallback chain falls through gemini-2.5-flash -> gemini-2.0-flash seamlessly
     fb_client = _FakeGeminiClient(
         img_payload,
-        fail_by_model={"gemini-3.8-flash": RuntimeError("404 NOT_FOUND models/gemini-3.8-flash")},
+        fail_by_model={"gemini-2.5-flash": RuntimeError("404 NOT_FOUND models/gemini-2.5-flash")},
     )
     res_fb = inspect_garment_image(
         img_bytes,
@@ -237,10 +237,10 @@ def _():
         client=fb_client,
     )
     assert res_fb.source == "gemini"
-    assert res_fb.model_used == "gemini-3.5-flash-lite"
+    assert res_fb.model_used == "gemini-2.0-flash"
     assert [c["model"] for c in fb_client.models.calls] == [
-        "gemini-3.8-flash",
-        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
     ]
 
     # Privacy check: zero personal profile stats may appear in Gemini prompt payloads
@@ -343,7 +343,7 @@ def _():
         assert res_named.estimated_size == "M"
         assert "fleece" in res_named.fabric_summary.lower()
         assert 0 <= res_named.size_confidence <= 100
-        assert res_named.reasoning_notes
+        assert "No GEMINI_API_KEY found in .env — used local classifier" in res_named.reasoning_notes
 
         # 2) Generic camera filename + size-less garments NEVER guess "32x30"
         res_generic = inspect_garment_image(
@@ -394,6 +394,7 @@ def _():
         assert res_url.brand == "Crew Clothing"
         assert res_url.category == "knitwear_top"
         assert "merino" in res_url.fabric_summary.lower()
+        assert "No GEMINI_API_KEY found in .env — used local classifier" in res_url.reasoning_notes
         assert res_url.estimated_size == ""
         assert res_url.size_confidence == 0
 
@@ -774,9 +775,11 @@ def _():
                     assert 'name="fabric_summary"' in w_page.text
                     assert "please verify" in w_page.text
                     assert "data-size-preview" in w_page.text
-                    assert 'name="fit_notes"' in w_page.text
-                    assert "Fit &amp; Construction Notes" in w_page.text or "Fit & Construction Notes" in w_page.text
-                    assert "Fabric &amp; Style Notes" in w_page.text or "Fabric & Style Notes" in w_page.text
+                    assert 'name="fit_rating"' in w_page.text
+                    assert "data-ai-fieldset" in w_page.text
+                    assert "Inspecting garment with AI… please wait" in w_page.text
+                    assert "Notes (Fit, Fabric, Styling &amp; Tastes)" in w_page.text
+                    assert 'name="fit_notes"' not in w_page.text
                     assert 'name="use_as_visual_anchor"' not in w_page.text
                     assert "/toggle-anchor" not in w_page.text
                     size_input_m = re.search(r'<input[^>]*name="size_label"[^>]*>', w_page.text)
