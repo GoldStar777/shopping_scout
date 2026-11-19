@@ -15,12 +15,12 @@
     </span>
   </section>
 
-  <!-- Add Item to Wishlist (via Product URL or Manual Photo) -->
+  <!-- Add Item to Wishlist (via Product URL or Drag-and-Drop Photo + AI Auto-Fill) -->
   <section class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
     <div>
       <h2 class="text-base font-semibold text-slate-900">Add Item to Wishlist</h2>
       <p class="text-xs text-slate-500">
-        Paste any product URL to auto-ingest metadata &amp; image, or upload a garment photo directly — saved items are scored immediately for Goodness (G), Deal (D), and cheaper visual dupes.
+        Paste any product URL or drop a garment photo to Smart Auto-Fill fields with AI confidence badges, review/tweak, and save — items are scored immediately for Goodness (G), Deal (D), and cheaper visual dupes.
       </p>
     </div>
 
@@ -36,21 +36,51 @@
         <div class="text-xs font-semibold text-slate-800">Option 1 · Add via Product URL</div>
         <div>
           <label class="block text-[11px] font-medium text-slate-700 mb-1">Product URL</label>
-          <input
-            type="url"
-            name="url"
-            required
-            placeholder="https://www.marksandspencer.com/..."
-            class="w-full px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs"
-          />
+          <div class="flex items-center gap-1.5">
+            <input
+              type="url"
+              name="url"
+              required
+              placeholder="https://www.marksandspencer.com/..."
+              class="flex-1 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs"
+            />
+            <button
+              type="button"
+              data-inspect-url-btn
+              class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium cursor-pointer shrink-0 transition"
+            >
+              ✨ Smart Auto-Fill
+            </button>
+          </div>
         </div>
+
+        <!-- AI Pre-Review Banner -->
+        <div data-ai-banner class="hidden rounded-xl border p-2.5 text-[11px] space-y-1">
+          <div class="flex items-center justify-between gap-2">
+            <span data-ai-source-badge class="px-2 py-0.5 rounded-full text-[10px] font-semibold"></span>
+            <span class="text-[10px] text-slate-500">Review &amp; edit fields before saving</span>
+          </div>
+          <div class="flex items-start gap-2">
+            <div data-ai-url-thumb-wrap class="hidden w-10 h-10 rounded-lg overflow-hidden border border-slate-200 shrink-0 bg-white">
+              <img data-ai-url-thumb alt="Fetched product preview" class="w-full h-full object-cover" />
+            </div>
+            <p data-ai-notes class="text-slate-700 leading-snug"></p>
+          </div>
+        </div>
+
         <div class="grid grid-cols-2 gap-2.5">
           <div>
-            <label class="block text-[11px] font-medium text-slate-700 mb-1">Title (optional override)</label>
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <label class="block text-[11px] font-medium text-slate-700">Title (opt. override)</label>
+              <span data-conf-badge="title" class="hidden"></span>
+            </div>
             <input type="text" name="title" placeholder="Auto-fetched from URL" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs" />
           </div>
           <div>
-            <label class="block text-[11px] font-medium text-slate-700 mb-1">Brand (optional)</label>
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <label class="block text-[11px] font-medium text-slate-700">Brand (optional)</label>
+              <span data-conf-badge="brand" class="hidden"></span>
+            </div>
             <input type="text" name="brand" placeholder="e.g. M&amp;S, Reiss, Next" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs" />
           </div>
         </div>
@@ -64,13 +94,32 @@
             <input type="number" step="0.01" min="0.01" name="target_price" placeholder="Alert" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs tabular-nums" />
           </div>
           <div>
-            <label class="block text-[11px] font-medium text-slate-700 mb-1">Category</label>
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <label class="block text-[11px] font-medium text-slate-700">Category</label>
+              <span data-conf-badge="category" class="hidden"></span>
+            </div>
             <select name="category" class="w-full px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-xs">
               <option value="">Auto-detect</option>
               {% for cat in categories %}
               <option value="{{ cat }}">{{ cat.replace('_', ' ').title() }}</option>
               {% endfor %}
             </select>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <label class="block text-[11px] font-medium text-slate-700">Estimated Size</label>
+              <span data-conf-badge="size" class="hidden"></span>
+            </div>
+            <input type="text" name="size_hint" placeholder="e.g. M, 32x30, UK 8.5" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs" />
+          </div>
+          <div>
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <label class="block text-[11px] font-medium text-slate-700">Fabric &amp; Weave</label>
+              <span data-conf-badge="fabric" class="hidden"></span>
+            </div>
+            <input type="text" name="fabric" placeholder="e.g. Extra-fine merino, woven" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs" />
           </div>
         </div>
         <div>
@@ -89,7 +138,7 @@
         </button>
       </form>
 
-      <!-- Form B: Add via Photo & Details -->
+      <!-- Form B: Add via Drag-and-Drop Photo & AI Pre-Review -->
       <form
         hx-post="/api/wishlist/add-photo"
         hx-encoding="multipart/form-data"
@@ -98,24 +147,86 @@
         hx-indicator="#wishlist-photo-spinner"
         class="p-4 rounded-xl border border-slate-200 bg-slate-50/60 space-y-3"
       >
-        <div class="text-xs font-semibold text-slate-800">Option 2 · Add via Photo &amp; Details</div>
-        <div>
-          <label class="block text-[11px] font-medium text-slate-700 mb-1">Garment Photo (PNG / JPG / WEBP)</label>
+        <div class="flex items-center justify-between gap-2">
+          <div class="text-xs font-semibold text-slate-800">Option 2 · Add via Photo &amp; Details</div>
+          <button
+            type="button"
+            data-inspect-photo-btn
+            class="hidden px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 text-[11px] font-medium cursor-pointer transition"
+          >
+            ✨ Re-Run AI Auto-Fill
+          </button>
+        </div>
+
+        <div
+          data-dropzone="wishlist"
+          tabindex="0"
+          role="button"
+          aria-label="Drop garment photo here or click to browse"
+          class="relative rounded-xl border-2 border-dashed border-slate-300 bg-white hover:border-indigo-400 transition p-3.5 text-center cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-600"
+        >
           <input
             type="file"
             name="file"
             accept="image/*"
             required
-            class="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-medium file:bg-indigo-600 file:text-white hover:file:bg-indigo-700 cursor-pointer"
+            class="sr-only"
           />
+          <div data-dropzone-empty class="space-y-1 py-1">
+            <svg class="w-6 h-6 mx-auto text-slate-400" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5" />
+            </svg>
+            <div class="text-xs font-medium text-slate-700">Drop garment photo here, or <span class="text-indigo-600 underline">browse</span></div>
+            <div class="text-[10px] text-slate-500">PNG / JPG / WEBP · Auto-fills fields via Gemini 2.5 Flash (or local fallback)</div>
+          </div>
+
+          <div data-dropzone-preview class="hidden flex items-center gap-3 text-left">
+            <img data-dropzone-img alt="Selected wishlist garment preview" class="w-14 h-14 rounded-lg object-cover border border-slate-200 shrink-0 bg-slate-50" />
+            <div class="min-w-0 flex-1">
+              <div data-dropzone-filename class="text-xs font-medium text-slate-800 truncate"></div>
+              <div class="text-[10px] text-slate-500">Ready to save · drop another file to replace</div>
+            </div>
+            <button
+              type="button"
+              data-dropzone-clear
+              class="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-medium text-slate-600 cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+
+          <div data-dropzone-status class="hidden mt-2 text-[11px] font-medium text-indigo-700 animate-pulse">
+            Inspecting garment with AI...
+          </div>
         </div>
+
+        <!-- AI Pre-Review Banner -->
+        <div data-ai-banner class="hidden rounded-xl border p-2.5 text-[11px] space-y-1">
+          <div class="flex items-center justify-between gap-2">
+            <span data-ai-source-badge class="px-2 py-0.5 rounded-full text-[10px] font-semibold"></span>
+            <span class="text-[10px] text-slate-500">Editable pre-review — verify before saving</span>
+          </div>
+          <div class="flex items-start gap-2">
+            <div data-ai-url-thumb-wrap class="hidden w-10 h-10 rounded-lg overflow-hidden border border-slate-200 shrink-0 bg-white">
+              <img data-ai-url-thumb alt="Fetched product preview" class="w-full h-full object-cover" />
+            </div>
+            <p data-ai-notes class="text-slate-700 leading-snug"></p>
+          </div>
+        </div>
+
         <div class="grid grid-cols-2 gap-2.5">
           <div>
-            <label class="block text-[11px] font-medium text-slate-700 mb-1">Title</label>
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <label class="block text-[11px] font-medium text-slate-700">Title</label>
+              <span data-conf-badge="title" class="hidden"></span>
+            </div>
             <input type="text" name="title" required placeholder="e.g. Autograph Merino Polo" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs" />
           </div>
           <div>
-            <label class="block text-[11px] font-medium text-slate-700 mb-1">Brand (optional)</label>
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <label class="block text-[11px] font-medium text-slate-700">Brand (optional)</label>
+              <span data-conf-badge="brand" class="hidden"></span>
+            </div>
             <input type="text" name="brand" placeholder="e.g. M&amp;S, Reiss" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs" />
           </div>
         </div>
@@ -129,12 +240,31 @@
             <input type="number" step="0.01" min="0.01" name="target_price" placeholder="Alert" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs tabular-nums" />
           </div>
           <div>
-            <label class="block text-[11px] font-medium text-slate-700 mb-1">Category</label>
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <label class="block text-[11px] font-medium text-slate-700">Category</label>
+              <span data-conf-badge="category" class="hidden"></span>
+            </div>
             <select name="category" class="w-full px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-xs">
               {% for cat in categories %}
               <option value="{{ cat }}">{{ cat.replace('_', ' ').title() }}</option>
               {% endfor %}
             </select>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <label class="block text-[11px] font-medium text-slate-700">Estimated Size</label>
+              <span data-conf-badge="size" class="hidden"></span>
+            </div>
+            <input type="text" name="size_hint" placeholder="e.g. M, 32x30, UK 8.5" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs" />
+          </div>
+          <div>
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <label class="block text-[11px] font-medium text-slate-700">Fabric &amp; Weave</label>
+              <span data-conf-badge="fabric" class="hidden"></span>
+            </div>
+            <input type="text" name="fabric" placeholder="e.g. Brushed fleece, merino" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs" />
           </div>
         </div>
         <div class="grid grid-cols-2 gap-2.5">
@@ -166,4 +296,5 @@
     {% include "partials/wishlist_items.html" %}
   </section>
 </div>
+{% include "partials/ai_autofill_script.html" %}
 {% endblock %}

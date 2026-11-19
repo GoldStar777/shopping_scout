@@ -6,6 +6,7 @@ Run locally on http://127.0.0.1:8420:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
@@ -20,7 +21,7 @@ import numpy as np
 import yaml
 from bs4 import BeautifulSoup
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
@@ -28,6 +29,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, selectinload
 
+from app.ai_inspector import inspect_garment_image, inspect_garment_url
 from app.config_loader import (
     CONFIG_DIR,
     AppConfig,
@@ -74,8 +76,10 @@ from app.ingestor import (
 )
 from app.scoring_engine import (
     _FIT_CATEGORY_FALLBACK,
+    ContextualFabricProfile,
     ScoredProduct,
     calculate_effective_price,
+    load_contextual_fabric_affinities,
     predict_vfm_utility,
     record_feedback,
     score_all_products,
@@ -117,17 +121,18 @@ PASS_REASONS: list[tuple[str, str]] = [
 
 VALID_CATEGORIES: list[str] = [
     "knitwear_top",
-    "tshirt",
-    "shirt",
-    "polo",
-    "outerwear",
-    "sweatshirt_hoodie",
     "smart_trousers",
-    "chinos",
-    "jeans",
     "track_pants",
-    "shorts",
     "footwear",
+    "outerwear",
+    "shirts",
+    "jeans",
+    "shorts",
+    "hoodie_sweatshirt",
+    "accessories",
+    "tshirt",
+    "polo",
+    "chinos",
     "base_layer",
     "tracksuit",
 ]
@@ -183,6 +188,7 @@ def _ensure_initial_state(
             ).scalar_one_or_none()
             centroid = bytes_to_embedding(lw.taste_embedding) if lw and lw.taste_embedding else None
             lows = get_90_day_lows(session)
+            fab_aff = load_contextual_fabric_affinities(session)
             for prod in unscored:
                 score_product(
                     prod,
@@ -194,6 +200,7 @@ def _ensure_initial_state(
                     taste_centroid=centroid,
                     low_90d=lows.get(prod.id),
                     weights=lw,
+                    fabric_affinities=fab_aff,
                     persist=True,
                 )
         session.commit()
@@ -488,10 +495,12 @@ def _score_single_card(
     cfg: AppConfig,
     weights: LearnedWeights,
     fit_profile: Optional[FitProfile] = None,
+    fabric_affinities: Optional[ContextualFabricProfile] = None,
 ) -> dict[str, Any]:
     fp = fit_profile or deduce_fit_profile(cfg.profile)
     centroid = bytes_to_embedding(weights.taste_embedding)
     low_90d = get_90_day_low(session, product.id)
+    fab_aff = fabric_affinities or load_contextual_fabric_affinities(session)
     scored = score_product(
         product,
         session=session,
@@ -502,6 +511,7 @@ def _score_single_card(
         taste_centroid=centroid,
         low_90d=low_90d,
         weights=weights,
+        fabric_affinities=fab_aff,
         persist=True,
     )
     fb_map = _feedback_state_map(session)
@@ -627,6 +637,7 @@ def deals_page(
     centroid = bytes_to_embedding(weights.taste_embedding)
     lows = get_90_day_lows(session)
     fb_map = _feedback_state_map(session)
+    fab_aff = load_contextual_fabric_affinities(session)
 
     products = session.scalars(select(Product).order_by(Product.id)).all()
     all_cards: list[dict[str, Any]] = []
@@ -645,6 +656,7 @@ def deals_page(
             taste_centroid=centroid,
             low_90d=lows.get(prod.id),
             weights=weights,
+            fabric_affinities=fab_aff,
             persist=False,
         )
         all_cards.append(
@@ -899,6 +911,74 @@ def get_visual_dupes(
 
 
 # ---------------------------------------------------------------------------
+# AI Garment Inspector Endpoints (Stage 2)
+# ---------------------------------------------------------------------------
+@app.post("/api/inspect/image")
+async def api_inspect_image(
+    file: UploadFile = File(...),
+):
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty image upload")
+    try:
+        result = await asyncio.to_thread(
+            inspect_garment_image,
+            raw,
+            file.filename or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(result.to_api_dict())
+
+
+@app.post("/api/inspect/url")
+async def api_inspect_url(
+    request: Request,
+    url: Optional[str] = Form(None),
+):
+    raw_url = (url or "").strip()
+    if not raw_url and "application/json" in request.headers.get("content-type", "").lower():
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                raw_url = str(body.get("url") or "").strip()
+        except Exception:
+            raw_url = ""
+
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="Please enter a valid http/https product URL.")
+
+    config_dir, _, _ = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    if is_blocked_domain(raw_url, cfg.sources.blocked_domains):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Domain '{domain_of(raw_url)}' is in blocked_domains.",
+        )
+
+    try:
+        scraped = await ingest_single_product_url(raw_url, cfg.sources, allow_crawl4ai=True)
+    except SourceBlocked as exc:
+        raise HTTPException(status_code=422, detail=f"Blocked domain: {exc}") from exc
+
+    try:
+        result = await asyncio.to_thread(
+            inspect_garment_url,
+            raw_url,
+            sources_cfg=cfg.sources,
+            scraped=scraped,
+            fetch_page=False,
+        )
+    except SourceBlocked as exc:
+        raise HTTPException(status_code=422, detail=f"Blocked domain: {exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return JSONResponse(result.to_api_dict())
+
+
+# ---------------------------------------------------------------------------
 # Tab 2: My Wardrobe & Wishlist Image Serving
 # ---------------------------------------------------------------------------
 @app.get("/anchor-images/{filename}")
@@ -990,6 +1070,7 @@ async def upload_wardrobe_photo(
     fit_feedback: str = Form("ideal"),
     rating: int = Form(4),
     notes: str = Form(""),
+    fabric_summary: str = Form(""),
     use_as_visual_anchor: Optional[str] = Form(None),
     visual_anchor_submitted: Optional[str] = Form(None),
     session: Session = Depends(get_db),
@@ -1057,6 +1138,7 @@ async def upload_wardrobe_photo(
     )
 
     clean_notes = notes.strip() or None
+    clean_fabric_summary = fabric_summary.strip() or None
     wi = WardrobeItem(
         name=clean_name[:255],
         brand=brand.strip() or None,
@@ -1070,6 +1152,7 @@ async def upload_wardrobe_photo(
         notes=clean_notes,
         rating=int(rating),
         user_notes=clean_notes,
+        fabric_summary=clean_fabric_summary,
     )
     session.add(wi)
     session.flush()
@@ -1152,6 +1235,7 @@ def update_wardrobe_notes(
     request: Request,
     item_id: int,
     user_notes: str = Form(""),
+    fabric_summary: Optional[str] = Form(None),
     session: Session = Depends(get_db),
 ):
     config_dir, anchor_dir, cache_path = _get_paths(request)
@@ -1164,6 +1248,8 @@ def update_wardrobe_notes(
     clean = user_notes.strip() or None
     wi.user_notes = clean
     wi.notes = clean
+    if fabric_summary is not None:
+        wi.fabric_summary = fabric_summary.strip() or None
     session.flush()
 
     _recompute_wardrobe_taste(
@@ -1388,6 +1474,7 @@ def _wishlist_items(
     ).all()
     by_id = {p.id: p for p in products}
     lows = get_90_day_lows(session)
+    fab_aff = load_contextual_fabric_affinities(session)
 
     items: list[dict[str, Any]] = []
     for pid in ordered_pids:
@@ -1405,6 +1492,7 @@ def _wishlist_items(
             taste_centroid=centroid,
             low_90d=low_90d,
             weights=weights,
+            fabric_affinities=fab_aff,
             persist=False,
         )
         pb = scored.price_breakdown
@@ -1482,6 +1570,8 @@ async def add_wishlist_url(
     brand: str = Form(""),
     price: Optional[str] = Form(None),
     category: str = Form(""),
+    fabric: str = Form(""),
+    size_hint: str = Form(""),
     notes: str = Form(""),
     target_price: Optional[str] = Form(None),
     session: Session = Depends(get_db),
@@ -1575,8 +1665,10 @@ async def add_wishlist_url(
     resolved_image = (scraped.image_url if scraped else None) or (
         existing.image_url if existing else None
     )
-    resolved_fabric = (scraped.fabric if scraped else None) or (
-        existing.fabric if existing else None
+    resolved_fabric = (
+        fabric.strip()
+        or (scraped.fabric if scraped else None)
+        or (existing.fabric if existing else None)
     )
     resolved_desc = (
         notes.strip()
@@ -1591,7 +1683,7 @@ async def add_wishlist_url(
     resolved_sizes = (
         (scraped.sizes_available if scraped and scraped.sizes_available else None)
         or (existing.sizes_available if existing else None)
-        or []
+        or ([size_hint.strip()] if size_hint.strip() else [])
     )
 
     now = utcnow()
@@ -1630,8 +1722,10 @@ async def add_wishlist_url(
             prod.description = resolved_desc
         if not prod.image_url and resolved_image:
             prod.image_url = resolved_image
-        if not prod.fabric and resolved_fabric:
+        if fabric.strip() or (not prod.fabric and resolved_fabric):
             prod.fabric = resolved_fabric
+        if size_hint.strip() and not prod.sizes_available:
+            prod.sizes_available = [size_hint.strip()]
         prod.last_seen = now
         session.flush()
 
@@ -1704,6 +1798,8 @@ async def add_wishlist_photo(
     brand: str = Form(""),
     price: Optional[str] = Form(None),
     category: str = Form("knitwear_top"),
+    fabric: str = Form(""),
+    size_hint: str = Form(""),
     notes: str = Form(""),
     url: str = Form(""),
     target_price: Optional[str] = Form(None),
@@ -1773,6 +1869,8 @@ async def add_wishlist_photo(
     clean_brand = brand.strip() or None
     clean_cat = category.strip() or classify_category(clean_title)
     clean_notes = notes.strip() or None
+    clean_fabric = fabric.strip() or None
+    clean_sizes = [size_hint.strip()] if size_hint.strip() else []
     now = utcnow()
 
     if existing is None:
@@ -1783,6 +1881,8 @@ async def add_wishlist_photo(
             title=clean_title[:500],
             category=clean_cat,
             description=clean_notes,
+            fabric=clean_fabric,
+            sizes_available=clean_sizes,
             image_url=image_url,
             current_price=parsed_price,
             rrp=parsed_price,
@@ -1801,6 +1901,10 @@ async def add_wishlist_photo(
         prod.category = clean_cat
         if clean_notes:
             prod.description = clean_notes
+        if clean_fabric:
+            prod.fabric = clean_fabric
+        if clean_sizes and not prod.sizes_available:
+            prod.sizes_available = clean_sizes
         prod.image_url = image_url
         prod.embedding = emb_bytes
         if parsed_price is not None:
@@ -2275,6 +2379,7 @@ def scout_inspect_url(
         fit_profile=fp,
         taste_centroid=centroid,
         weights=weights,
+        fabric_affinities=load_contextual_fabric_affinities(session),
         persist=persisted,
     )
 
@@ -2377,6 +2482,7 @@ async def scout_inspect_photo(
         fit_profile=fp,
         taste_centroid=centroid,
         weights=weights,
+        fabric_affinities=load_contextual_fabric_affinities(session),
         persist=False,
     )
     budget = float(max_price) if max_price is not None else scored.price_breakdown.effective_price

@@ -1,0 +1,344 @@
+<script>
+(function () {
+  if (window.__wsAiAutofillInitialized) return;
+  window.__wsAiAutofillInitialized = true;
+
+  function applyConfidenceBadge(badgeEl, rawConf) {
+    if (!badgeEl) return;
+    if (rawConf === null || rawConf === undefined || Number.isNaN(Number(rawConf))) {
+      badgeEl.className = "hidden";
+      badgeEl.textContent = "";
+      return;
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(Number(rawConf))));
+    const base =
+      "inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-medium border tabular-nums ";
+    if (pct >= 80) {
+      badgeEl.className = base + "bg-emerald-50 text-emerald-700 border-emerald-200";
+      badgeEl.textContent = pct + "%";
+    } else if (pct >= 55) {
+      badgeEl.className = base + "bg-amber-50 text-amber-800 border-amber-200";
+      badgeEl.textContent = pct + "% — please verify";
+    } else {
+      badgeEl.className = base + "bg-rose-50 text-rose-700 border-rose-200";
+      badgeEl.textContent = pct + "% — please verify";
+    }
+  }
+
+  function clearFormInspectionUI(form) {
+    if (!form) return;
+    form.querySelectorAll("[data-conf-badge]").forEach(function (el) {
+      el.className = "hidden";
+      el.textContent = "";
+    });
+    const banner = form.querySelector("[data-ai-banner]");
+    if (banner) {
+      banner.classList.add("hidden");
+    }
+  }
+
+  function setBanner(form, options) {
+    const banner = form.querySelector("[data-ai-banner]");
+    if (!banner) return;
+    const sourceBadge = banner.querySelector("[data-ai-source-badge]");
+    const notesEl = banner.querySelector("[data-ai-notes]");
+    const urlThumbWrap = banner.querySelector("[data-ai-url-thumb-wrap]");
+    const urlThumbImg = banner.querySelector("[data-ai-url-thumb]");
+
+    banner.classList.remove("hidden", "bg-rose-50", "border-rose-200", "bg-indigo-50/70", "border-indigo-200", "bg-slate-50", "border-slate-200");
+
+    if (options.error) {
+      banner.classList.add("bg-rose-50", "border-rose-200");
+      if (sourceBadge) {
+        sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-800 border border-rose-200";
+        sourceBadge.textContent = "Inspector Notice";
+      }
+      if (notesEl) notesEl.textContent = options.error;
+      if (urlThumbWrap) urlThumbWrap.classList.add("hidden");
+      return;
+    }
+
+    const isGemini = options.source === "gemini";
+    banner.classList.add(isGemini ? "bg-indigo-50/70" : "bg-slate-50", isGemini ? "border-indigo-200" : "border-slate-200");
+    if (sourceBadge) {
+      sourceBadge.className = isGemini
+        ? "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white"
+        : "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-200";
+      sourceBadge.textContent = isGemini ? "Gemini 2.5 Flash" : "Offline Fallback";
+    }
+    if (notesEl) {
+      notesEl.textContent = options.notes || "Pre-filled fields ready — review or tweak before saving.";
+    }
+    if (urlThumbWrap && urlThumbImg) {
+      if (options.imageUrl) {
+        urlThumbImg.src = options.imageUrl;
+        urlThumbWrap.classList.remove("hidden");
+      } else {
+        urlThumbWrap.classList.add("hidden");
+      }
+    }
+  }
+
+  function populateFormFromInspection(form, data) {
+    if (!form || !data) return;
+
+    const titleInput = form.querySelector('input[name="name"], input[name="title"]');
+    if (titleInput && data.title) {
+      titleInput.value = data.title;
+    }
+
+    const brandInput = form.querySelector('input[name="brand"]');
+    if (brandInput) {
+      brandInput.value = data.brand_display || data.brand || "";
+    }
+
+    const categorySelect = form.querySelector('select[name="category"]');
+    if (categorySelect && data.category) {
+      const hasOption = Array.from(categorySelect.options).some(function (opt) {
+        return opt.value === data.category;
+      });
+      if (hasOption) {
+        categorySelect.value = data.category;
+      }
+    }
+
+    const sizeInput = form.querySelector('input[name="size_label"], input[name="size_hint"]');
+    if (sizeInput && data.estimated_size !== undefined && data.estimated_size !== null) {
+      sizeInput.value = data.estimated_size;
+    }
+
+    const fabricInput = form.querySelector('input[name="fabric_summary"], input[name="fabric"]');
+    if (fabricInput) {
+      fabricInput.value = data.fabric_summary || data.fabric_composition || "";
+    }
+
+    const priceInput = form.querySelector('input[name="price"]');
+    if (priceInput && data.price !== null && data.price !== undefined && !Number.isNaN(Number(data.price))) {
+      priceInput.value = Number(data.price).toFixed(2);
+    }
+
+    applyConfidenceBadge(form.querySelector('[data-conf-badge="title"]'), data.title_confidence);
+    applyConfidenceBadge(form.querySelector('[data-conf-badge="brand"]'), data.brand_confidence);
+    applyConfidenceBadge(form.querySelector('[data-conf-badge="category"]'), data.category_confidence);
+    applyConfidenceBadge(form.querySelector('[data-conf-badge="size"]'), data.size_confidence);
+    applyConfidenceBadge(form.querySelector('[data-conf-badge="fabric"]'), data.fabric_confidence);
+
+    const descNote = data.description && (!data.reasoning_notes || !data.reasoning_notes.includes(data.description))
+      ? (data.reasoning_notes ? data.reasoning_notes + " (" + data.description + ")" : data.description)
+      : data.reasoning_notes;
+
+    setBanner(form, {
+      source: data.source,
+      notes: descNote,
+      imageUrl: data.image_url || null,
+    });
+  }
+
+  async function inspectImageFile(form, dropzone, file) {
+    if (!file) return;
+    const statusEl = dropzone.querySelector("[data-dropzone-status]");
+    const inspectBtn = form.querySelector("[data-inspect-photo-btn]");
+    if (statusEl) {
+      statusEl.textContent = "Inspecting garment with AI...";
+      statusEl.classList.remove("hidden");
+    }
+    if (inspectBtn) inspectBtn.disabled = true;
+
+    try {
+      const fd = new FormData();
+      fd.append("file", file, file.name || "garment.png");
+      const resp = await fetch("/api/inspect/image", { method: "POST", body: fd });
+      const payload = await resp.json().catch(function () {
+        return {};
+      });
+      if (!resp.ok) {
+        setBanner(form, { error: payload.detail || "Could not inspect photo." });
+        return;
+      }
+      populateFormFromInspection(form, payload);
+    } catch (_err) {
+      setBanner(form, { error: "Network error while inspecting photo." });
+    } finally {
+      if (statusEl) statusEl.classList.add("hidden");
+      if (inspectBtn) inspectBtn.disabled = false;
+    }
+  }
+
+  async function inspectProductUrl(form, urlInput, btn) {
+    const rawUrl = (urlInput ? urlInput.value : "").trim();
+    if (!rawUrl) {
+      setBanner(form, { error: "Enter a http/https product URL first to auto-fill." });
+      return;
+    }
+    const origText = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Inspecting...";
+    }
+
+    try {
+      const fd = new FormData();
+      fd.append("url", rawUrl);
+      const resp = await fetch("/api/inspect/url", { method: "POST", body: fd });
+      const payload = await resp.json().catch(function () {
+        return {};
+      });
+      if (!resp.ok) {
+        setBanner(form, { error: payload.detail || "Could not inspect product URL." });
+        return;
+      }
+      populateFormFromInspection(form, payload);
+    } catch (_err) {
+      setBanner(form, { error: "Network error while inspecting product URL." });
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    }
+  }
+
+  function showPreview(dropzone, file) {
+    const emptyEl = dropzone.querySelector("[data-dropzone-empty]");
+    const previewWrap = dropzone.querySelector("[data-dropzone-preview]");
+    const imgEl = dropzone.querySelector("[data-dropzone-img]");
+    const nameEl = dropzone.querySelector("[data-dropzone-filename]");
+    if (!previewWrap || !imgEl) return;
+
+    if (dropzone._objectUrl) {
+      URL.revokeObjectURL(dropzone._objectUrl);
+      dropzone._objectUrl = null;
+    }
+    if (!file) {
+      previewWrap.classList.add("hidden");
+      if (emptyEl) emptyEl.classList.remove("hidden");
+      imgEl.removeAttribute("src");
+      if (nameEl) nameEl.textContent = "";
+      return;
+    }
+
+    const objUrl = URL.createObjectURL(file);
+    dropzone._objectUrl = objUrl;
+    imgEl.src = objUrl;
+    if (nameEl) nameEl.textContent = file.name || "Selected garment photo";
+    if (emptyEl) emptyEl.classList.add("hidden");
+    previewWrap.classList.remove("hidden");
+  }
+
+  document.querySelectorAll("[data-dropzone]").forEach(function (dropzone) {
+    const form = dropzone.closest("form");
+    const fileInput = dropzone.querySelector('input[type="file"]');
+    if (!form || !fileInput) return;
+
+    const clearBtn = dropzone.querySelector("[data-dropzone-clear]");
+    const inspectBtn = form.querySelector("[data-inspect-photo-btn]");
+
+    function handleSelectedFile(file) {
+      if (!file || (file.type && !file.type.startsWith("image/"))) {
+        setBanner(form, { error: "Please drop or select an image file (PNG, JPG, WEBP)." });
+        return;
+      }
+      showPreview(dropzone, file);
+      if (inspectBtn) inspectBtn.classList.remove("hidden");
+      inspectImageFile(form, dropzone, file);
+    }
+
+    dropzone.addEventListener("click", function (evt) {
+      if (evt.target === fileInput || evt.target.closest("[data-dropzone-clear], button")) return;
+      fileInput.click();
+    });
+
+    dropzone.addEventListener("keydown", function (evt) {
+      if (evt.key === "Enter" || evt.key === " ") {
+        evt.preventDefault();
+        fileInput.click();
+      }
+    });
+
+    ["dragenter", "dragover"].forEach(function (evName) {
+      dropzone.addEventListener(evName, function (evt) {
+        evt.preventDefault();
+        evt.stopPropagation();
+        dropzone.classList.add("border-indigo-500", "bg-indigo-50/60");
+      });
+    });
+
+    ["dragleave", "dragend"].forEach(function (evName) {
+      dropzone.addEventListener(evName, function (evt) {
+        evt.preventDefault();
+        evt.stopPropagation();
+        dropzone.classList.remove("border-indigo-500", "bg-indigo-50/60");
+      });
+    });
+
+    dropzone.addEventListener("drop", function (evt) {
+      evt.preventDefault();
+      evt.stopPropagation();
+      dropzone.classList.remove("border-indigo-500", "bg-indigo-50/60");
+      const files = evt.dataTransfer && evt.dataTransfer.files;
+      if (!files || !files.length) return;
+      const dropped = files[0];
+      try {
+        const dt = new DataTransfer();
+        dt.items.add(dropped);
+        fileInput.files = dt.files;
+      } catch (_err) {
+        // Fallback if synthetic DataTransfer is unavailable
+      }
+      handleSelectedFile(dropped);
+    });
+
+    fileInput.addEventListener("change", function () {
+      const f = fileInput.files && fileInput.files[0];
+      if (f) handleSelectedFile(f);
+    });
+
+    if (clearBtn) {
+      clearBtn.addEventListener("click", function (evt) {
+        evt.preventDefault();
+        evt.stopPropagation();
+        fileInput.value = "";
+        showPreview(dropzone, null);
+        clearFormInspectionUI(form);
+        if (inspectBtn) inspectBtn.classList.add("hidden");
+      });
+    }
+
+    if (inspectBtn) {
+      inspectBtn.addEventListener("click", function (evt) {
+        evt.preventDefault();
+        const f = fileInput.files && fileInput.files[0];
+        if (!f) {
+          setBanner(form, { error: "Drop or choose a photo first." });
+          return;
+        }
+        inspectImageFile(form, dropzone, f);
+      });
+    }
+  });
+
+  document.querySelectorAll("[data-inspect-url-btn]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const form = btn.closest("form");
+      if (!form) return;
+      const urlInput = form.querySelector("[data-inspect-url-input], input[name='url']");
+      inspectProductUrl(form, urlInput, btn);
+    });
+  });
+
+  document.body.addEventListener("htmx:afterRequest", function (evt) {
+    const form = evt.target;
+    if (!form || form.tagName !== "FORM") return;
+    if (evt.detail && evt.detail.xhr && evt.detail.xhr.status < 400) {
+      clearFormInspectionUI(form);
+      const dz = form.querySelector("[data-dropzone]");
+      if (dz) showPreview(dz, null);
+      const inspectBtn = form.querySelector("[data-inspect-photo-btn]");
+      if (inspectBtn) inspectBtn.classList.add("hidden");
+      if (form.querySelector("[data-dropzone], [data-inspect-url-btn]")) {
+        form.reset();
+      }
+    }
+  });
+})();
+</script>

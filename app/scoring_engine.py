@@ -18,6 +18,7 @@ Implements Milestone 3:
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -198,13 +199,16 @@ _CATEGORY_REF_PRICES: dict[str, float] = {
     "jeans": 65.0,
     "footwear": 95.0,
     "sweatshirt_hoodie": 55.0,
+    "hoodie_sweatshirt": 55.0,
     "track_pants": 50.0,
     "shirt": 55.0,
+    "shirts": 55.0,
     "polo": 45.0,
     "tshirt": 28.0,
     "shorts": 35.0,
     "base_layer": 35.0,
     "tracksuit": 90.0,
+    "accessories": 35.0,
 }
 
 _SOURCE_TIER_BONUS: dict[str, float] = {
@@ -219,6 +223,8 @@ _SOURCE_TIER_BONUS: dict[str, float] = {
 
 _FIT_CATEGORY_FALLBACK: dict[str, str] = {
     "sweatshirt_hoodie": "knitwear_top",
+    "hoodie_sweatshirt": "knitwear_top",
+    "shirts": "shirt",
     "polo": "tshirt",
     "base_layer": "tshirt",
     "tracksuit": "track_pants",
@@ -398,6 +404,8 @@ _GENERATED_BADGE_PREFIXES = (
     "Loved Brand:",
     "Liked Brand:",
     "Disliked Brand:",
+    "Matches Loved Fabric Feel (",
+    "Fabric Feel Caution (",
 )
 
 
@@ -559,7 +567,7 @@ def _compute_style_subscore(
             score -= 10.0
 
     cat = (product.category or "").lower()
-    if cat in {"knitwear_top", "smart_trousers", "outerwear", "polo", "shirt", "chinos"}:
+    if cat in {"knitwear_top", "smart_trousers", "outerwear", "polo", "shirt", "shirts", "chinos"}:
         score += 8.0
     elif cat in {"tshirt", "track_pants", "footwear"}:
         score += 4.0
@@ -589,6 +597,361 @@ def _compute_fabric_subscore(product: Product, blob: str) -> tuple[float, list[s
             score += 6.0
 
     return float(np.clip(score, 0.0, 100.0)), badges
+
+
+# ---------------------------------------------------------------------------
+# Contextual Note-to-Fabric Learning (Stage 2)
+# ---------------------------------------------------------------------------
+_CATEGORY_CONTEXT_MAP: dict[str, tuple[str, str]] = {
+    "hoodie_sweatshirt": ("loungewear", "Loungewear"),
+    "sweatshirt_hoodie": ("loungewear", "Loungewear"),
+    "knitwear_top": ("knitwear", "Knitwear"),
+    "smart_trousers": ("smart_bottoms", "Smart Trousers"),
+    "chinos": ("smart_bottoms", "Smart Trousers"),
+    "track_pants": ("active_bottoms", "Track Pants"),
+    "tracksuit": ("active_bottoms", "Track Pants"),
+    "jeans": ("denim", "Jeans"),
+    "shorts": ("shorts", "Shorts"),
+    "shirts": ("tops_shirts", "Shirts & Tops"),
+    "shirt": ("tops_shirts", "Shirts & Tops"),
+    "tshirt": ("tops_shirts", "Shirts & Tops"),
+    "polo": ("tops_shirts", "Shirts & Tops"),
+    "base_layer": ("tops_shirts", "Shirts & Tops"),
+    "outerwear": ("outerwear", "Outerwear"),
+    "footwear": ("footwear", "Footwear"),
+    "accessories": ("accessories", "Accessories"),
+}
+
+FABRIC_TRAIT_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "soft_plush_fleece": (
+        "brushed cotton-blend fleece",
+        "cotton-blend fleece",
+        "brushback fleece",
+        "brushed fleece",
+        "heavy fleece",
+        "cotton fleece",
+        "brushed back",
+        "brushed-back",
+        "brushed cotton",
+        "french terry",
+        "loopback",
+        "sherpa",
+        "borg",
+        "plush",
+        "velour",
+        "peached",
+        "fleece",
+        "brushed",
+    ),
+    "fine_natural_knit": (
+        "extra-fine merino",
+        "merino wool",
+        "merino",
+        "cashmere",
+        "lambswool",
+        "fine knit",
+        "fine-knit",
+        "combed cotton",
+        "supima",
+        "pima cotton",
+        "modal",
+        "bamboo",
+    ),
+    "breathable_tech_woven": (
+        "moisture-wicking",
+        "moisture wicking",
+        "sweat-wicking",
+        "sweat wicking",
+        "four-way stretch",
+        "4-way stretch",
+        "woven polyester",
+        "technical nylon",
+        "quick-dry",
+        "quick dry",
+        "perforated",
+        "interlock",
+        "airism",
+        "dry-ex",
+        "dry ex",
+        "ponte",
+        "ripstop",
+        "tricot",
+        "mesh",
+        "woven",
+    ),
+    "crisp_natural_woven": (
+        "organic cotton",
+        "pure cotton",
+        "seersucker",
+        "chambray",
+        "poplin",
+        "oxford",
+        "lyocell",
+        "tencel",
+        "pique",
+        "piqué",
+        "linen",
+        "twill",
+    ),
+    "structured_outer_shell": (
+        "quilted nylon",
+        "waxed cotton",
+        "down fill",
+        "waterproof",
+        "windproof",
+        "softshell",
+        "gore-tex",
+        "corduroy",
+        "quilted",
+        "melton",
+        "suede",
+        "leather",
+    ),
+    "heavy_denim_canvas": (
+        "selvedge",
+        "denim",
+        "canvas",
+    ),
+    "synthetic_coarse": (
+        "100% acrylic",
+        "coarse wool",
+        "100% polyester",
+        "acrylic",
+    ),
+}
+
+_POSITIVE_SENSORY_TERMS: tuple[str, ...] = (
+    "feels great",
+    "sweat-free",
+    "sweat free",
+    "zero sweat",
+    "comfortable",
+    "lightweight",
+    "breathable",
+    "luxurious",
+    "stretchy",
+    "luxury",
+    "cooling",
+    "smooth",
+    "supple",
+    "silky",
+    "plush",
+    "comfy",
+    "cozy",
+    "cosy",
+    "airy",
+    "soft",
+)
+
+_NEGATIVE_SENSORY_TERMS: tuple[str, ...] = (
+    "uncomfortable",
+    "unbreathable",
+    "overheating",
+    "traps heat",
+    "cheap feel",
+    "plasticky",
+    "too warm",
+    "too hot",
+    "overheat",
+    "scratchy",
+    "prickly",
+    "clammy",
+    "stuffy",
+    "sweaty",
+    "sweats",
+    "coarse",
+    "clingy",
+    "itchy",
+    "rough",
+    "rigid",
+    "stiff",
+    "sweat",
+)
+
+_ALL_SENSORY_TERMS = tuple(
+    sorted(set(_POSITIVE_SENSORY_TERMS) | set(_NEGATIVE_SENSORY_TERMS), key=len, reverse=True)
+)
+_POS_SENSORY_SET = frozenset(_POSITIVE_SENSORY_TERMS)
+_SENSORY_REGEX = re.compile(
+    r"(?<![a-z0-9])("
+    + "|".join(re.escape(term) for term in _ALL_SENSORY_TERMS)
+    + r")(?![a-z0-9])",
+    re.I,
+)
+_NEGATION_TOKENS = frozenset(
+    {
+        "not",
+        "no",
+        "never",
+        "zero",
+        "neither",
+        "nor",
+        "without",
+        "hardly",
+        "barely",
+        "doesn't",
+        "doesnt",
+        "don't",
+        "dont",
+        "isn't",
+        "isnt",
+        "wasn't",
+        "wasnt",
+    }
+)
+
+_POS_RATING_SCALE: dict[int, float] = {5: 1.4, 4: 1.0, 3: 0.6, 2: 0.2, 1: 0.0}
+_NEG_RATING_SCALE: dict[int, float] = {1: 1.4, 2: 1.2, 3: 1.0, 4: 0.7, 5: 0.4}
+
+
+@dataclass
+class ContextualFabricProfile:
+    """Learned category-context -> fabric-trait affinity scores in [-1.0, +1.0]."""
+
+    affinities: dict[tuple[str, str], float] = field(default_factory=dict)
+    evidence: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+
+
+def _category_context(category: Optional[str]) -> tuple[str, str]:
+    key = (category or "").strip().lower()
+    return _CATEGORY_CONTEXT_MAP.get(key, ("other", "Other"))
+
+
+def _extract_fabric_traits(text: Optional[str]) -> set[str]:
+    low = (text or "").lower()
+    if not low.strip():
+        return set()
+    traits: set[str] = set()
+    for trait, keywords in FABRIC_TRAIT_KEYWORDS.items():
+        if any(kw in low for kw in keywords):
+            traits.add(trait)
+    return traits
+
+
+def parse_sensory_signals(notes: Optional[str]) -> tuple[float, list[str], list[str]]:
+    """Extract positive/negative sensory signals from wardrobe notes with negation handling."""
+    raw = (notes or "").strip()
+    if not raw:
+        return 0.0, [], []
+
+    pos_hits: list[str] = []
+    neg_hits: list[str] = []
+    low = raw.lower()
+
+    for m in _SENSORY_REGEX.finditer(low):
+        term = m.group(1)
+        is_pos = term in _POS_SENSORY_SET
+        clause = re.split(r"[,.;:!?]+", low[: m.start()])[-1]
+        prev_tokens = re.findall(r"[a-z0-9']+", clause)[-3:]
+        negated = any(tok in _NEGATION_TOKENS for tok in prev_tokens)
+        if negated:
+            is_pos = not is_pos
+            label = f"not {term}"
+        else:
+            label = term
+        if is_pos:
+            pos_hits.append(label)
+        else:
+            neg_hits.append(label)
+
+    total = len(pos_hits) + len(neg_hits)
+    if total == 0:
+        return 0.0, [], []
+    polarity = float(np.clip((len(pos_hits) - len(neg_hits)) / float(total), -1.0, 1.0))
+    return round(polarity, 4), pos_hits, neg_hits
+
+
+def learn_contextual_fabric_affinities(
+    wardrobe_items: Sequence[WardrobeItem],
+) -> ContextualFabricProfile:
+    """Learn category-scoped fabric feel preferences from owned items' notes + fabric_summary."""
+    raw_scores: dict[tuple[str, str], float] = {}
+    evidence: dict[tuple[str, str], list[str]] = {}
+
+    for wi in wardrobe_items:
+        note_text = (wi.user_notes if wi.user_notes is not None else wi.notes) or ""
+        polarity, pos_hits, neg_hits = parse_sensory_signals(note_text)
+        if abs(polarity) < 1e-6:
+            continue
+
+        fabric_source = " ".join(
+            part for part in (wi.fabric_summary or "", wi.name or "", note_text) if part
+        )
+        traits = _extract_fabric_traits(fabric_source)
+        if not traits:
+            continue
+
+        rating = max(1, min(5, int(wi.rating if wi.rating is not None else 4)))
+        if polarity > 0:
+            scale = _POS_RATING_SCALE.get(rating, 1.0)
+        else:
+            scale = _NEG_RATING_SCALE.get(rating, 1.0)
+        if scale <= 0.0:
+            continue
+
+        ctx_key, _ = _category_context(wi.category)
+        delta = polarity * scale
+        cue_summary = f"{wi.name} ({', '.join(pos_hits if polarity > 0 else neg_hits)})"
+        for trait in traits:
+            pair = (ctx_key, trait)
+            raw_scores[pair] = raw_scores.get(pair, 0.0) + delta
+            evidence.setdefault(pair, []).append(cue_summary)
+
+    affinities = {
+        pair: round(math.tanh(val), 4)
+        for pair, val in raw_scores.items()
+        if abs(val) > 1e-6
+    }
+    return ContextualFabricProfile(affinities=affinities, evidence=evidence)
+
+
+def load_contextual_fabric_affinities(session: Optional[Session]) -> ContextualFabricProfile:
+    """Load and compute contextual fabric affinities from ``WardrobeItem`` rows in ``session``."""
+    if session is None:
+        return ContextualFabricProfile()
+    items = session.scalars(select(WardrobeItem)).all()
+    return learn_contextual_fabric_affinities(items)
+
+
+def _compute_contextual_fabric_adjustment(
+    product: Product,
+    fabric_affinities: Optional[ContextualFabricProfile],
+) -> tuple[float, list[str]]:
+    if fabric_affinities is None or not fabric_affinities.affinities:
+        return 0.0, []
+
+    ctx_key, ctx_label = _category_context(product.category)
+    if ctx_key == "other":
+        return 0.0, []
+
+    fabric_text = " ".join(
+        part for part in (product.fabric or "", product.title or "", product.description or "") if part
+    )
+    prod_traits = _extract_fabric_traits(fabric_text)
+    if not prod_traits:
+        return 0.0, []
+
+    pos_vals: list[tuple[str, float]] = []
+    neg_vals: list[tuple[str, float]] = []
+    for trait in prod_traits:
+        val = fabric_affinities.affinities.get((ctx_key, trait), 0.0)
+        if val >= 0.30:
+            pos_vals.append((trait, val))
+        elif val <= -0.30:
+            neg_vals.append((trait, val))
+
+    if pos_vals and (not neg_vals or max(v for _, v in pos_vals) >= max(abs(v) for _, v in neg_vals)):
+        strongest = max(v for _, v in pos_vals)
+        lounge_offset = 4.5 if (ctx_key == "loungewear" and any(t == "soft_plush_fleece" for t, _ in pos_vals)) else 0.0
+        delta = round(min(16.0, 12.0 * strongest + lounge_offset), 1)
+        return delta, [f"Matches Loved Fabric Feel ({ctx_label})"]
+
+    if neg_vals:
+        strongest_neg = min(v for _, v in neg_vals)
+        delta = round(max(-12.0, 10.0 * strongest_neg), 1)
+        return delta, [f"Fabric Feel Caution ({ctx_label})"]
+
+    return 0.0, []
 
 
 def _compute_fit_subscore(
@@ -733,6 +1096,7 @@ def score_product(
     taste_centroid: Optional[np.ndarray] = None,
     low_90d: Optional[float] = None,
     weights: Optional[LearnedWeights] = None,
+    fabric_affinities: Optional[ContextualFabricProfile] = None,
     persist: bool = True,
 ) -> ScoredProduct:
     """Compute Goodness (G), Deal (D), effective price, bucket & soft badges for one product."""
@@ -751,6 +1115,9 @@ def score_product(
 
     if taste_centroid is None and weights is not None:
         taste_centroid = bytes_to_embedding(weights.taste_embedding)
+
+    if fabric_affinities is None and session is not None:
+        fabric_affinities = load_contextual_fabric_affinities(session)
 
     sticker = float(product.current_price or 0.0)
     pb = calculate_effective_price(
@@ -775,6 +1142,9 @@ def score_product(
     fabric_sub, fabric_badges = _compute_fabric_subscore(product, blob)
     fit_sub, fit_badges = _compute_fit_subscore(product, blob, fp)
     affinity_delta, affinity_badges = _compute_brand_affinity(product, prof)
+    fabric_affinity_delta, fabric_affinity_badges = _compute_contextual_fabric_adjustment(
+        product, fabric_affinities
+    )
 
     goodness = round(
         float(
@@ -783,7 +1153,8 @@ def score_product(
                 + 0.25 * style_sub
                 + 0.20 * fabric_sub
                 + 0.20 * fit_sub
-                + affinity_delta,
+                + affinity_delta
+                + fabric_affinity_delta,
                 0.0,
                 100.0,
             )
@@ -810,7 +1181,7 @@ def score_product(
 
     # Assemble non-destructive soft context badges
     badges: list[str] = []
-    for b in [*affinity_badges, *fabric_badges, *fit_badges]:
+    for b in [*affinity_badges, *fabric_affinity_badges, *fabric_badges, *fit_badges]:
         if b not in badges:
             badges.append(b)
     if pb.student_code_applied:
@@ -854,6 +1225,7 @@ def score_product(
             "fabric": round(fabric_sub, 1),
             "fit": round(fit_sub, 1),
             "brand_affinity": round(affinity_delta, 1),
+            "fabric_affinity": round(fabric_affinity_delta, 1),
             "rrp_discount": round(rrp_sub, 1),
             "historical_low": round(low_sub, 1),
             "student_promo": round(promo_sub, 1),
@@ -889,6 +1261,7 @@ def score_all_products(
     weights = session.execute(
         select(LearnedWeights).where(LearnedWeights.name == "default")
     ).scalar_one_or_none()
+    fabric_affinities = load_contextual_fabric_affinities(session)
 
     scored = [
         score_product(
@@ -901,6 +1274,7 @@ def score_all_products(
             taste_centroid=taste_centroid,
             low_90d=lows.get(p.id),
             weights=weights,
+            fabric_affinities=fabric_affinities,
             persist=True,
         )
         for p in products
@@ -1150,6 +1524,7 @@ def record_feedback(
                     name=product.title,
                     brand=product.brand,
                     category=product.category or "other",
+                    fabric_summary=product.fabric,
                     is_benchmark=False,
                     embedding=product.embedding,
                     product_id=product.id,

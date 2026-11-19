@@ -633,7 +633,9 @@ def deduce_fit_profile(profile: ProfileConfig) -> FitProfile:
 
 _SINGLE_CATEGORY_FALLBACK: dict[str, str] = {
     "polo": "tshirt",
+    "shirts": "shirt",
     "sweatshirt_hoodie": "knitwear_top",
+    "hoodie_sweatshirt": "knitwear_top",
     "base_layer": "tshirt",
     "tracksuit": "track_pants",
 }

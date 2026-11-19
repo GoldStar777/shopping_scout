@@ -62,6 +62,14 @@
             </span>
           </div>
           {% endif %}
+          {% if card.subscores.fabric_affinity is defined and card.subscores.fabric_affinity != 0 %}
+          <div class="flex justify-between border-t border-slate-700 pt-1">
+            <span>Fabric Feel Affinity</span>
+            <span class="tabular-nums {% if card.subscores.fabric_affinity > 0 %}text-emerald-300{% else %}text-amber-300{% endif %}">
+              {{ "%+.1f"|format(card.subscores.fabric_affinity) }}
+            </span>
+          </div>
+          {% endif %}
         </div>
       </div>
 
@@ -145,7 +153,7 @@
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200">{{ badge }}</span>
           {% elif 'Loved' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">{{ badge }}</span>
-          {% elif 'Warm' in badge or 'Check Thigh' in badge %}
+          {% elif 'Warm' in badge or 'Check Thigh' in badge or 'Caution' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">{{ badge }}</span>
           {% elif 'Liked' in badge or 'Breathable' in badge or 'Thigh-Friendly' in badge or '90-Day Low' in badge or 'Student' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">{{ badge }}</span>

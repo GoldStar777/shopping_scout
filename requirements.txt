@@ -22,7 +22,7 @@ open_clip_torch>=2.24
 pillow>=10.0
 numpy>=1.26
 scikit-learn>=1.4
-# google-genai>=0.3        # optional; regex fallback when no API key
+google-genai>=1.0        # optional; regex fallback when no API key
 
 # Milestone 4 — web app
 fastapi>=0.110

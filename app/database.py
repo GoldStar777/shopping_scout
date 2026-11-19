@@ -79,6 +79,7 @@ class WardrobeItem(Base):
     notes: Mapped[Optional[str]] = mapped_column(Text)
     rating: Mapped[int] = mapped_column(Integer, default=4, nullable=False)
     user_notes: Mapped[Optional[str]] = mapped_column(Text)
+    fabric_summary: Mapped[Optional[str]] = mapped_column(Text)
     product_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("products.id", ondelete="SET NULL")
     )
@@ -223,6 +224,11 @@ def _ensure_wardrobe_columns(engine: Engine) -> None:
         statements.append(
             "ALTER TABLE wardrobe_items "
             "ADD COLUMN user_notes TEXT"
+        )
+    if "fabric_summary" not in cols:
+        statements.append(
+            "ALTER TABLE wardrobe_items "
+            "ADD COLUMN fabric_summary TEXT"
         )
     if statements:
         with engine.begin() as conn:
