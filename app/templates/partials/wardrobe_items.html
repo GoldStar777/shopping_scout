@@ -12,9 +12,9 @@
 
   <div class="flex items-center justify-between">
     <div>
-      <h2 class="text-base font-semibold text-slate-900">Owned &amp; Benchmark Garments</h2>
+      <h2 class="text-base font-semibold text-slate-900">My Wardrobe</h2>
       <p class="text-xs text-slate-500">
-        {{ benchmark_count }} benchmark anchors · {{ owned_count }} owned items · {{ visual_anchor_count }} visual anchors active in local SQLite
+        {{ wardrobe_count }} owned item{{ '' if wardrobe_count == 1 else 's' }} · {{ visual_active_count }} active in visual taste learning
       </p>
     </div>
   </div>
@@ -32,20 +32,15 @@
             <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25H12" />
           </svg>
           <span class="px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-200/80 text-slate-700 border border-slate-300">
-            Fit Benchmark Only (No Photo)
+            No Photo · Fit Reference Only
           </span>
         </div>
         {% endif %}
         <div class="absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
-          {% if wi.is_benchmark %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-900 text-white">Benchmark Anchor</span>
-          {% else %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white">Owned Item</span>
-          {% endif %}
           {% if entry.use_as_visual_anchor and entry.has_embedding %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Visual Anchor · Embedded</span>
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Taste Learning · Embedded</span>
           {% elif entry.use_as_visual_anchor %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Visual Anchor</span>
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Taste Learning</span>
           {% elif entry.has_photo %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">Excluded from Taste (1★)</span>
           {% endif %}
@@ -166,6 +161,39 @@
               </div>
             </div>
 
+            <div class="space-y-1.5">
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <button
+                  type="button"
+                  data-edit-enrich-btn
+                  data-item-id="{{ wi.id }}"
+                  class="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[10px] font-medium cursor-pointer transition"
+                >
+                  🔎 Re-enrich from Brand/Title
+                </button>
+                <span data-edit-enrich-status class="text-[10px] text-slate-500"></span>
+              </div>
+              <div data-edit-fabric-wrap class="{% if not wi.fabric_summary %}hidden {% endif %}rounded-lg bg-white border border-slate-200 p-2 text-[10px] space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-semibold text-slate-600">AI Fabric:</span>
+                  <span data-edit-fabric-text class="text-slate-700">{{ wi.fabric_summary or '' }}</span>
+                  <span data-edit-fabric-conf class="hidden"></span>
+                  <button
+                    type="button"
+                    data-copy-fabric-btn
+                    data-fabric-source="edit"
+                    class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[10px] font-medium cursor-pointer transition"
+                  >
+                    + Copy to Notes
+                  </button>
+                </div>
+                <div data-edit-matched-url-wrap class="hidden flex items-center gap-1 text-[10px] text-indigo-700">
+                  <span class="font-semibold shrink-0">Verified listing:</span>
+                  <a data-edit-matched-url-link href="#" target="_blank" rel="noopener noreferrer" class="underline truncate"></a>
+                </div>
+              </div>
+            </div>
+
             <div class="grid grid-cols-2 gap-2">
               <div>
                 <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Category</label>
@@ -250,11 +278,11 @@
       <div class="px-4 py-2.5 bg-slate-50/80 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
         <span class="text-[10px] text-slate-500">
           {% if entry.use_as_visual_anchor %}
-          Visual anchor active ({{ current_rating }}★)
+          Active in taste learning ({{ current_rating }}★)
           {% elif entry.has_photo %}
           Excluded from visual taste (1★)
           {% else %}
-          Text-only fit benchmark
+          No photo · fit reference only
           {% endif %}
         </span>
 

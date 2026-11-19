@@ -7,6 +7,7 @@ Exits non-zero on any failure.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -41,13 +42,22 @@ from app.ai_inspector import (  # noqa: E402
     NO_API_KEY_MESSAGE,
     _prepare_image_for_gemini,
     discover_best_flash_model,
+    enrich_garment_from_details,
     inspect_garment_image,
     inspect_garment_url,
     is_screenshot_filename,
     reset_gemini_model_cache,
 )
 from app.config_loader import CONFIG_DIR, ProfileConfig, load_all_configs  # noqa: E402
-from app.database import DEFAULT_DB_PATH, LearnedWeights, Product, WardrobeItem, init_db  # noqa: E402
+from app.database import (  # noqa: E402
+    DEFAULT_DB_PATH,
+    FeedbackAction,
+    LearnedWeights,
+    Product,
+    UserFeedback,
+    WardrobeItem,
+    init_db,
+)
 from app.fit_engine import (  # noqa: E402
     FIT_RATING_SCALE,
     FIT_RATING_TO_FEEDBACK,
@@ -61,6 +71,7 @@ from app.fit_engine import (  # noqa: E402
 )
 from app.main import app  # noqa: E402
 from app.scoring_engine import (  # noqa: E402
+    _compute_anchor_centroid,
     learn_contextual_fabric_affinities,
     learn_styling_usage_preferences,
     parse_styling_usage_cues,
@@ -70,9 +81,12 @@ from app.scoring_engine import (  # noqa: E402
 from app.vision_engine import (  # noqa: E402
     DEFAULT_ANCHOR_DIR,
     DEFAULT_CACHE_PATH,
+    WISHLIST_TASTE_WEIGHT,
     bytes_to_embedding,
     cosine_similarity,
+    get_positive_taste_centroid,
     get_vision_engine,
+    l2_normalize,
 )
 
 CHECKS: list[tuple[str, object]] = []
@@ -471,7 +485,9 @@ def _():
             reset_gemini_model_cache(clear_disk=True)
 
             real_genai.Client = _SpyClient  # type: ignore[misc]
-            res_spy = inspect_garment_image(img_bytes, "reiss_merino.png", api_key="spy-key")
+            res_spy = inspect_garment_image(
+                img_bytes, "reiss_merino.png", api_key="spy-key", auto_enrich=False
+            )
             assert res_spy.source == "gemini"
             assert res_spy.model_used == "gemini-3.8-flash"
             assert len(captured_clients) == 1
@@ -485,6 +501,7 @@ def _():
                 "reiss_merino.png",
                 api_key="spy-key",
                 client=healing_client,
+                auto_enrich=False,
             )
             assert res_heal.source == "gemini"
             assert res_heal.model_used == "gemini-3.9-flash"
@@ -856,6 +873,7 @@ def _():
                 "Screenshot 2026-11-19 at 01.00.00.png",
                 api_key="spy-key",
                 client=spy_payload_client,
+                auto_enrich=False,
             )
             assert res_comp.source == "gemini"
             assert res_comp.model_used == "gemini-3.8-flash"
@@ -924,6 +942,7 @@ def _():
                 "reiss_merino.png",
                 api_key="spy-key",
                 client=client_503,
+                auto_enrich=False,
             )
             assert res_503.source == "gemini"
             assert res_503.model_used == "gemini-3.5-flash-lite"
@@ -941,6 +960,7 @@ def _():
                 "reiss_merino.png",
                 api_key="spy-key",
                 client=client_timeout,
+                auto_enrich=False,
             )
             assert res_to.source == "gemini"
             assert res_to.model_used == "gemini-3.5-flash-lite"
@@ -960,6 +980,7 @@ def _():
                 "reiss_merino.png",
                 api_key="spy-key",
                 client=client_429,
+                auto_enrich=False,
             )
             assert res_429.source == "gemini"
             assert res_429.model_used == "gemini-3.5-flash-lite"
@@ -993,6 +1014,7 @@ def _():
                 "reiss_merino.png",
                 api_key="spy-key",
                 client=client_lite_404,
+                auto_enrich=False,
             )
             assert res_disc_lite.source == "gemini"
             assert res_disc_lite.model_used == "gemini-3.6-flash-lite"
@@ -1033,6 +1055,592 @@ def _():
             os.environ.pop("GEMINI_MODEL", None)
 
     return "<=1024px JPEG compression, full-res storage & 503/429/ReadTimeout Flash-Lite retry OK"
+
+
+# ------------------------------------------------------------------ Check 6
+@check("Unified Wardrobe items (no Benchmark/Owned split) & joint Wardrobe + Wishlist taste centroid")
+def _():
+    assert WISHLIST_TASTE_WEIGHT == 0.85
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        db_path = td_path / "joint_taste.db"
+        cache_path = td_path / "cache.sqlite"
+        anchor_dir = td_path / "anchor_images"
+        anchor_dir.mkdir(parents=True, exist_ok=True)
+        config_dir = td_path / "config"
+        shutil.copytree(CONFIG_DIR, config_dir)
+
+        eng = init_db(db_path)
+        vis = get_vision_engine()
+        vis._ensure_loaded()
+
+        p_navy = anchor_dir / "anchor_01_crew_clothing_striped_half_zip.png"
+        p_olive = anchor_dir / "user_olive_chino.png"
+        p_red = anchor_dir / "user_red_excluded.png"
+        p_navy.write_bytes(_png_bytes((24, 38, 72), (240, 240, 240)))
+        p_olive.write_bytes(_png_bytes((72, 92, 58), (220, 210, 140)))
+        p_red.write_bytes(_png_bytes((175, 42, 46), (255, 225, 180)))
+
+        wish_img_path = td_path / "wish_camel_coat.png"
+        wish_img_path.write_bytes(_png_bytes((196, 178, 148), (60, 45, 30)))
+
+        with Session(eng) as s:
+            v_navy = l2_normalize(vis.encode_pil_image(Image.open(p_navy).convert("RGB")))
+            v_olive = l2_normalize(vis.encode_pil_image(Image.open(p_olive).convert("RGB")))
+            v_red = l2_normalize(vis.encode_pil_image(Image.open(p_red).convert("RGB")))
+            v_wish = l2_normalize(vis.encode_pil_image(Image.open(wish_img_path).convert("RGB")))
+
+            s.add(
+                WardrobeItem(
+                    name="Crew Clothing Striped Half-Zip",
+                    brand="Crew Clothing",
+                    category="knitwear_top",
+                    size_label="M",
+                    is_benchmark=True,
+                    rating=5,
+                    image_path=str(p_navy),
+                    embedding=v_navy.tobytes(),
+                )
+            )
+            s.add(
+                WardrobeItem(
+                    name="Olive Pleated Chinos",
+                    brand="COS",
+                    category="smart_trousers",
+                    size_label="32x30",
+                    is_benchmark=False,
+                    rating=3,
+                    image_path=str(p_olive),
+                    embedding=v_olive.tobytes(),
+                )
+            )
+            s.add(
+                WardrobeItem(
+                    name="Bright Red Excluded Jacket",
+                    brand="Zara",
+                    category="outerwear",
+                    size_label="M",
+                    is_benchmark=False,
+                    rating=1,
+                    image_path=str(p_red),
+                    embedding=v_red.tobytes(),
+                )
+            )
+            wish_prod = Product(
+                url="https://example.com/camel-overcoat",
+                source_name="Reiss",
+                brand="Reiss",
+                title="Camel Wool Overcoat",
+                category="outerwear",
+                current_price=195.0,
+                rrp=325.0,
+                embedding=v_wish.tobytes(),
+                in_stock=True,
+            )
+            s.add(wish_prod)
+            s.flush()
+            wish_id = wish_prod.id
+            # Add duplicate SAVE rows to verify product-level deduplication
+            s.add(UserFeedback(product_id=wish_id, action=FeedbackAction.SAVE))
+            s.add(UserFeedback(product_id=wish_id, action=FeedbackAction.SAVE, reason="target_price:160.00"))
+            s.commit()
+
+            joint_centroid = get_positive_taste_centroid(
+                s,
+                recompute=True,
+                anchor_dir=anchor_dir,
+                cache_path=cache_path,
+                profile=load_all_configs(config_dir).profile,
+                engine=vis,
+            )
+            anchor_joint = _compute_anchor_centroid(
+                s,
+                anchor_dir=anchor_dir,
+                cache_path=cache_path,
+                profile=load_all_configs(config_dir).profile,
+                vision_engine=vis,
+            )
+            expected_joint = l2_normalize(1.5 * v_navy + 0.5 * v_olive + 0.85 * v_wish)
+            expected_wardrobe_only = l2_normalize(1.5 * v_navy + 0.5 * v_olive)
+            assert cosine_similarity(joint_centroid, expected_joint) > 0.9999
+            assert anchor_joint is not None and cosine_similarity(anchor_joint, expected_joint) > 0.9999
+            assert cosine_similarity(joint_centroid, expected_wardrobe_only) < 0.9999
+
+        eng.dispose()
+
+        # Verify Wardrobe UI uniformity & Wishlist removal recomputing taste centroid
+        with _ScopedAppWorkspace(
+            {
+                "db_path": db_path,
+                "cache_path": cache_path,
+                "anchor_dir": anchor_dir,
+                "wishlist_dir": td_path / "wishlist_images",
+                "config_dir": config_dir,
+            }
+        ):
+            with TestClient(app) as client:
+                w_resp = client.get("/wardrobe")
+                assert w_resp.status_code == 200
+                assert "Benchmark Anchor" not in w_resp.text
+                assert "Owned Item<" not in w_resp.text
+                assert "owned items" in w_resp.text or "owned item" in w_resp.text
+                assert "Excluded from Taste (1★)" in w_resp.text
+
+                rm_resp = client.post(f"/api/wishlist/{wish_id}/remove")
+                assert rm_resp.status_code == 200
+                with Session(app.state.engine) as s:
+                    lw = s.execute(
+                        select(LearnedWeights).where(LearnedWeights.name == "default")
+                    ).scalar_one()
+                    after_rm = bytes_to_embedding(lw.taste_embedding)
+                    assert after_rm is not None
+                    assert cosine_similarity(after_rm, expected_wardrobe_only) > 0.9999
+
+    return "Unified Wardrobe badges & joint Wardrobe (1-5★) + Wishlist (0.85×) centroid OK"
+
+
+# ------------------------------------------------------------------ Check 7
+@check("Grounded online product lookup, fallback cascade, auto-enrich & POST /api/inspect/enrich")
+def _():
+    import google.genai as real_genai
+    from google.genai.errors import ClientError
+
+    cfg = load_all_configs()
+    img_bytes = _png_bytes((24, 38, 72), (225, 225, 225))
+    orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    prev_model_env = os.environ.pop("GEMINI_MODEL", None)
+    prev_key = os.environ.pop("GEMINI_API_KEY", None)
+
+    class _GroundedSpyClient:
+        init_count = 0
+
+        def __init__(self, *, api_key=None, http_options=None, **kwargs):
+            del api_key, http_options, kwargs
+            type(self).init_count += 1
+            self.calls: list[dict] = []
+            self.models = SimpleNamespace(generate_content=self._generate_content)
+
+        def _generate_content(self, *, model, contents, config):
+            self.calls.append({"model": model, "contents": contents, "config": config})
+            tools = getattr(config, "tools", None)
+            if tools:
+                return SimpleNamespace(
+                    text=json.dumps(
+                        {
+                            "title": "Hollister Heavyweight Fleece Hoodie",
+                            "brand": "Hollister",
+                            "sub_range": None,
+                            "category": "hoodie_sweatshirt",
+                            "fabric_composition": "70% Cotton, 30% Recycled Polyester",
+                            "fabric_summary": "70% Cotton / 30% Recycled Polyester heavyweight fleece",
+                            "description": "Soft brushed fleece pullover hoodie with double-lined hood.",
+                            "matched_url": "https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie",
+                            "title_confidence": 93,
+                            "brand_confidence": 96,
+                            "category_confidence": 95,
+                            "fabric_confidence": 94,
+                            "reasoning_notes": "Verified from Hollister product specification.",
+                        }
+                    ),
+                    candidates=[
+                        SimpleNamespace(
+                            grounding_metadata=SimpleNamespace(
+                                grounding_chunks=[
+                                    SimpleNamespace(
+                                        web=SimpleNamespace(
+                                            uri="https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie"
+                                        )
+                                    )
+                                ]
+                            )
+                        )
+                    ],
+                )
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "title": "Hollister Hoodie",
+                        "brand": "Hollister",
+                        "sub_range": None,
+                        "category": "hoodie_sweatshirt",
+                        "estimated_size": "M",
+                        "fabric_composition": "Cotton blend fleece",
+                        "description": "Dark navy pullover hoodie.",
+                        "title_confidence": 82,
+                        "brand_confidence": 85,
+                        "category_confidence": 90,
+                        "size_confidence": 88,
+                        "fabric_confidence": 65,
+                        "reasoning_notes": "Chest emblem visible.",
+                    }
+                )
+            )
+
+        def close(self):
+            return None
+
+    class _ToolsConflictSpyClient:
+        def __init__(self):
+            self.calls: list[dict] = []
+            self.models = SimpleNamespace(generate_content=self._generate_content)
+
+        def _generate_content(self, *, model, contents, config):
+            del model, contents
+            tools = getattr(config, "tools", None)
+            mime = getattr(config, "response_mime_type", None)
+            self.calls.append({"tools": tools, "mime": mime})
+            if tools and mime == "application/json":
+                raise ClientError(
+                    400,
+                    {
+                        "error": {
+                            "code": 400,
+                            "status": "INVALID_ARGUMENT",
+                            "message": "Tool use with a response mime type: 'application/json' is unsupported",
+                        }
+                    },
+                )
+            return SimpleNamespace(
+                text='Here is the verified product:\n```json\n'
+                '{"title":"Merino Half-Zip","brand":"Crew Clothing","sub_range":null,'
+                '"category":"knitwear_top","fabric_composition":"100% Extra-Fine Merino Wool",'
+                '"fabric_summary":"100% Extra-Fine Merino Wool fine knit",'
+                '"description":"Soft fine-gauge merino wool jumper.",'
+                '"title_confidence":90,"brand_confidence":95,"category_confidence":94,'
+                '"fabric_confidence":92,"reasoning_notes":"Matched official listing."}\n```',
+                candidates=[
+                    SimpleNamespace(
+                        grounding_metadata=SimpleNamespace(
+                            grounding_chunks=[
+                                SimpleNamespace(
+                                    web=SimpleNamespace(
+                                        uri="https://www.crewclothing.co.uk/p/merino-half-zip"
+                                    )
+                                )
+                            ]
+                        )
+                    )
+                ],
+            )
+
+    class _NoGroundingSpyClient:
+        def __init__(self):
+            self.calls: list[dict] = []
+            self.models = SimpleNamespace(generate_content=self._generate_content)
+
+        def _generate_content(self, *, model, contents, config):
+            del model, contents
+            tools = getattr(config, "tools", None)
+            self.calls.append({"tools": tools})
+            if tools:
+                raise ClientError(
+                    400,
+                    {
+                        "error": {
+                            "code": 400,
+                            "status": "INVALID_ARGUMENT",
+                            "message": "Google Search grounding is not supported on this model",
+                        }
+                    },
+                )
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "title": "Merino Quarter-Zip",
+                        "brand": "Reiss",
+                        "sub_range": None,
+                        "category": "knitwear_top",
+                        "fabric_composition": "100% Merino Wool",
+                        "fabric_summary": "100% Merino Wool fine knit",
+                        "description": "Breathable fine merino knit.",
+                        "matched_url": None,
+                        "title_confidence": 85,
+                        "brand_confidence": 90,
+                        "category_confidence": 90,
+                        "fabric_confidence": 78,
+                        "reasoning_notes": "Standard structured generation used.",
+                    }
+                )
+            )
+
+    class _LowConfImageClient:
+        def __init__(self):
+            self.calls: list[dict] = []
+            self.models = SimpleNamespace(generate_content=self._generate_content)
+
+        def _generate_content(self, *, model, contents, config):
+            del model, contents
+            self.calls.append({"tools": getattr(config, "tools", None)})
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "title": "Uploaded Garment",
+                        "brand": "",
+                        "sub_range": None,
+                        "category": "shirts",
+                        "estimated_size": "",
+                        "fabric_composition": "Cotton",
+                        "description": "Plain shirt.",
+                        "title_confidence": 40,
+                        "brand_confidence": 20,
+                        "category_confidence": 75,
+                        "size_confidence": 0,
+                        "fabric_confidence": 50,
+                        "reasoning_notes": "No visible logo.",
+                    }
+                )
+            )
+
+    orig_client_cls = real_genai.Client
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ai_inspector.GEMINI_MODEL_CACHE_PATH = td_path / ".gemini_model_cache.json"
+            reset_gemini_model_cache(clear_disk=True)
+
+            # 1) Direct enrich_garment_from_details uses tools=[{"google_search": {}}] and returns grounded fields
+            direct_client = _GroundedSpyClient()
+            res_direct = enrich_garment_from_details(
+                "Hollister",
+                "Heavyweight Fleece Hoodie",
+                category="hoodie_sweatshirt",
+                image_bytes=img_bytes,
+                api_key="fake-key",
+                client=direct_client,
+            )
+            assert res_direct.source == "gemini"
+            assert res_direct.grounded is True
+            assert res_direct.brand == "Hollister"
+            assert res_direct.fabric_composition == "70% Cotton, 30% Recycled Polyester"
+            assert res_direct.fabric_confidence == 94
+            assert res_direct.matched_url == "https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie"
+            tools_sent = getattr(direct_client.calls[0]["config"], "tools", None)
+            assert tools_sent and hasattr(tools_sent[0], "google_search")
+
+            # Strict privacy check on enrich prompt
+            prompt_str = " ".join(
+                p for p in direct_client.calls[0]["contents"] if isinstance(p, str)
+            ).lower()
+            for term in (
+                str(int(cfg.profile.user.height_cm)),
+                str(int(cfg.profile.user.weight_kg)),
+                "height_cm",
+                "weight_kg",
+                "waist_inches",
+                "benchmark_garments",
+            ):
+                assert term.lower() not in prompt_str
+
+            # 2) Tools+JSON conflict falls back to grounded plain-text + extracts grounding_chunks URL
+            conflict_client = _ToolsConflictSpyClient()
+            res_conflict = enrich_garment_from_details(
+                "Crew Clothing",
+                "Merino Half-Zip",
+                api_key="fake-key",
+                client=conflict_client,
+            )
+            assert res_conflict.grounded is True
+            assert res_conflict.matched_url == "https://www.crewclothing.co.uk/p/merino-half-zip"
+            assert "100% Extra-Fine Merino Wool" in res_conflict.fabric_composition
+            assert len(conflict_client.calls) == 2
+
+            # 3) Unsupported grounding falls back cleanly to standard structured generation
+            noground_client = _NoGroundingSpyClient()
+            res_noground = enrich_garment_from_details(
+                "Reiss",
+                "Merino Quarter-Zip",
+                api_key="fake-key",
+                client=noground_client,
+            )
+            assert res_noground.source == "gemini"
+            assert res_noground.grounded is False
+            assert res_noground.fabric_composition == "100% Merino Wool"
+            assert len(noground_client.calls) == 2
+            assert noground_client.calls[0]["tools"] is not None
+            assert noground_client.calls[1]["tools"] is None
+
+            # 4) inspect_garment_image automatically triggers grounded lookup when brand+title >= 55% with 1 client
+            _GroundedSpyClient.init_count = 0
+            real_genai.Client = _GroundedSpyClient  # type: ignore[misc]
+            res_auto = inspect_garment_image(img_bytes, "hollister_hoodie.png", api_key="fake-key")
+            assert _GroundedSpyClient.init_count == 1
+            assert res_auto.source == "gemini"
+            assert res_auto.grounded is True
+            assert res_auto.estimated_size == "M"
+            assert res_auto.size_confidence == 88
+            assert res_auto.fabric_composition == "70% Cotton, 30% Recycled Polyester"
+            assert res_auto.fabric_confidence == 94
+            assert res_auto.matched_url == "https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie"
+            real_genai.Client = orig_client_cls  # type: ignore[misc]
+
+            # 5) Low-confidence / generic image skips grounded lookup (only 1 call)
+            low_client = _LowConfImageClient()
+            res_low = inspect_garment_image(
+                img_bytes, "photo.png", api_key="fake-key", client=low_client
+            )
+            assert len(low_client.calls) == 1
+            assert res_low.grounded is False
+
+            # 6) POST /api/inspect/enrich endpoint (form, JSON, item_id photo attachment, 400 blank)
+            paths = _copy_workspace_to_temp(td_path / "ws")
+            os.environ["GEMINI_API_KEY"] = "fake-key"
+            real_genai.Client = _GroundedSpyClient  # type: ignore[misc]
+            with _ScopedAppWorkspace(paths):
+                with TestClient(app) as client:
+                    r_form = client.post(
+                        "/api/inspect/enrich",
+                        data={
+                            "brand": "Hollister",
+                            "title": "Heavyweight Fleece Hoodie",
+                            "category": "hoodie_sweatshirt",
+                        },
+                    )
+                    assert r_form.status_code == 200, r_form.text
+                    j_form = r_form.json()
+                    assert j_form["grounded"] is True
+                    assert j_form["brand"] == "Hollister"
+                    assert "70% Cotton" in j_form["fabric_composition"]
+                    assert j_form["matched_url"] == "https://www.hollisterco.com/shop/uk/p/heavyweight-fleece-hoodie"
+
+                    # Attach existing wardrobe item photo via item_id
+                    with Session(app.state.engine) as s:
+                        wi_with_photo = s.execute(
+                            select(WardrobeItem).where(WardrobeItem.image_path.is_not(None))
+                        ).scalars().first()
+                        assert wi_with_photo is not None
+                        wi_photo_id = wi_with_photo.id
+
+                    r_item = client.post(
+                        "/api/inspect/enrich",
+                        json={
+                            "brand": "Hollister",
+                            "title": "Heavyweight Fleece Hoodie",
+                            "item_id": wi_photo_id,
+                        },
+                    )
+                    assert r_item.status_code == 200, r_item.text
+                    assert r_item.json()["grounded"] is True
+
+                    r_blank = client.post(
+                        "/api/inspect/enrich",
+                        data={"brand": "  ", "title": ""},
+                    )
+                    assert r_blank.status_code == 400
+    finally:
+        reset_gemini_model_cache(clear_disk=True)
+        ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        real_genai.Client = orig_client_cls  # type: ignore[misc]
+        if prev_model_env is not None:
+            os.environ["GEMINI_MODEL"] = prev_model_env
+        else:
+            os.environ.pop("GEMINI_MODEL", None)
+        if prev_key is not None:
+            os.environ["GEMINI_API_KEY"] = prev_key
+        else:
+            os.environ.pop("GEMINI_API_KEY", None)
+
+    return "Google Search grounding, fallback cascade, auto-enrich & /api/inspect/enrich OK"
+
+
+# ------------------------------------------------------------------ Check 8
+@check("Copy-to-Notes, Re-enrich buttons, single Clear All & blank Category/Fit/Unknown-Brand validation")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        paths = _copy_workspace_to_temp(Path(td))
+        with _ScopedAppWorkspace(paths):
+            with TestClient(app) as client:
+                w_resp = client.get("/wardrobe")
+                assert w_resp.status_code == 200
+                html = w_resp.text
+
+                # One-tap Copy to Notes, Re-enrich buttons in Add & Edit, single Clear All
+                assert "data-copy-fabric-btn" in html
+                assert "+ Copy to Notes" in html
+                assert "data-enrich-btn" in html
+                assert "data-edit-enrich-btn" in html
+                assert "Re-enrich from Brand/Title" in html
+                assert "data-clear-all-btn" in html
+                assert "Clear All" in html
+                body_markup = html.split("<script>", 1)[0]
+                assert "data-dropzone-clear" not in body_markup
+                assert '<option value="" selected>Select category…</option>' in html
+                assert '<option value="" selected>Select fit rating…</option>' in html
+                assert "data-form-validation-box" in html
+                assert 'name="confirm_unknown_brand"' in html
+
+                # 1) Blank category -> 422 inline validation error
+                r_no_cat = client.post(
+                    "/api/wardrobe/upload",
+                    data={
+                        "name": "Mystery Knit",
+                        "brand": "COS",
+                        "category": "",
+                        "fit_rating": "5",
+                        "rating": "4",
+                    },
+                )
+                assert r_no_cat.status_code == 422
+                assert "Please select a category before saving." in r_no_cat.text
+
+                # 2) Blank fit_rating -> 422 inline validation error
+                r_no_fit = client.post(
+                    "/api/wardrobe/upload",
+                    data={
+                        "name": "Mystery Knit",
+                        "brand": "COS",
+                        "category": "knitwear_top",
+                        "fit_rating": "",
+                        "rating": "4",
+                    },
+                )
+                assert r_no_fit.status_code == 422
+                assert "Please select a fit rating before saving." in r_no_fit.text
+
+                # 3) Blank brand without confirmation -> 422 prompt asking for Unknown Brand confirmation
+                r_no_brand = client.post(
+                    "/api/wardrobe/upload",
+                    data={
+                        "name": "Unbranded Navy Overshirt",
+                        "brand": "",
+                        "category": "shirts",
+                        "fit_rating": "4",
+                        "rating": "4",
+                    },
+                )
+                assert r_no_brand.status_code == 422
+                assert "Save as Unknown Brand" in r_no_brand.text
+                with Session(app.state.engine) as s:
+                    assert (
+                        s.execute(
+                            select(WardrobeItem).where(WardrobeItem.name == "Unbranded Navy Overshirt")
+                        ).scalar_one_or_none()
+                        is None
+                    )
+
+                # 4) Confirmed Unknown Brand -> 200 saved as "Unknown Brand"
+                r_unknown_ok = client.post(
+                    "/api/wardrobe/upload",
+                    data={
+                        "name": "Unbranded Navy Overshirt",
+                        "brand": "",
+                        "category": "shirts",
+                        "fit_rating": "4",
+                        "rating": "4",
+                        "confirm_unknown_brand": "1",
+                    },
+                )
+                assert r_unknown_ok.status_code == 200, r_unknown_ok.text
+                assert "Unknown Brand" in r_unknown_ok.text
+                with Session(app.state.engine) as s:
+                    saved = s.execute(
+                        select(WardrobeItem).where(WardrobeItem.name == "Unbranded Navy Overshirt")
+                    ).scalar_one()
+                    assert saved.brand == "Unknown Brand"
+                    assert saved.category == "shirts"
+                    assert saved.fit_rating == 4
+
+    return "Copy-to-Notes, Re-enrich UI, single Clear All & Category/Fit/Unknown-Brand validation OK"
 
 
 if __name__ == "__main__":

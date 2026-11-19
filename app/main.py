@@ -32,6 +32,8 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.ai_inspector import (
     VALID_INSPECTOR_CATEGORIES,
+    enrich_garment_from_details,
+    fallback_enrich_garment_fast,
     fallback_inspect_image_fast,
     fallback_inspect_url_fast,
     inspect_garment_image,
@@ -1150,6 +1152,99 @@ async def api_inspect_url(
     return JSONResponse(result.to_api_dict())
 
 
+@app.post("/api/inspect/enrich")
+async def api_inspect_enrich(
+    request: Request,
+    brand: str = Form(""),
+    title: str = Form(""),
+    category: Optional[str] = Form(None),
+    item_id: Optional[int] = Form(None),
+    file: Optional[UploadFile] = File(None),
+    session: Session = Depends(get_db),
+):
+    raw_brand = brand.strip()
+    raw_title = title.strip()
+    raw_cat = category.strip() if isinstance(category, str) and category.strip() else None
+    resolved_item_id = item_id
+
+    if (
+        not raw_brand
+        and not raw_title
+        and "application/json" in request.headers.get("content-type", "").lower()
+    ):
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                raw_brand = str(body.get("brand") or "").strip()
+                raw_title = str(body.get("title") or "").strip()
+                bcat = body.get("category")
+                if isinstance(bcat, str) and bcat.strip():
+                    raw_cat = bcat.strip()
+                if body.get("item_id") is not None:
+                    resolved_item_id = int(body.get("item_id"))
+        except Exception:
+            pass
+
+    if not raw_brand and not raw_title:
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a brand or garment title to enrich.",
+        )
+
+    image_bytes: Optional[bytes] = None
+    if file is not None:
+        raw_upload = await file.read()
+        if raw_upload:
+            image_bytes = raw_upload
+    if image_bytes is None and resolved_item_id is not None:
+        wi = session.get(WardrobeItem, resolved_item_id)
+        if wi is not None and wi.image_path:
+            _, anchor_dir, _ = _get_paths(request)
+            candidate = Path(wi.image_path)
+            if not candidate.is_absolute():
+                candidate = (PROJECT_ROOT / candidate).resolve()
+            if not candidate.is_file():
+                candidate = (anchor_dir / Path(wi.image_path).name).resolve()
+            if candidate.is_file():
+                try:
+                    image_bytes = candidate.read_bytes()
+                except OSError:
+                    image_bytes = None
+
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(
+                enrich_garment_from_details,
+                raw_brand,
+                raw_title,
+                raw_cat,
+                image_bytes,
+            ),
+            timeout=INSPECT_ENDPOINT_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        log.warning(
+            "Product enrichment timed out after %ss; returning fast local fallback",
+            INSPECT_ENDPOINT_TIMEOUT_SECONDS,
+        )
+        try:
+            result = fallback_enrich_garment_fast(
+                raw_brand,
+                raw_title,
+                category=raw_cat,
+                fallback_reason=(
+                    f"AI enrichment timed out after {INSPECT_ENDPOINT_TIMEOUT_SECONDS:g}s"
+                    " — used local classifier"
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return JSONResponse(result.to_api_dict())
+
+
 # ---------------------------------------------------------------------------
 # Tab 2: My Wardrobe & Wishlist Image Serving
 # ---------------------------------------------------------------------------
@@ -1186,7 +1281,7 @@ def _wardrobe_context(
     weights = _get_weights(session)
 
     items = session.scalars(
-        select(WardrobeItem).order_by(WardrobeItem.is_benchmark.desc(), WardrobeItem.id.asc())
+        select(WardrobeItem).order_by(WardrobeItem.id.asc())
     ).all()
     enriched_items = []
     for wi in items:
@@ -1214,13 +1309,14 @@ def _wardrobe_context(
             }
         )
 
+    visual_active_count = sum(1 for e in enriched_items if e["use_as_visual_anchor"])
     return {
         **_nav_context("wardrobe", weights, cfg),
         "fit_profile": fp,
         "wardrobe_items": enriched_items,
-        "benchmark_count": sum(1 for wi in items if wi.is_benchmark),
-        "owned_count": sum(1 for wi in items if not wi.is_benchmark),
-        "visual_anchor_count": sum(1 for e in enriched_items if e["use_as_visual_anchor"]),
+        "wardrobe_count": len(items),
+        "visual_active_count": visual_active_count,
+        "visual_anchor_count": visual_active_count,
         "categories": VALID_CATEGORIES,
         "wardrobe_categories": WARDROBE_CATEGORIES,
         "fit_feedback_options": FIT_FEEDBACK_OPTIONS,
@@ -1248,21 +1344,58 @@ async def upload_wardrobe_photo(
     file: Optional[UploadFile] = File(None),
     name: str = Form(""),
     brand: str = Form(""),
-    category: str = Form("knitwear_top"),
+    category: str = Form(""),
     size_label: str = Form(""),
-    fit_rating: Optional[int] = Form(None),
+    fit_rating: Optional[str] = Form(None),
     fit_feedback: Optional[str] = Form(None),
     fit_notes: str = Form(""),
     rating: int = Form(4),
     notes: str = Form(""),
     fabric_summary: str = Form(""),
+    confirm_unknown_brand: str = Form(""),
     session: Session = Depends(get_db),
 ):
     if not (1 <= rating <= 5):
         raise HTTPException(status_code=422, detail="rating must be between 1 and 5")
-    resolved_fit_rating, clean_fb = _resolve_fit_rating_and_feedback(fit_rating, fit_feedback)
     config_dir, anchor_dir, cache_path = _get_paths(request)
     cfg = load_all_configs(config_dir)
+
+    def _validation_error(msg: str, code: int = 422) -> HTMLResponse:
+        ctx = _wardrobe_context(session, cfg, anchor_dir, upload_error=msg)
+        return templates.TemplateResponse(
+            request=request,
+            name="partials/wardrobe_items.html",
+            context=ctx,
+            status_code=code,
+        )
+
+    clean_cat = category.strip()
+    if not clean_cat:
+        return _validation_error("Please select a category before saving.")
+
+    parsed_fit_rating: Optional[int] = None
+    if fit_rating is not None and fit_rating.strip() != "":
+        try:
+            parsed_fit_rating = int(fit_rating.strip())
+        except ValueError:
+            return _validation_error("fit_rating must be between 1 and 5")
+        if not (1 <= parsed_fit_rating <= 5):
+            return _validation_error("fit_rating must be between 1 and 5")
+    elif fit_feedback is None or not fit_feedback.strip():
+        return _validation_error("Please select a fit rating before saving.")
+
+    clean_brand = brand.strip()
+    unknown_confirmed = confirm_unknown_brand.strip().lower() in ("1", "true", "yes", "on")
+    if not clean_brand and not unknown_confirmed:
+        return _validation_error(
+            "No brand entered — click 'Save as Unknown Brand' to confirm, or type the brand above."
+        )
+    if not clean_brand and unknown_confirmed:
+        clean_brand = "Unknown Brand"
+
+    resolved_fit_rating, clean_fb = _resolve_fit_rating_and_feedback(
+        parsed_fit_rating, fit_feedback
+    )
 
     raw = b""
     has_filename = bool(file is not None and (file.filename or "").strip())
@@ -1290,7 +1423,6 @@ async def upload_wardrobe_photo(
     visual_anchor_flag = bool(rel_path is not None and int(rating) > 1)
 
     fp = deduce_fit_profile(cfg.profile)
-    clean_cat = category.strip() or "other"
     clean_size = size_label.strip() or None
     meas = deduce_single_garment_measurements(
         clean_name,
@@ -1306,7 +1438,7 @@ async def upload_wardrobe_photo(
     clean_fit_notes = fit_notes.strip() or None
     wi = WardrobeItem(
         name=clean_name[:255],
-        brand=brand.strip() or None,
+        brand=clean_brand,
         category=clean_cat,
         size_label=clean_size,
         fit_feedback=clean_fb,
@@ -2301,15 +2433,26 @@ def set_wishlist_target_price(
 
 @app.post("/api/wishlist/{product_id}/remove", response_class=HTMLResponse)
 def remove_from_wishlist(
+    request: Request,
     product_id: int,
     session: Session = Depends(get_db),
 ):
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    cfg = load_all_configs(config_dir)
     session.execute(
         delete(UserFeedback).where(
             UserFeedback.product_id == product_id,
             UserFeedback.action == FeedbackAction.SAVE,
         )
     )
+    session.flush()
+    _recompute_wardrobe_taste(
+        session,
+        profile=cfg.profile,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    _rescore_products_for_wardrobe(session, cfg)
     session.commit()
     return HTMLResponse("")
 

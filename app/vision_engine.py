@@ -92,6 +92,7 @@ RATING_WEIGHTS: dict[int, float] = {
     2: 0.15,
     1: 0.0,
 }
+WISHLIST_TASTE_WEIGHT: float = 0.85
 
 
 def rating_to_weight(rating: Optional[int]) -> float:
@@ -598,15 +599,17 @@ def is_effective_visual_anchor(
     *,
     anchor_dir: Path = DEFAULT_ANCHOR_DIR,
 ) -> bool:
-    """Visual anchor status is derived automatically from having a photo/vector and ``rating > 1``."""
+    """Visual taste eligibility derived uniformly from having a photo/vector and ``rating > 1``."""
     rating = int(item.rating if item.rating is not None else 4)
     if rating <= 1:
         return False
     has_disk_img = bool(
         item.image_path and _resolve_anchor_path(item.image_path, anchor_dir).is_file()
     )
-    has_product_vec = bool(item.product_id is not None and item.embedding is not None)
-    return has_disk_img or has_product_vec
+    has_embedded_vec = bool(
+        item.embedding is not None and (item.image_path is None or has_disk_img)
+    )
+    return has_disk_img or has_embedded_vec
 
 
 def embed_anchor_images(
@@ -932,6 +935,38 @@ def compute_weighted_anchor_vectors(
     return vectors
 
 
+def compute_weighted_wishlist_vectors(
+    session: Session,
+    *,
+    weight: float = WISHLIST_TASTE_WEIGHT,
+) -> list[tuple[np.ndarray, float]]:
+    """Return ``[(normalized_vec, weight), ...]`` for distinct saved Wishlist products."""
+    if weight <= 0.0:
+        return []
+    saved_products = session.scalars(
+        select(Product)
+        .where(
+            Product.embedding.is_not(None),
+            Product.id.in_(
+                select(UserFeedback.product_id).where(
+                    UserFeedback.action == FeedbackAction.SAVE
+                )
+            ),
+        )
+        .order_by(Product.id)
+    ).all()
+    vectors: list[tuple[np.ndarray, float]] = []
+    seen_ids: set[int] = set()
+    for prod in saved_products:
+        if prod.id in seen_ids:
+            continue
+        seen_ids.add(prod.id)
+        vec = bytes_to_embedding(prod.embedding)
+        if vec is not None:
+            vectors.append((l2_normalize(vec), float(weight)))
+    return vectors
+
+
 def get_positive_taste_centroid(
     session: Session,
     *,
@@ -941,7 +976,7 @@ def get_positive_taste_centroid(
     profile: Optional[ProfileConfig] = None,
     engine: Optional[FashionSigLIPEngine] = None,
 ) -> np.ndarray:
-    """Return the user's L2-normalized positive taste centroid from ``LearnedWeights``."""
+    """Return the user's L2-normalized positive taste centroid from Wardrobe + Wishlist."""
     lw = session.execute(select(LearnedWeights).where(LearnedWeights.name == "default")).scalar_one_or_none()
     if lw is None:
         lw = LearnedWeights(name="default")
@@ -960,18 +995,36 @@ def get_positive_taste_centroid(
         profile=profile,
         engine=engine,
     )
+    vectors.extend(compute_weighted_wishlist_vectors(session, weight=WISHLIST_TASTE_WEIGHT))
 
-    # Include positive user feedback (SAVE / OWNED) if already recorded
-    pos_rows = session.execute(
-        select(UserFeedback, Product)
-        .join(Product, UserFeedback.product_id == Product.id)
-        .where(UserFeedback.action.in_([FeedbackAction.SAVE, FeedbackAction.OWNED]))
+    # Include any OWNED feedback products not already represented in wardrobe_items
+    wardrobe_product_ids = {
+        pid
+        for pid in session.scalars(
+            select(WardrobeItem.product_id).where(WardrobeItem.product_id.is_not(None))
+        ).all()
+        if pid is not None
+    }
+    owned_products = session.scalars(
+        select(Product)
+        .where(
+            Product.embedding.is_not(None),
+            Product.id.in_(
+                select(UserFeedback.product_id).where(
+                    UserFeedback.action == FeedbackAction.OWNED
+                )
+            ),
+        )
+        .order_by(Product.id)
     ).all()
-    for fb, prod in pos_rows:
+    seen_owned: set[int] = set()
+    for prod in owned_products:
+        if prod.id in wardrobe_product_ids or prod.id in seen_owned:
+            continue
+        seen_owned.add(prod.id)
         vec = bytes_to_embedding(prod.embedding)
         if vec is not None:
-            weight = 1.5 if fb.action == FeedbackAction.OWNED else 1.0
-            vectors.append((l2_normalize(vec), weight))
+            vectors.append((l2_normalize(vec), 1.5))
 
     centroid: Optional[np.ndarray] = None
     if vectors:

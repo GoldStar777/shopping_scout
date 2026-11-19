@@ -131,6 +131,87 @@
     if (urlBtn) urlBtn.disabled = Boolean(isLoading);
     const photoBtn = form.querySelector("[data-inspect-photo-btn]");
     if (photoBtn) photoBtn.disabled = Boolean(isLoading);
+    const enrichBtn = form.querySelector("[data-enrich-btn]");
+    if (enrichBtn) enrichBtn.disabled = Boolean(isLoading);
+    const clearAllBtn = form.querySelector("[data-clear-all-btn]");
+    if (clearAllBtn) clearAllBtn.disabled = Boolean(isLoading);
+  }
+
+  function clearValidationBox(form) {
+    if (!form) return;
+    const box = form.querySelector("[data-form-validation-box]");
+    if (box) {
+      box.className = "hidden rounded-xl border px-3 py-2 text-[11px] leading-snug";
+      box.textContent = "";
+    }
+    form.querySelectorAll(".border-rose-400").forEach(function (el) {
+      el.classList.remove("border-rose-400");
+      el.classList.add("border-slate-200");
+    });
+  }
+
+  function showValidationMessage(form, msg, tone) {
+    const box = form.querySelector("[data-form-validation-box]");
+    if (!box) return;
+    const isWarn = tone === "warning";
+    box.className = isWarn
+      ? "rounded-xl border px-3 py-2 text-[11px] leading-snug bg-amber-50 border-amber-200 text-amber-900"
+      : "rounded-xl border px-3 py-2 text-[11px] leading-snug bg-rose-50 border-rose-200 text-rose-900";
+    box.textContent = msg;
+    updateClearAllVisibility(form);
+  }
+
+  function resetUnknownBrandConfirm(form) {
+    if (!form) return;
+    const confirmInput = form.querySelector('input[name="confirm_unknown_brand"]');
+    if (confirmInput) confirmInput.value = "";
+    const submitLabel = form.querySelector("[data-wardrobe-submit-label]");
+    if (submitLabel) submitLabel.textContent = "Add Owned Item & Save to Wardrobe";
+  }
+
+  function hasFormContent(form) {
+    if (!form) return false;
+    const fileInput = form.querySelector('input[type="file"]');
+    if (fileInput && fileInput.files && fileInput.files.length > 0) return true;
+
+    const textSelectors = [
+      'input[name="name"]',
+      'input[name="title"]',
+      'input[name="brand"]',
+      'input[name="size_label"]',
+      'input[name="size_hint"]',
+      'textarea[name="notes"]',
+      '[data-inspect-url-input]',
+      'input[type="hidden"][name="fabric_summary"]',
+    ];
+    for (let i = 0; i < textSelectors.length; i += 1) {
+      const el = form.querySelector(textSelectors[i]);
+      if (el && (el.value || "").trim() !== "") return true;
+    }
+
+    const catSelect = form.querySelector('select[name="category"]');
+    if (catSelect && catSelect.value !== "") return true;
+
+    const fitSelect = form.querySelector('select[name="fit_rating"]');
+    if (fitSelect && fitSelect.value !== "") return true;
+
+    const loveSelect = form.querySelector('select[name="rating"]');
+    if (loveSelect && loveSelect.value !== "4") return true;
+
+    const banner = form.querySelector("[data-ai-banner]");
+    if (banner && !banner.classList.contains("hidden")) return true;
+
+    const valBox = form.querySelector("[data-form-validation-box]");
+    if (valBox && !valBox.classList.contains("hidden")) return true;
+
+    return false;
+  }
+
+  function updateClearAllVisibility(form) {
+    if (!form) return;
+    const clearAllBtn = form.querySelector("[data-clear-all-btn]");
+    if (!clearAllBtn) return;
+    clearAllBtn.classList.toggle("hidden", !hasFormContent(form));
   }
 
   function clearFormInspectionUI(form) {
@@ -147,6 +228,13 @@
     const fabricPillText = form.querySelector("[data-ai-fabric-pill-text]");
     if (fabricPillWrap) fabricPillWrap.classList.add("hidden");
     if (fabricPillText) fabricPillText.textContent = "";
+    const matchedWrap = form.querySelector("[data-ai-matched-url-wrap]");
+    const matchedLink = form.querySelector("[data-ai-matched-url-link]");
+    if (matchedWrap) matchedWrap.classList.add("hidden");
+    if (matchedLink) {
+      matchedLink.removeAttribute("href");
+      matchedLink.textContent = "";
+    }
     const hiddenFabric = form.querySelector('input[type="hidden"][name="fabric_summary"]');
     if (hiddenFabric) hiddenFabric.value = "";
   }
@@ -159,6 +247,8 @@
     const urlThumbWrap = banner.querySelector("[data-ai-url-thumb-wrap]");
     const urlThumbImg = banner.querySelector("[data-ai-url-thumb]");
     const fabricPillWrap = banner.querySelector("[data-ai-fabric-pill-wrap]");
+    const matchedWrap = banner.querySelector("[data-ai-matched-url-wrap]");
+    const matchedLink = banner.querySelector("[data-ai-matched-url-link]");
 
     banner.classList.remove("hidden", "bg-rose-50", "border-rose-200", "bg-indigo-50/70", "border-indigo-200", "bg-slate-50", "border-slate-200");
 
@@ -171,6 +261,8 @@
       if (notesEl) notesEl.textContent = options.error;
       if (urlThumbWrap) urlThumbWrap.classList.add("hidden");
       if (fabricPillWrap) fabricPillWrap.classList.add("hidden");
+      if (matchedWrap) matchedWrap.classList.add("hidden");
+      updateClearAllVisibility(form);
       return;
     }
 
@@ -180,9 +272,12 @@
       sourceBadge.className = isGemini
         ? "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white"
         : "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-200";
-      sourceBadge.textContent = isGemini
-        ? (options.modelUsed ? "Gemini · " + options.modelUsed : "Gemini Flash")
-        : "Offline Fallback";
+      if (isGemini) {
+        const baseModel = options.modelUsed ? "Gemini · " + options.modelUsed : "Gemini Flash";
+        sourceBadge.textContent = options.grounded ? baseModel + " · Grounded" : baseModel;
+      } else {
+        sourceBadge.textContent = "Offline Fallback";
+      }
     }
     if (notesEl) {
       notesEl.textContent = options.notes || "Pre-filled fields ready — review or tweak before saving.";
@@ -195,34 +290,66 @@
         urlThumbWrap.classList.add("hidden");
       }
     }
+    if (matchedWrap && matchedLink) {
+      if (options.matchedUrl) {
+        matchedLink.href = options.matchedUrl;
+        matchedLink.textContent = options.matchedUrl;
+        matchedWrap.classList.remove("hidden");
+      } else {
+        matchedLink.removeAttribute("href");
+        matchedLink.textContent = "";
+        matchedWrap.classList.add("hidden");
+      }
+    }
+    updateClearAllVisibility(form);
   }
 
-  function populateFormFromInspection(form, data) {
+  function populateFormFromInspection(form, data, options) {
     if (!form || !data) return;
+    const preserveIdentity = Boolean(options && options.preserveIdentity);
 
-    const titleInput = form.querySelector('input[name="name"], input[name="title"]');
-    if (titleInput && data.title) {
-      titleInput.value = data.title;
-    }
+    if (!preserveIdentity) {
+      const titleInput = form.querySelector('input[name="name"], input[name="title"]');
+      if (titleInput && data.title) {
+        titleInput.value = data.title;
+      }
 
-    const brandInput = form.querySelector('input[name="brand"]');
-    if (brandInput) {
-      brandInput.value = data.brand_display || data.brand || "";
+      const brandInput = form.querySelector('input[name="brand"]');
+      if (brandInput) {
+        brandInput.value = data.brand_display || data.brand || "";
+        if (brandInput.value.trim()) {
+          resetUnknownBrandConfirm(form);
+          clearValidationBox(form);
+        }
+      }
+
+      const sizeInput = form.querySelector('input[name="size_label"], input[name="size_hint"]');
+      if (sizeInput) {
+        sizeInput.value = data.estimated_size ? String(data.estimated_size) : "";
+      }
+
+      const priceInput = form.querySelector('input[name="price"]');
+      if (priceInput && data.price !== null && data.price !== undefined && !Number.isNaN(Number(data.price))) {
+        priceInput.value = Number(data.price).toFixed(2);
+      }
     }
 
     const categorySelect = form.querySelector('select[name="category"]');
     if (categorySelect && data.category) {
-      const hasOption = Array.from(categorySelect.options).some(function (opt) {
-        return opt.value === data.category;
-      });
-      if (hasOption) {
-        categorySelect.value = data.category;
+      const shouldSetCategory =
+        !preserveIdentity ||
+        categorySelect.value === "" ||
+        Number(data.category_confidence) >= 60;
+      if (shouldSetCategory) {
+        const hasOption = Array.from(categorySelect.options).some(function (opt) {
+          return opt.value === data.category;
+        });
+        if (hasOption) {
+          categorySelect.value = data.category;
+          categorySelect.classList.remove("border-rose-400");
+          categorySelect.classList.add("border-slate-200");
+        }
       }
-    }
-
-    const sizeInput = form.querySelector('input[name="size_label"], input[name="size_hint"]');
-    if (sizeInput) {
-      sizeInput.value = data.estimated_size ? String(data.estimated_size) : "";
     }
 
     const fabricText = data.fabric_summary || data.fabric_composition || "";
@@ -231,15 +358,12 @@
       fabricInput.value = fabricText;
     }
 
-    const priceInput = form.querySelector('input[name="price"]');
-    if (priceInput && data.price !== null && data.price !== undefined && !Number.isNaN(Number(data.price))) {
-      priceInput.value = Number(data.price).toFixed(2);
-    }
-
     applyConfidenceBadge(form.querySelector('[data-conf-badge="title"]'), data.title_confidence);
     applyConfidenceBadge(form.querySelector('[data-conf-badge="brand"]'), data.brand_confidence);
     applyConfidenceBadge(form.querySelector('[data-conf-badge="category"]'), data.category_confidence);
-    applyConfidenceBadge(form.querySelector('[data-conf-badge="size"]'), data.size_confidence, "0% — enter size");
+    if (!preserveIdentity) {
+      applyConfidenceBadge(form.querySelector('[data-conf-badge="size"]'), data.size_confidence, "0% — enter size");
+    }
     applyConfidenceBadge(form.querySelector('[data-conf-badge="fabric"]'), data.fabric_confidence);
 
     updateSizePreview(form);
@@ -251,6 +375,8 @@
     setBanner(form, {
       source: data.source,
       modelUsed: data.model_used || null,
+      grounded: Boolean(data.grounded),
+      matchedUrl: data.matched_url || null,
       notes: descNote,
       imageUrl: data.image_url || null,
     });
@@ -266,6 +392,7 @@
         fabricPillWrap.classList.add("hidden");
       }
     }
+    updateClearAllVisibility(form);
   }
 
   async function inspectImageFile(form, dropzone, file) {
@@ -307,6 +434,7 @@
       window.clearTimeout(timer);
       if (statusEl) statusEl.classList.add("hidden");
       setFormInspecting(form, false);
+      updateClearAllVisibility(form);
     }
   }
 
@@ -354,6 +482,189 @@
         btn.textContent = origText;
       }
       setFormInspecting(form, false);
+      updateClearAllVisibility(form);
+    }
+  }
+
+  async function enrichFormFromDetails(form, btn) {
+    if (!form) return;
+    const brandInput = form.querySelector('input[name="brand"]');
+    const titleInput = form.querySelector('input[name="name"], input[name="title"]');
+    const catSelect = form.querySelector('select[name="category"]');
+    const fileInput = form.querySelector('input[type="file"]');
+
+    const brandVal = brandInput ? brandInput.value.trim() : "";
+    const titleVal = titleInput ? titleInput.value.trim() : "";
+    if (!brandVal && !titleVal) {
+      setBanner(form, { error: "Enter a Brand or Garment Name first, then click Re-enrich from Brand/Title." });
+      return;
+    }
+
+    const origText = btn ? btn.textContent : "";
+    if (btn) btn.textContent = "Looking up…";
+    setFormInspecting(form, true);
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(function () {
+      controller.abort();
+    }, CLIENT_INSPECT_TIMEOUT_MS);
+
+    try {
+      const fd = new FormData();
+      fd.append("brand", brandVal);
+      fd.append("title", titleVal);
+      if (catSelect && catSelect.value) fd.append("category", catSelect.value);
+      if (fileInput && fileInput.files && fileInput.files[0]) {
+        fd.append("file", fileInput.files[0], fileInput.files[0].name || "garment.png");
+      }
+      const resp = await fetch("/api/inspect/enrich", {
+        method: "POST",
+        body: fd,
+        signal: controller.signal,
+      });
+      const payload = await resp.json().catch(function () {
+        return {};
+      });
+      if (!resp.ok) {
+        setBanner(form, { error: payload.detail || "Could not re-enrich from brand and title." });
+        return;
+      }
+      populateFormFromInspection(form, payload, { preserveIdentity: true });
+    } catch (err) {
+      const msg = err && err.name === "AbortError"
+        ? "Online product lookup timed out — please retry or edit fields manually."
+        : "Network error while re-enriching garment details.";
+      setBanner(form, { error: msg });
+    } finally {
+      window.clearTimeout(timer);
+      if (btn) btn.textContent = origText;
+      setFormInspecting(form, false);
+      updateClearAllVisibility(form);
+    }
+  }
+
+  async function enrichEditCardFromDetails(btn) {
+    const form = btn.closest("form");
+    if (!form) return;
+    const itemId = btn.getAttribute("data-item-id");
+    const brandInput = form.querySelector('input[name="brand"]');
+    const titleInput = form.querySelector('input[name="name"]');
+    const catSelect = form.querySelector('select[name="category"]');
+    const fileInput = form.querySelector('input[type="file"]');
+    const statusEl = form.querySelector("[data-edit-enrich-status]");
+
+    const brandVal = brandInput ? brandInput.value.trim() : "";
+    const titleVal = titleInput ? titleInput.value.trim() : "";
+    if (!brandVal && !titleVal) {
+      if (statusEl) {
+        statusEl.textContent = "Enter a Brand or Title first.";
+        statusEl.className = "text-[10px] text-rose-700";
+      }
+      return;
+    }
+
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Looking up…";
+    if (statusEl) {
+      statusEl.textContent = "Searching product listing…";
+      statusEl.className = "text-[10px] text-indigo-700 animate-pulse";
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(function () {
+      controller.abort();
+    }, CLIENT_INSPECT_TIMEOUT_MS);
+
+    try {
+      const fd = new FormData();
+      fd.append("brand", brandVal);
+      fd.append("title", titleVal);
+      if (catSelect && catSelect.value) fd.append("category", catSelect.value);
+      if (itemId) fd.append("item_id", itemId);
+      if (fileInput && fileInput.files && fileInput.files[0]) {
+        fd.append("file", fileInput.files[0], fileInput.files[0].name || "garment.png");
+      }
+
+      const resp = await fetch("/api/inspect/enrich", {
+        method: "POST",
+        body: fd,
+        signal: controller.signal,
+      });
+      const payload = await resp.json().catch(function () {
+        return {};
+      });
+      if (!resp.ok) {
+        if (statusEl) {
+          statusEl.textContent = payload.detail || "Lookup failed.";
+          statusEl.className = "text-[10px] text-rose-700";
+        }
+        return;
+      }
+
+      const fabricText = payload.fabric_summary || payload.fabric_composition || "";
+      const hiddenFabric = form.querySelector('input[name="fabric_summary"]');
+      if (hiddenFabric) hiddenFabric.value = fabricText;
+
+      const fabricWrap = form.querySelector("[data-edit-fabric-wrap]");
+      const fabricTextEl = form.querySelector("[data-edit-fabric-text]");
+      const fabricConfEl = form.querySelector("[data-edit-fabric-conf]");
+      if (fabricWrap && fabricTextEl) {
+        if (fabricText) {
+          fabricTextEl.textContent = fabricText;
+          fabricWrap.classList.remove("hidden");
+        } else {
+          fabricTextEl.textContent = "";
+          fabricWrap.classList.add("hidden");
+        }
+      }
+      if (fabricConfEl) {
+        applyConfidenceBadge(fabricConfEl, payload.fabric_confidence);
+      }
+
+      const matchedWrap = form.querySelector("[data-edit-matched-url-wrap]");
+      const matchedLink = form.querySelector("[data-edit-matched-url-link]");
+      if (matchedWrap && matchedLink) {
+        if (payload.matched_url) {
+          matchedLink.href = payload.matched_url;
+          matchedLink.textContent = payload.matched_url;
+          matchedWrap.classList.remove("hidden");
+        } else {
+          matchedLink.removeAttribute("href");
+          matchedLink.textContent = "";
+          matchedWrap.classList.add("hidden");
+        }
+      }
+
+      if (catSelect && payload.category && Number(payload.category_confidence) >= 60) {
+        const hasOption = Array.from(catSelect.options).some(function (opt) {
+          return opt.value === payload.category;
+        });
+        if (hasOption) catSelect.value = payload.category;
+      }
+
+      if (statusEl) {
+        if (payload.source === "gemini") {
+          statusEl.textContent = payload.grounded
+            ? "✓ Verified via Google Search"
+            : "✓ Enriched via Gemini";
+          statusEl.className = "text-[10px] text-emerald-700 font-medium";
+        } else {
+          statusEl.textContent = payload.reasoning_notes || "Offline fallback used.";
+          statusEl.className = "text-[10px] text-amber-800";
+        }
+      }
+    } catch (err) {
+      if (statusEl) {
+        statusEl.textContent = err && err.name === "AbortError"
+          ? "Lookup timed out."
+          : "Network error during lookup.";
+        statusEl.className = "text-[10px] text-rose-700";
+      }
+    } finally {
+      window.clearTimeout(timer);
+      btn.disabled = false;
+      btn.textContent = origText;
     }
   }
 
@@ -384,6 +695,89 @@
     previewWrap.classList.remove("hidden");
   }
 
+  function resetWardrobeForm(form) {
+    if (!form) return;
+    const dz = form.querySelector("[data-dropzone]");
+    const fileInput = form.querySelector('input[type="file"]');
+    if (fileInput) fileInput.value = "";
+    if (dz) showPreview(dz, null);
+    const inspectBtn = form.querySelector("[data-inspect-photo-btn]");
+    if (inspectBtn) inspectBtn.classList.add("hidden");
+    const urlInput = form.querySelector("[data-inspect-url-input]");
+    if (urlInput) urlInput.value = "";
+    form.reset();
+    const catSelect = form.querySelector('select[name="category"]');
+    if (catSelect) catSelect.value = "";
+    const fitSelect = form.querySelector('select[name="fit_rating"]');
+    if (fitSelect) fitSelect.value = "";
+    const loveSelect = form.querySelector('select[name="rating"]');
+    if (loveSelect) loveSelect.value = "4";
+    clearFormInspectionUI(form);
+    clearValidationBox(form);
+    resetUnknownBrandConfirm(form);
+    updateSizePreview(form);
+    updateClearAllVisibility(form);
+  }
+
+  function validateWardrobeAddForm(form) {
+    clearValidationBox(form);
+    const catSelect = form.querySelector('select[name="category"]');
+    const fitSelect = form.querySelector('select[name="fit_rating"]');
+    const nameInput = form.querySelector('input[name="name"]');
+    const fileInput = form.querySelector('input[type="file"]');
+    const brandInput = form.querySelector('input[name="brand"]');
+    const confirmInput = form.querySelector('input[name="confirm_unknown_brand"]');
+    const submitLabel = form.querySelector("[data-wardrobe-submit-label]");
+
+    const missingCat = !catSelect || catSelect.value.trim() === "";
+    const missingFit = !fitSelect || fitSelect.value.trim() === "";
+    if (missingCat || missingFit) {
+      if (missingCat && catSelect) {
+        catSelect.classList.remove("border-slate-200");
+        catSelect.classList.add("border-rose-400");
+      }
+      if (missingFit && fitSelect) {
+        fitSelect.classList.remove("border-slate-200");
+        fitSelect.classList.add("border-rose-400");
+      }
+      const msg =
+        missingCat && missingFit
+          ? "Please select both a Category and a Fit Rating before saving."
+          : missingCat
+          ? "Please select a Category before saving."
+          : "Please select a Fit Rating before saving.";
+      showValidationMessage(form, msg, "error");
+      return false;
+    }
+
+    const hasName = Boolean(nameInput && nameInput.value.trim() !== "");
+    const hasFile = Boolean(fileInput && fileInput.files && fileInput.files.length > 0);
+    if (!hasName && !hasFile) {
+      if (nameInput) {
+        nameInput.classList.remove("border-slate-200");
+        nameInput.classList.add("border-rose-400");
+      }
+      showValidationMessage(form, "Please enter a Garment Name or drop a photo before saving.", "error");
+      return false;
+    }
+
+    const brandVal = brandInput ? brandInput.value.trim() : "";
+    if (!brandVal) {
+      if (!confirmInput || confirmInput.value !== "1") {
+        if (confirmInput) confirmInput.value = "1";
+        if (submitLabel) submitLabel.textContent = "Save as Unknown Brand";
+        showValidationMessage(
+          form,
+          "No brand entered — click 'Save as Unknown Brand' to confirm, or type the brand above",
+          "warning"
+        );
+        return false;
+      }
+    }
+
+    return true;
+  }
+
   document.querySelectorAll("[data-dropzone]").forEach(function (dropzone) {
     const form = dropzone.closest("form");
     const fileInput = dropzone.querySelector('input[type="file"]');
@@ -399,6 +793,8 @@
       }
       showPreview(dropzone, file);
       if (inspectBtn) inspectBtn.classList.remove("hidden");
+      clearValidationBox(form);
+      updateClearAllVisibility(form);
       inspectImageFile(form, dropzone, file);
     }
 
@@ -460,6 +856,7 @@
         showPreview(dropzone, null);
         clearFormInspectionUI(form);
         if (inspectBtn) inspectBtn.classList.add("hidden");
+        updateClearAllVisibility(form);
       });
     }
 
@@ -485,6 +882,70 @@
     });
   });
 
+  document.querySelectorAll("[data-enrich-btn]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const form = btn.closest("form");
+      if (!form) return;
+      enrichFormFromDetails(form, btn);
+    });
+  });
+
+  document.querySelectorAll("[data-wardrobe-add-form]").forEach(function (form) {
+    const clearAllBtn = form.querySelector("[data-clear-all-btn]");
+    if (clearAllBtn) {
+      clearAllBtn.addEventListener("click", function (evt) {
+        evt.preventDefault();
+        resetWardrobeForm(form);
+      });
+    }
+
+    const brandInput = form.querySelector('input[name="brand"]');
+    if (brandInput) {
+      brandInput.addEventListener("input", function () {
+        resetUnknownBrandConfirm(form);
+        clearValidationBox(form);
+        updateClearAllVisibility(form);
+      });
+    }
+
+    ["select[name='category']", "select[name='fit_rating']", "input[name='name']"].forEach(function (sel) {
+      const el = form.querySelector(sel);
+      if (el) {
+        el.addEventListener(el.tagName === "SELECT" ? "change" : "input", function () {
+          clearValidationBox(form);
+          updateClearAllVisibility(form);
+        });
+      }
+    });
+
+    form.addEventListener("input", function () {
+      updateClearAllVisibility(form);
+    });
+    form.addEventListener("change", function () {
+      updateClearAllVisibility(form);
+    });
+
+    form.addEventListener(
+      "submit",
+      function (evt) {
+        if (!validateWardrobeAddForm(form)) {
+          evt.preventDefault();
+          evt.stopPropagation();
+          evt.stopImmediatePropagation();
+        }
+      },
+      true
+    );
+
+    form.addEventListener("htmx:beforeRequest", function (evt) {
+      if (!validateWardrobeAddForm(form)) {
+        evt.preventDefault();
+      }
+    });
+
+    updateClearAllVisibility(form);
+  });
+
   document.querySelectorAll("[data-size-preview]").forEach(function (previewEl) {
     const form = previewEl.closest("form");
     if (!form) return;
@@ -504,6 +965,53 @@
   });
 
   document.addEventListener("click", function (evt) {
+    const copyBtn = evt.target.closest("[data-copy-fabric-btn]");
+    if (copyBtn) {
+      evt.preventDefault();
+      const form = copyBtn.closest("form");
+      if (!form) return;
+      const sourceType = copyBtn.getAttribute("data-fabric-source");
+      const fabricEl = sourceType === "edit"
+        ? form.querySelector("[data-edit-fabric-text]")
+        : form.querySelector("[data-ai-fabric-pill-text]");
+      const hiddenFabric = form.querySelector('input[name="fabric_summary"]');
+      const fabricText = (
+        (fabricEl ? fabricEl.textContent : "") ||
+        (hiddenFabric ? hiddenFabric.value : "") ||
+        ""
+      ).trim();
+      if (!fabricText) return;
+      const notesEl = form.querySelector('textarea[name="notes"], input[name="notes"]');
+      if (!notesEl) return;
+      const existing = (notesEl.value || "").trim();
+      if (!existing) {
+        notesEl.value = fabricText;
+      } else if (!existing.toLowerCase().includes(fabricText.toLowerCase())) {
+        notesEl.value = existing + "\n" + fabricText;
+      }
+      notesEl.dispatchEvent(new Event("input", { bubbles: true }));
+      if (!copyBtn.dataset.origLabel) {
+        copyBtn.dataset.origLabel = copyBtn.textContent.trim() || "+ Copy to Notes";
+      }
+      copyBtn.textContent = "✓ Copied";
+      copyBtn.classList.remove("bg-indigo-50", "hover:bg-indigo-100", "text-indigo-700", "border-indigo-200");
+      copyBtn.classList.add("bg-emerald-50", "text-emerald-700", "border-emerald-200");
+      if (copyBtn._copyTimer) window.clearTimeout(copyBtn._copyTimer);
+      copyBtn._copyTimer = window.setTimeout(function () {
+        copyBtn.textContent = copyBtn.dataset.origLabel || "+ Copy to Notes";
+        copyBtn.classList.remove("bg-emerald-50", "text-emerald-700", "border-emerald-200");
+        copyBtn.classList.add("bg-indigo-50", "hover:bg-indigo-100", "text-indigo-700", "border-indigo-200");
+      }, 1600);
+      return;
+    }
+
+    const editEnrichBtn = evt.target.closest("[data-edit-enrich-btn]");
+    if (editEnrichBtn) {
+      evt.preventDefault();
+      enrichEditCardFromDetails(editEnrichBtn);
+      return;
+    }
+
     const toggleBtn = evt.target.closest("[data-edit-toggle]");
     if (toggleBtn) {
       const targetId = toggleBtn.getAttribute("data-edit-toggle");
@@ -531,6 +1039,10 @@
     if (!form || form.tagName !== "FORM") return;
     if (evt.detail && evt.detail.xhr && evt.detail.xhr.status < 400) {
       setFormInspecting(form, false);
+      if (form.hasAttribute("data-wardrobe-add-form")) {
+        resetWardrobeForm(form);
+        return;
+      }
       clearFormInspectionUI(form);
       const dz = form.querySelector("[data-dropzone]");
       if (dz) showPreview(dz, null);

@@ -240,6 +240,7 @@ def _():
                 "autograph_half_zip.png",
                 api_key="fake-key",
                 client=fake_img_client,
+                auto_enrich=False,
             )
             assert res_img.source == "gemini"
             assert res_img.model_used == "gemini-3.8-flash"
@@ -262,6 +263,7 @@ def _():
                 "autograph_half_zip.png",
                 api_key="fake-key",
                 client=ovr_client,
+                auto_enrich=False,
             )
             assert res_ovr.source == "gemini"
             assert res_ovr.model_used == "gemini-4.1-flash"
@@ -291,6 +293,7 @@ def _():
                 "autograph_half_zip.png",
                 api_key="fake-key",
                 client=fb_client,
+                auto_enrich=False,
             )
             assert res_fb.source == "gemini"
             assert res_fb.model_used == "gemini-3.9-flash"
@@ -310,6 +313,7 @@ def _():
                 "autograph_half_zip.png",
                 api_key="fake-key",
                 client=mem_client,
+                auto_enrich=False,
             )
             assert res_mem.model_used == "gemini-3.9-flash"
             assert [c["model"] for c in mem_client.models.calls] == ["gemini-3.9-flash"]
@@ -323,6 +327,7 @@ def _():
                 "autograph_half_zip.png",
                 api_key="fake-key",
                 client=disk_client,
+                auto_enrich=False,
             )
             assert res_disk.model_used == "gemini-3.9-flash"
             assert [c["model"] for c in disk_client.models.calls] == ["gemini-3.9-flash"]
@@ -938,6 +943,7 @@ def _():
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
     orig_gemini_fn = ai_inspector._call_gemini_structured
+    orig_enrich_fn = ai_inspector.enrich_garment_from_details
     try:
         with tempfile.TemporaryDirectory() as td:
             ai_inspector.GEMINI_MODEL_CACHE_PATH = Path(td) / ".gemini_model_cache.json"
@@ -1015,6 +1021,24 @@ def _():
                         }
 
                     ai_inspector._call_gemini_structured = _mock_gemini
+                    ai_inspector.enrich_garment_from_details = (
+                        lambda b, t, category=None, image_bytes=None, **kw: ai_inspector.GarmentInspectionResult(
+                            title=t,
+                            brand=b,
+                            category=category or "shirts",
+                            fabric_composition="Heavy cotton pique",
+                            fabric_summary="Heavy cotton pique",
+                            description="Breathable heavyweight cotton pique knit.",
+                            title_confidence=94,
+                            brand_confidence=96,
+                            category_confidence=92,
+                            fabric_confidence=84,
+                            matched_url="https://www.crewclothing.co.uk/p/pique-polo",
+                            grounded=True,
+                            source="gemini",
+                            model_used="gemini-3.8-flash",
+                        )
+                    )
                     r_gem = client.post(
                         "/api/inspect/image",
                         files={"file": ("photo.png", img_bytes, "image/png")},
@@ -1030,6 +1054,7 @@ def _():
                     # 4) POST /api/inspect/url (both offline & mocked Gemini, form & JSON, blocked/invalid)
                     os.environ.pop("GEMINI_API_KEY", None)
                     ai_inspector._call_gemini_structured = orig_gemini_fn
+                    ai_inspector.enrich_garment_from_details = orig_enrich_fn
 
                     local_url = f"http://127.0.0.1:{server.server_port}/hollister/relaxed-fleece-hoodie"
                     r_url_form = client.post("/api/inspect/url", data={"url": local_url})
@@ -1156,6 +1181,7 @@ def _():
         reset_gemini_model_cache(clear_disk=False)
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
         ai_inspector._call_gemini_structured = orig_gemini_fn
+        ai_inspector.enrich_garment_from_details = orig_enrich_fn
         if prev_model_env is not None:
             os.environ["GEMINI_MODEL"] = prev_model_env
         else:

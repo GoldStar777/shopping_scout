@@ -411,6 +411,18 @@ _CATEGORY_TEXT_LOCK = threading.Lock()
 _CATEGORY_EMBED_CACHE: dict[str, dict[InspectorCategory, np.ndarray]] = {}
 
 
+def _normalize_http_url(raw: Optional[str]) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return cleaned[:1000]
+
+
 # ---------------------------------------------------------------------------
 # Pydantic Schemas
 # ---------------------------------------------------------------------------
@@ -429,6 +441,24 @@ class _GeminiExtractionSchema(BaseModel):
     category_confidence: int = Field(ge=0, le=100)
     size_confidence: int = Field(ge=0, le=100)
     fabric_confidence: int = Field(ge=0, le=100)
+    reasoning_notes: str = ""
+
+
+class _GeminiEnrichmentSchema(BaseModel):
+    """Structured JSON schema requested from Gemini Flash for online garment enrichment."""
+
+    title: str = ""
+    brand: str = ""
+    sub_range: Optional[str] = None
+    category: InspectorCategory = "knitwear_top"
+    fabric_composition: str = ""
+    fabric_summary: str = ""
+    description: str = ""
+    matched_url: Optional[str] = None
+    title_confidence: int = Field(default=80, ge=0, le=100)
+    brand_confidence: int = Field(default=85, ge=0, le=100)
+    category_confidence: int = Field(default=80, ge=0, le=100)
+    fabric_confidence: int = Field(default=75, ge=0, le=100)
     reasoning_notes: str = ""
 
 
@@ -452,6 +482,8 @@ class GarmentInspectionResult(BaseModel):
     reasoning_notes: str = ""
     price: Optional[float] = None
     image_url: Optional[str] = None
+    matched_url: Optional[str] = None
+    grounded: bool = False
     source: Literal["gemini", "local_fallback"] = "local_fallback"
     model_used: Optional[str] = None
 
@@ -473,6 +505,7 @@ class GarmentInspectionResult(BaseModel):
         self.estimated_size = self.estimated_size.strip()
         self.fabric_composition = self.fabric_composition.strip()
         self.description = self.description.strip()
+        self.matched_url = _normalize_http_url(self.matched_url)
         if not self.fabric_summary:
             if self.fabric_composition and self.description:
                 fc_low = self.fabric_composition.lower()
@@ -754,10 +787,65 @@ def _extract_response_payload(response: Any) -> dict[str, Any]:
 
     # Strip optional markdown JSON code fences
     fenced = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.I | re.S).strip()
-    data = json.loads(fenced)
-    if not isinstance(data, dict):
-        raise ValueError("Gemini JSON output was not an object")
-    return data
+    try:
+        data = json.loads(fenced)
+        if isinstance(data, dict):
+            return data
+    except json.JSONDecodeError:
+        pass
+
+    for match in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", raw_text, flags=re.I | re.S):
+        try:
+            data = json.loads(match.group(1))
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            continue
+
+    decoder = json.JSONDecoder()
+    idx = raw_text.find("{")
+    while idx != -1:
+        try:
+            obj, _ = decoder.raw_decode(raw_text, idx)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = raw_text.find("{", idx + 1)
+
+    raise ValueError("Gemini JSON output was not an object")
+
+
+def _extract_grounding_url(response: Any) -> Optional[str]:
+    candidates = getattr(response, "candidates", None)
+    if not candidates and isinstance(response, dict):
+        candidates = response.get("candidates")
+    if not candidates:
+        return None
+    first = candidates[0]
+    gm = getattr(first, "grounding_metadata", None)
+    if gm is None and isinstance(first, dict):
+        gm = first.get("grounding_metadata") or first.get("groundingMetadata")
+    if gm is None:
+        return None
+    chunks = getattr(gm, "grounding_chunks", None)
+    if chunks is None and isinstance(gm, dict):
+        chunks = gm.get("grounding_chunks") or gm.get("groundingChunks")
+    if not chunks:
+        return None
+    for chunk in chunks:
+        web = getattr(chunk, "web", None)
+        if web is None and isinstance(chunk, dict):
+            web = chunk.get("web")
+        if web is None:
+            continue
+        uri = getattr(web, "uri", None)
+        if uri is None and isinstance(web, dict):
+            uri = web.get("uri") or web.get("url")
+        norm = _normalize_http_url(uri)
+        if norm:
+            return norm
+    return None
 
 
 _MODEL_CACHE_LOCK = threading.Lock()
@@ -1113,6 +1201,214 @@ def _is_transient_gemini_error(exc: Exception) -> bool:
     return False
 
 
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    seen: set[int] = set()
+    chain: list[BaseException] = []
+    err: Optional[BaseException] = exc
+    while err is not None and id(err) not in seen:
+        seen.add(id(err))
+        chain.append(err)
+        err = getattr(err, "__cause__", None) or getattr(err, "__context__", None)
+    return chain
+
+
+def _is_tools_json_conflict_error(exc: Exception) -> bool:
+    for err in _iter_exception_chain(exc):
+        low = str(err).lower()
+        mentions_json = any(
+            tok in low
+            for tok in (
+                "response_mime_type",
+                "response mime type",
+                "response_schema",
+                "response schema",
+                "application/json",
+                "structured output",
+                "controlled generation",
+                "json mode",
+            )
+        )
+        mentions_tool = any(
+            tok in low for tok in ("tool", "google_search", "search", "grounding", "function")
+        )
+        if mentions_json and mentions_tool:
+            return True
+    return False
+
+
+def _is_grounding_unsupported_error(exc: Exception) -> bool:
+    for err in _iter_exception_chain(exc):
+        code = getattr(err, "code", None)
+        status_code = getattr(err, "status_code", None)
+        resp_code = getattr(getattr(err, "response", None), "status_code", None)
+        status = str(getattr(err, "status", "") or "").upper()
+        low = str(err).lower()
+        mentions_search = any(
+            tok in low
+            for tok in (
+                "google_search",
+                "google search",
+                "grounding",
+                "search_retrieval",
+                "search retrieval",
+                "tools",
+                "tool use",
+            )
+        )
+        is_unsupported_msg = any(
+            tok in low
+            for tok in (
+                "unsupported",
+                "not supported",
+                "not enabled",
+                "not available",
+                "cannot use",
+                "invalid",
+                "unknown field",
+                "unimplemented",
+            )
+        )
+        is_client_reject = (
+            code in (400, 501)
+            or status_code in (400, 501)
+            or resp_code in (400, 501)
+            or status in ("INVALID_ARGUMENT", "UNIMPLEMENTED", "FAILED_PRECONDITION")
+        )
+        if mentions_search and (is_unsupported_msg or is_client_reject):
+            return True
+    return False
+
+
+def _invoke_with_failover(
+    active_client: Any,
+    contents: list[Any],
+    config: Any,
+    *,
+    primary_model: Optional[str] = None,
+) -> tuple[Any, str]:
+    resolved_primary = _normalize_model_name(primary_model) or _resolve_primary_model()
+    try:
+        response = active_client.models.generate_content(
+            model=resolved_primary,
+            contents=contents,
+            config=config,
+        )
+        return response, resolved_primary
+    except Exception as exc:
+        first_err = f"{resolved_primary}: {type(exc).__name__}: {exc}"
+        log.debug("Gemini model %s failed: %s", resolved_primary, exc)
+        if _is_not_found_error(exc):
+            if _read_cached_flash_model() == resolved_primary:
+                reset_gemini_model_cache(clear_disk=True)
+
+            discovered_model: Optional[str] = None
+            discovery_err: Optional[str] = None
+            try:
+                discovered_model = discover_best_flash_model(
+                    active_client,
+                    force_refresh=True,
+                    exclude={resolved_primary},
+                )
+            except Exception as disc_exc:
+                discovery_err = f"models.list(): {type(disc_exc).__name__}: {disc_exc}"
+                log.debug("Gemini model discovery failed: %s", disc_exc)
+
+            if not discovered_model or discovered_model == resolved_primary:
+                detail = f"{first_err}; {discovery_err}" if discovery_err else first_err
+                raise RuntimeError(detail[:450]) from exc
+
+            try:
+                retry_response = active_client.models.generate_content(
+                    model=discovered_model,
+                    contents=contents,
+                    config=config,
+                )
+                return retry_response, discovered_model
+            except Exception as retry_exc:
+                log.debug("Gemini discovered model %s failed: %s", discovered_model, retry_exc)
+                err_msg = f"{first_err}; {discovered_model}: {type(retry_exc).__name__}: {retry_exc}"
+                raise RuntimeError(err_msg[:450]) from retry_exc
+
+        if _is_transient_gemini_error(exc):
+            lite_model = _read_cached_flash_model(prefer_lite=True) or DEFAULT_GEMINI_LITE_MODEL
+            if lite_model.lower() == resolved_primary.lower():
+                discovered_lite: Optional[str] = None
+                try:
+                    discovered_lite = discover_best_flash_model(
+                        active_client,
+                        force_refresh=True,
+                        exclude={resolved_primary},
+                        prefer_lite=True,
+                    )
+                except Exception as disc_exc:
+                    log.debug("Gemini flash-lite discovery failed: %s", disc_exc)
+                if not discovered_lite or discovered_lite.lower() == resolved_primary.lower():
+                    raise RuntimeError(first_err[:450]) from exc
+                lite_model = discovered_lite
+
+            log.warning(
+                "Gemini model %s hit transient error (%s); retrying once with %s",
+                resolved_primary,
+                exc,
+                lite_model,
+            )
+            try:
+                retry_response = active_client.models.generate_content(
+                    model=lite_model,
+                    contents=contents,
+                    config=config,
+                )
+                return retry_response, lite_model
+            except Exception as retry_exc:
+                second_err = f"{lite_model}: {type(retry_exc).__name__}: {retry_exc}"
+                log.debug("Gemini fallback model %s failed: %s", lite_model, retry_exc)
+                if _is_not_found_error(retry_exc):
+                    if _read_cached_flash_model(prefer_lite=True) == lite_model:
+                        _clear_cached_lite_model()
+                    discovered_lite = None
+                    discovery_err = None
+                    try:
+                        discovered_lite = discover_best_flash_model(
+                            active_client,
+                            force_refresh=True,
+                            exclude={resolved_primary, lite_model},
+                            prefer_lite=True,
+                        )
+                    except Exception as disc_exc:
+                        discovery_err = f"models.list(): {type(disc_exc).__name__}: {disc_exc}"
+                        log.debug("Gemini flash-lite model discovery failed: %s", disc_exc)
+
+                    if discovered_lite and discovered_lite.lower() not in {
+                        resolved_primary.lower(),
+                        lite_model.lower(),
+                    }:
+                        try:
+                            lite_retry_resp = active_client.models.generate_content(
+                                model=discovered_lite,
+                                contents=contents,
+                                config=config,
+                            )
+                            return lite_retry_resp, discovered_lite
+                        except Exception as disc_retry_exc:
+                            err_msg = (
+                                f"{first_err}; {second_err}; "
+                                f"{discovered_lite}: {type(disc_retry_exc).__name__}: {disc_retry_exc}"
+                            )
+                            raise RuntimeError(err_msg[:450]) from disc_retry_exc
+
+                    detail = (
+                        f"{first_err}; {second_err}; {discovery_err}"
+                        if discovery_err
+                        else f"{first_err}; {second_err}"
+                    )
+                    raise RuntimeError(detail[:450]) from retry_exc
+
+                err_msg = f"{first_err}; {second_err}"
+                raise RuntimeError(err_msg[:450]) from retry_exc
+
+        raise RuntimeError(first_err[:450]) from exc
+
+
 def _call_gemini(
     contents: list[Any],
     *,
@@ -1137,127 +1433,8 @@ def _call_gemini(
             response_schema=_GeminiExtractionSchema,
             temperature=0.2,
         )
-        primary_model = _resolve_primary_model()
-        try:
-            response = active_client.models.generate_content(
-                model=primary_model,
-                contents=contents,
-                config=config,
-            )
-            return _extract_response_payload(response), primary_model
-        except Exception as exc:
-            first_err = f"{primary_model}: {type(exc).__name__}: {exc}"
-            log.debug("Gemini model %s failed: %s", primary_model, exc)
-            if _is_not_found_error(exc):
-                if _read_cached_flash_model() == primary_model:
-                    reset_gemini_model_cache(clear_disk=True)
-
-                discovered_model: Optional[str] = None
-                discovery_err: Optional[str] = None
-                try:
-                    discovered_model = discover_best_flash_model(
-                        active_client,
-                        force_refresh=True,
-                        exclude={primary_model},
-                    )
-                except Exception as disc_exc:
-                    discovery_err = f"models.list(): {type(disc_exc).__name__}: {disc_exc}"
-                    log.debug("Gemini model discovery failed: %s", disc_exc)
-
-                if not discovered_model or discovered_model == primary_model:
-                    detail = f"{first_err}; {discovery_err}" if discovery_err else first_err
-                    raise RuntimeError(detail[:450]) from exc
-
-                try:
-                    retry_response = active_client.models.generate_content(
-                        model=discovered_model,
-                        contents=contents,
-                        config=config,
-                    )
-                    return _extract_response_payload(retry_response), discovered_model
-                except Exception as retry_exc:
-                    log.debug("Gemini discovered model %s failed: %s", discovered_model, retry_exc)
-                    err_msg = f"{first_err}; {discovered_model}: {type(retry_exc).__name__}: {retry_exc}"
-                    raise RuntimeError(err_msg[:450]) from retry_exc
-
-            if _is_transient_gemini_error(exc):
-                lite_model = _read_cached_flash_model(prefer_lite=True) or DEFAULT_GEMINI_LITE_MODEL
-                if lite_model.lower() == primary_model.lower():
-                    discovered_lite: Optional[str] = None
-                    try:
-                        discovered_lite = discover_best_flash_model(
-                            active_client,
-                            force_refresh=True,
-                            exclude={primary_model},
-                            prefer_lite=True,
-                        )
-                    except Exception as disc_exc:
-                        log.debug("Gemini flash-lite discovery failed: %s", disc_exc)
-                    if not discovered_lite or discovered_lite.lower() == primary_model.lower():
-                        raise RuntimeError(first_err[:450]) from exc
-                    lite_model = discovered_lite
-
-                log.warning(
-                    "Gemini model %s hit transient error (%s); retrying once with %s",
-                    primary_model,
-                    exc,
-                    lite_model,
-                )
-                try:
-                    retry_response = active_client.models.generate_content(
-                        model=lite_model,
-                        contents=contents,
-                        config=config,
-                    )
-                    return _extract_response_payload(retry_response), lite_model
-                except Exception as retry_exc:
-                    second_err = f"{lite_model}: {type(retry_exc).__name__}: {retry_exc}"
-                    log.debug("Gemini fallback model %s failed: %s", lite_model, retry_exc)
-                    if _is_not_found_error(retry_exc):
-                        if _read_cached_flash_model(prefer_lite=True) == lite_model:
-                            _clear_cached_lite_model()
-                        discovered_lite = None
-                        discovery_err = None
-                        try:
-                            discovered_lite = discover_best_flash_model(
-                                active_client,
-                                force_refresh=True,
-                                exclude={primary_model, lite_model},
-                                prefer_lite=True,
-                            )
-                        except Exception as disc_exc:
-                            discovery_err = f"models.list(): {type(disc_exc).__name__}: {disc_exc}"
-                            log.debug("Gemini flash-lite model discovery failed: %s", disc_exc)
-
-                        if discovered_lite and discovered_lite.lower() not in {
-                            primary_model.lower(),
-                            lite_model.lower(),
-                        }:
-                            try:
-                                lite_retry_resp = active_client.models.generate_content(
-                                    model=discovered_lite,
-                                    contents=contents,
-                                    config=config,
-                                )
-                                return _extract_response_payload(lite_retry_resp), discovered_lite
-                            except Exception as disc_retry_exc:
-                                err_msg = (
-                                    f"{first_err}; {second_err}; "
-                                    f"{discovered_lite}: {type(disc_retry_exc).__name__}: {disc_retry_exc}"
-                                )
-                                raise RuntimeError(err_msg[:450]) from disc_retry_exc
-
-                        detail = (
-                            f"{first_err}; {second_err}; {discovery_err}"
-                            if discovery_err
-                            else f"{first_err}; {second_err}"
-                        )
-                        raise RuntimeError(detail[:450]) from retry_exc
-
-                    err_msg = f"{first_err}; {second_err}"
-                    raise RuntimeError(err_msg[:450]) from retry_exc
-
-            raise RuntimeError(first_err[:450]) from exc
+        response, used_model = _invoke_with_failover(active_client, contents, config)
+        return _extract_response_payload(response), used_model
     finally:
         if local_client is not None and hasattr(local_client, "close"):
             try:
@@ -1273,6 +1450,100 @@ def _call_gemini_structured(
     client: Any = None,
 ) -> tuple[dict[str, Any], str]:
     return _call_gemini(contents, api_key=api_key, client=client)
+
+
+def _call_gemini_grounded(
+    contents: list[Any],
+    *,
+    api_key: str,
+    client: Any = None,
+    preferred_model: Optional[str] = None,
+) -> tuple[dict[str, Any], str, bool, Optional[str]]:
+    """Call Gemini with Google Search grounding, falling back cleanly to structured JSON."""
+    from google import genai
+    from google.genai import types
+
+    local_client = None
+    active_client = client
+    if active_client is None:
+        local_client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=GEMINI_HTTP_TIMEOUT_MS),
+        )
+        active_client = local_client
+
+    try:
+        search_tools = [{"google_search": {}}]
+        # Attempt 1: Google Search grounding + structured JSON schema
+        cfg_grounded_json = types.GenerateContentConfig(
+            tools=search_tools,
+            response_mime_type="application/json",
+            response_schema=_GeminiEnrichmentSchema,
+            temperature=0.2,
+        )
+        try:
+            resp, used_model = _invoke_with_failover(
+                active_client,
+                contents,
+                cfg_grounded_json,
+                primary_model=preferred_model,
+            )
+            payload = _extract_response_payload(resp)
+            return payload, used_model, True, _extract_grounding_url(resp)
+        except Exception as exc:
+            if _is_tools_json_conflict_error(exc):
+                # Attempt 2: Google Search grounding without response_mime_type/schema
+                cfg_grounded_text = types.GenerateContentConfig(
+                    tools=search_tools,
+                    temperature=0.2,
+                )
+                try:
+                    resp2, used_model2 = _invoke_with_failover(
+                        active_client,
+                        contents,
+                        cfg_grounded_text,
+                        primary_model=preferred_model,
+                    )
+                    payload2 = _extract_response_payload(resp2)
+                    return payload2, used_model2, True, _extract_grounding_url(resp2)
+                except Exception as exc2:
+                    if not (
+                        isinstance(exc2, ValueError)
+                        or _is_grounding_unsupported_error(exc2)
+                    ):
+                        raise
+                    log.debug(
+                        "Grounded plain-text lookup fell back to standard structured JSON: %s",
+                        exc2,
+                    )
+            elif _is_grounding_unsupported_error(exc):
+                log.debug(
+                    "Google Search grounding unsupported; falling back to structured JSON: %s",
+                    exc,
+                )
+            else:
+                raise
+
+        # Attempt 3: Standard structured JSON without Google Search grounding
+        cfg_standard = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=_GeminiEnrichmentSchema,
+            temperature=0.2,
+        )
+        resp3, used_model3 = _invoke_with_failover(
+            active_client,
+            contents,
+            cfg_standard,
+            primary_model=preferred_model,
+        )
+        payload3 = _extract_response_payload(resp3)
+        return payload3, used_model3, False, None
+    finally:
+        if local_client is not None and hasattr(local_client, "close"):
+            try:
+                local_client.close()
+            except Exception:
+                pass
 
 
 def _build_result_from_gemini_payload(
@@ -1673,9 +1944,218 @@ def fallback_inspect_url_fast(
     )
 
 
+def fallback_enrich_garment_fast(
+    brand: str,
+    title: str,
+    category: Optional[str] = None,
+    *,
+    fallback_reason: Optional[str] = None,
+) -> GarmentInspectionResult:
+    """Immediate deterministic enrichment fallback when Gemini or Search Grounding is unavailable."""
+    clean_brand = (brand or "").strip()
+    clean_title = (title or "").strip()
+    if not clean_brand and not clean_title:
+        raise ValueError("Please enter a brand or garment title to enrich.")
+
+    combined = " ".join(part for part in (clean_brand, clean_title) if part)
+    det_brand, sub_range, det_brand_conf = _detect_brand_and_subrange(combined)
+    out_brand = clean_brand or det_brand
+    brand_conf = 90 if clean_brand else det_brand_conf
+
+    raw_cat = category.strip() if isinstance(category, str) and category.strip() else ""
+    cls_cat = classify_category(clean_title, clean_brand)
+    if raw_cat:
+        out_cat = normalize_inspector_category(raw_cat)
+        cat_conf = 82
+    elif cls_cat != "other":
+        out_cat = normalize_inspector_category(cls_cat)
+        cat_conf = 74
+    else:
+        out_cat = "knitwear_top"
+        cat_conf = 35
+
+    parsed_fabric = extract_fabric(combined)
+    typical_comp, typical_desc = _CATEGORY_TYPICAL_FABRIC[out_cat]
+    if parsed_fabric:
+        fabric_comp = parsed_fabric
+        fabric_conf = 72
+        desc = (
+            f"{out_brand} {out_cat.replace('_', ' ')} featuring {parsed_fabric}."
+            if out_brand
+            else f"{out_cat.replace('_', ' ').title()} featuring {parsed_fabric}."
+        )
+    else:
+        fabric_comp = typical_comp
+        fabric_conf = 32
+        desc = typical_desc
+
+    out_title = clean_title or f"{out_brand} {out_cat.replace('_', ' ').title()}".strip()
+    title_conf = 85 if clean_title else 45
+    return GarmentInspectionResult(
+        title=out_title,
+        brand=out_brand,
+        sub_range=sub_range,
+        category=out_cat,
+        estimated_size="",
+        fabric_composition=fabric_comp,
+        description=desc,
+        title_confidence=title_conf,
+        brand_confidence=brand_conf,
+        category_confidence=cat_conf,
+        size_confidence=0,
+        fabric_confidence=fabric_conf,
+        reasoning_notes=_format_fallback_note(fallback_reason),
+        matched_url=None,
+        grounded=False,
+        source="local_fallback",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+def enrich_garment_from_details(
+    brand: str,
+    title: str,
+    category: Optional[str] = None,
+    image_bytes: Optional[bytes] = None,
+    *,
+    api_key: Optional[str] = None,
+    client: Any = None,
+    preferred_model: Optional[str] = None,
+) -> GarmentInspectionResult:
+    """Look up real product listing details via Gemini Google Search grounding (or structured fallback)."""
+    clean_brand = (brand or "").strip()
+    clean_title = (title or "").strip()
+    clean_cat = category.strip() if isinstance(category, str) and category.strip() else ""
+    if not clean_brand and not clean_title:
+        raise ValueError("Please enter a brand or garment title to enrich.")
+
+    key = _resolve_api_key(api_key)
+    if client is not None or key:
+        from google.genai import types
+
+        query_label = " ".join(part for part in (clean_brand, clean_title) if part)
+        cat_hint = normalize_inspector_category(clean_cat) if clean_cat else "auto"
+        prompt = (
+            "You are a menswear & apparel product research specialist.\n"
+            "Search online for the real official brand or retailer product listing matching:\n"
+            f"- Brand: {clean_brand or '(unspecified)'}\n"
+            f"- Item Title: {clean_title or '(unspecified)'}\n"
+            f"- Category Hint: {cat_hint}\n"
+            f"- Search Query Target: \"{query_label}\"\n\n"
+            "Rules:\n"
+            "- Keep the user's supplied brand and product identity intact rather than substituting another brand.\n"
+            "- Extract the real retail fabric/material composition and weave/construction summary.\n"
+            "- Output ONLY a single valid JSON object (no surrounding prose) with keys:\n"
+            "  title, brand, sub_range (or null), category (one of: knitwear_top, smart_trousers, "
+            "track_pants, footwear, outerwear, shirts, jeans, shorts, hoodie_sweatshirt, accessories), "
+            "fabric_composition, fabric_summary, description, matched_url (exact verified product URL or null), "
+            "title_confidence (0-100), brand_confidence (0-100), category_confidence (0-100), "
+            "fabric_confidence (0-100), reasoning_notes."
+        )
+        contents: list[Any] = []
+        if image_bytes:
+            gemini_bytes = _prepare_image_for_gemini(image_bytes)
+            contents.append(types.Part.from_bytes(data=gemini_bytes, mime_type="image/jpeg"))
+        contents.append(prompt)
+
+        try:
+            payload, used_model, was_grounded, grounding_url = _call_gemini_grounded(
+                contents,
+                api_key=key,
+                client=client,
+                preferred_model=preferred_model,
+            )
+            payload_brand = str(payload.get("brand") or "").strip()
+            out_brand = clean_brand or payload_brand
+            sub_range_raw = payload.get("sub_range")
+            sub_range = (
+                sub_range_raw.strip() or None
+                if isinstance(sub_range_raw, str)
+                else None
+            )
+            if (
+                clean_brand
+                and payload_brand
+                and payload_brand.lower() not in clean_brand.lower()
+                and clean_brand.lower() not in payload_brand.lower()
+            ):
+                # Do not adopt a sub_range belonging to a different rejected brand
+                sub_range = None
+
+            payload_title = str(payload.get("title") or "").strip()
+            out_title = clean_title or payload_title or "Inspected Garment"
+
+            raw_cat = str(payload.get("category") or clean_cat or "").strip()
+            out_cat = normalize_inspector_category(raw_cat)
+            matched_url = _normalize_http_url(payload.get("matched_url")) or grounding_url
+
+            fab_comp = str(payload.get("fabric_composition") or "").strip()
+            fab_summary = str(payload.get("fabric_summary") or "").strip()
+            desc = str(payload.get("description") or "").strip()
+            notes = str(payload.get("reasoning_notes") or "").strip()
+            if was_grounded:
+                if "ground" not in notes.lower() and "search" not in notes.lower():
+                    ground_note = (
+                        f"Verified via Google Search grounding ({matched_url})."
+                        if matched_url
+                        else "Verified via Google Search grounding."
+                    )
+                    notes = f"{ground_note} {notes}".strip()
+            elif "grounding" not in notes.lower():
+                fallback_note = "Search grounding unavailable — enriched via standard Gemini knowledge."
+                notes = f"{fallback_note} {notes}".strip()
+
+            default_brand_conf = 88 if clean_brand else 75
+            brand_conf = _clamp_conf(payload.get("brand_confidence"), default_brand_conf)
+            if clean_brand:
+                brand_conf = max(brand_conf, 85 if was_grounded else 80)
+
+            return GarmentInspectionResult(
+                title=out_title,
+                brand=out_brand,
+                sub_range=sub_range,
+                category=out_cat,
+                estimated_size="",
+                fabric_composition=fab_comp,
+                description=desc,
+                fabric_summary=fab_summary,
+                title_confidence=_clamp_conf(
+                    payload.get("title_confidence"), 88 if was_grounded else 80
+                ),
+                brand_confidence=brand_conf,
+                category_confidence=_clamp_conf(
+                    payload.get("category_confidence"), 86 if was_grounded else 78
+                ),
+                size_confidence=0,
+                fabric_confidence=_clamp_conf(
+                    payload.get("fabric_confidence"), 88 if was_grounded else 72
+                ),
+                reasoning_notes=notes,
+                matched_url=matched_url,
+                grounded=was_grounded,
+                source="gemini",
+                model_used=_normalize_model_name(used_model) or _resolve_primary_model(),
+            )
+        except Exception as exc:
+            err_detail = str(exc).strip() or type(exc).__name__
+            log.warning("Gemini grounded enrichment failed; using local fallback: %s", err_detail)
+            return fallback_enrich_garment_fast(
+                clean_brand,
+                clean_title,
+                category=clean_cat or None,
+                fallback_reason=f"Gemini API error: {err_detail[:320]}",
+            )
+
+    return fallback_enrich_garment_fast(
+        clean_brand,
+        clean_title,
+        category=clean_cat or None,
+        fallback_reason=NO_API_KEY_MESSAGE,
+    )
+
+
 def inspect_garment_image(
     image_bytes: bytes,
     filename: str = "",
@@ -1684,11 +2164,13 @@ def inspect_garment_image(
     use_vision_hints: bool = True,
     vision_engine: Optional[FashionSigLIPEngine] = None,
     client: Any = None,
+    auto_enrich: bool = True,
 ) -> GarmentInspectionResult:
-    """Inspect a garment image via Gemini Flash (with self-healing discovery), falling back locally offline."""
+    """Inspect a garment image via Gemini Flash (plus grounded online lookup), falling back locally offline."""
     key = _resolve_api_key(api_key)
 
     if client is not None or key:
+        from google import genai
         from google.genai import types
 
         gemini_bytes = _prepare_image_for_gemini(image_bytes)
@@ -1702,13 +2184,94 @@ def inspect_garment_image(
             types.Part.from_bytes(data=gemini_bytes, mime_type="image/jpeg"),
             prompt,
         ]
+        local_client = None
+        active_client = client
+        if active_client is None:
+            local_client = genai.Client(
+                api_key=key,
+                http_options=types.HttpOptions(timeout=GEMINI_HTTP_TIMEOUT_MS),
+            )
+            active_client = local_client
         try:
-            call_out = _call_gemini_structured(contents, api_key=key, client=client)
+            call_out = _call_gemini_structured(contents, api_key=key, client=active_client)
             if isinstance(call_out, tuple):
                 payload, used_model = call_out
             else:
                 payload, used_model = call_out, _resolve_primary_model()
-            return _build_result_from_gemini_payload(payload, model_used=used_model)
+            initial = _build_result_from_gemini_payload(payload, model_used=used_model)
+
+            identified_brand = initial.brand_display or initial.brand
+            should_enrich = (
+                auto_enrich
+                and initial.source == "gemini"
+                and bool(identified_brand)
+                and bool(initial.title)
+                and initial.title not in ("Uploaded Garment", "Inspected Garment")
+                and initial.brand_confidence >= 55
+                and initial.title_confidence >= 55
+            )
+            if should_enrich:
+                try:
+                    enriched = enrich_garment_from_details(
+                        identified_brand,
+                        initial.title,
+                        category=initial.category,
+                        image_bytes=gemini_bytes,
+                        api_key=key,
+                        client=active_client,
+                        preferred_model=initial.model_used,
+                    )
+                except Exception as enrich_exc:
+                    log.debug("Auto grounded enrichment skipped after error: %s", enrich_exc)
+                else:
+                    if enriched.source == "gemini":
+                        use_enriched_cat = enriched.category_confidence >= initial.category_confidence
+                        notes_parts = [
+                            p
+                            for p in (initial.reasoning_notes, enriched.reasoning_notes)
+                            if p
+                        ]
+                        return GarmentInspectionResult(
+                            title=initial.title,
+                            brand=initial.brand,
+                            sub_range=initial.sub_range or enriched.sub_range,
+                            brand_display=initial.brand_display,
+                            category=enriched.category if use_enriched_cat else initial.category,
+                            estimated_size=initial.estimated_size,
+                            fabric_composition=enriched.fabric_composition or initial.fabric_composition,
+                            description=enriched.description or initial.description,
+                            fabric_summary=enriched.fabric_summary or initial.fabric_summary,
+                            title_confidence=(
+                                max(initial.title_confidence, enriched.title_confidence)
+                                if enriched.grounded
+                                else initial.title_confidence
+                            ),
+                            brand_confidence=(
+                                max(initial.brand_confidence, enriched.brand_confidence)
+                                if enriched.grounded
+                                else initial.brand_confidence
+                            ),
+                            category_confidence=(
+                                enriched.category_confidence
+                                if use_enriched_cat
+                                else initial.category_confidence
+                            ),
+                            size_confidence=initial.size_confidence,
+                            fabric_confidence=(
+                                max(initial.fabric_confidence, enriched.fabric_confidence)
+                                if enriched.grounded and enriched.fabric_composition
+                                else (enriched.fabric_confidence or initial.fabric_confidence)
+                            ),
+                            reasoning_notes=" ".join(dict.fromkeys(notes_parts)),
+                            price=initial.price,
+                            image_url=initial.image_url,
+                            matched_url=enriched.matched_url,
+                            grounded=enriched.grounded,
+                            source="gemini",
+                            model_used=enriched.model_used or initial.model_used,
+                        )
+
+            return initial
         except Exception as exc:
             err_detail = str(exc).strip() or type(exc).__name__
             log.warning("Gemini image inspection failed; using local fallback: %s", err_detail)
@@ -1720,6 +2283,12 @@ def inspect_garment_image(
                 vision_engine=vision_engine,
                 fallback_reason=f"Gemini API error: {err_detail[:320]}",
             )
+        finally:
+            if local_client is not None and hasattr(local_client, "close"):
+                try:
+                    local_client.close()
+                except Exception:
+                    pass
 
     pil_img = _decode_rgb_image(image_bytes)
     return _fallback_inspect_image(

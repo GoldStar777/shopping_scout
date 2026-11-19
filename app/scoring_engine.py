@@ -62,10 +62,12 @@ from app.ingestor import get_90_day_low, get_90_day_lows
 from app.vision_engine import (
     DEFAULT_ANCHOR_DIR,
     DEFAULT_CACHE_PATH,
+    WISHLIST_TASTE_WEIGHT,
     FashionSigLIPEngine,
     bytes_to_embedding,
     compute_visual_similarity,
     compute_weighted_anchor_vectors,
+    compute_weighted_wishlist_vectors,
     embed_products_batch,
     embedding_to_bytes,
     get_positive_taste_centroid,
@@ -1727,6 +1729,9 @@ def _compute_anchor_centroid(
         profile=profile,
         engine=vision_engine,
     )
+    weighted_vecs.extend(
+        compute_weighted_wishlist_vectors(session, weight=WISHLIST_TASTE_WEIGHT)
+    )
     if not weighted_vecs:
         return None
     acc = np.zeros_like(weighted_vecs[0][0], dtype=np.float32)
@@ -1781,7 +1786,7 @@ def update_rocchio_taste_vector(
         if fb.action == FeedbackAction.OWNED:
             pos_vecs.append(vec * 1.5)
         elif fb.action == FeedbackAction.SAVE:
-            pos_vecs.append(vec * 1.0)
+            pos_vecs.append(vec * WISHLIST_TASTE_WEIGHT)
         elif fb.action == FeedbackAction.PASS:
             reason = (fb.reason or "").strip().lower()
             # Visual/fabric passes push the taste vector harder than pure price passes

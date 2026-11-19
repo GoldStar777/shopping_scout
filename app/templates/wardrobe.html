@@ -22,6 +22,8 @@
         hx-target="#wardrobe-items-section"
         hx-swap="innerHTML"
         hx-indicator="#wardrobe-upload-spinner"
+        data-wardrobe-add-form
+        novalidate
         class="space-y-3"
       >
         <!-- Drag & Drop Photo Zone -->
@@ -64,13 +66,6 @@
                 <div data-dropzone-filename class="text-xs font-medium text-slate-800 truncate"></div>
                 <div class="text-[10px] text-slate-500">Ready to save · drop another file to replace</div>
               </div>
-              <button
-                type="button"
-                data-dropzone-clear
-                class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-600 cursor-pointer"
-              >
-                Clear
-              </button>
             </div>
 
             <div data-dropzone-status class="hidden mt-2 text-[11px] font-medium text-indigo-700 animate-pulse">
@@ -113,13 +108,25 @@
               <span class="font-semibold text-slate-600">AI Fabric:</span>
               <span data-ai-fabric-pill-text></span>
             </span>
+            <button
+              type="button"
+              data-copy-fabric-btn
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[10px] font-medium cursor-pointer transition"
+            >
+              + Copy to Notes
+            </button>
             <span data-conf-badge="fabric" class="hidden"></span>
+          </div>
+          <div data-ai-matched-url-wrap class="hidden flex items-center gap-1.5 text-[10px] text-indigo-700">
+            <span class="font-semibold shrink-0">Verified listing:</span>
+            <a data-ai-matched-url-link href="#" target="_blank" rel="noopener noreferrer" class="underline truncate"></a>
           </div>
         </div>
 
         <div class="relative" data-ai-lock-container>
           <fieldset data-ai-fieldset class="space-y-3 transition-opacity duration-150">
             <input type="hidden" name="fabric_summary" value="" />
+            <input type="hidden" name="confirm_unknown_brand" value="" />
 
             <div>
               <div class="flex items-center justify-between gap-1.5 mb-1">
@@ -162,6 +169,17 @@
               </div>
             </div>
 
+            <div class="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                data-enrich-btn
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[11px] font-medium cursor-pointer transition"
+              >
+                🔎 Re-enrich from Brand/Title
+              </button>
+              <span class="text-[10px] text-slate-400">Pull verified fabric online after editing Brand/Name</span>
+            </div>
+
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
                 <div class="flex items-center justify-between gap-1 mb-1">
@@ -172,6 +190,7 @@
                   name="category"
                   class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
                 >
+                  <option value="" selected>Select category…</option>
                   {% for cat in wardrobe_categories %}
                   <option value="{{ cat }}">{{ cat.replace('_', ' ').title() }}</option>
                   {% endfor %}
@@ -183,8 +202,9 @@
                   name="fit_rating"
                   class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
                 >
+                  <option value="" selected>Select fit rating…</option>
                   {% for score, code, label in fit_rating_options %}
-                  <option value="{{ score }}"{% if score == 5 %} selected{% endif %}>{{ label }}</option>
+                  <option value="{{ score }}">{{ label }}</option>
                   {% endfor %}
                 </select>
               </div>
@@ -214,16 +234,33 @@
               ></textarea>
             </div>
 
-            <button
-              type="submit"
-              class="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium shadow-xs cursor-pointer transition"
-            >
-              <svg id="wardrobe-upload-spinner" class="htmx-indicator animate-spin h-3.5 w-3.5 text-white" viewBox="0 0 24 24" fill="none">
-                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
-              </svg>
-              <span>Add Owned Item &amp; Save to Wardrobe</span>
-            </button>
+            <div
+              data-form-validation-box
+              role="alert"
+              aria-live="polite"
+              class="hidden rounded-xl border px-3 py-2 text-[11px] leading-snug"
+            ></div>
+
+            <div class="flex items-center gap-2 pt-0.5" data-form-action-bar>
+              <button
+                type="button"
+                data-clear-all-btn
+                class="hidden px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-medium cursor-pointer shrink-0 transition"
+              >
+                Clear All
+              </button>
+              <button
+                type="submit"
+                data-wardrobe-submit-btn
+                class="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium shadow-xs cursor-pointer transition"
+              >
+                <svg id="wardrobe-upload-spinner" class="htmx-indicator animate-spin h-3.5 w-3.5 text-white" viewBox="0 0 24 24" fill="none">
+                  <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                  <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+                </svg>
+                <span data-wardrobe-submit-label>Add Owned Item &amp; Save to Wardrobe</span>
+              </button>
+            </div>
           </fieldset>
 
           <div

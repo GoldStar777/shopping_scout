@@ -462,12 +462,13 @@ def _():
             with TestClient(app) as client:
                 eng = app.state.engine
 
-                # 1) Uniqlo removed; Adidas has no photo & renders Fit Benchmark Only badge
+                # 1) Uniqlo removed; Adidas has no photo & renders uniform No Photo · Fit Reference Only badge
                 w_resp = client.get("/wardrobe")
                 assert w_resp.status_code == 200
                 assert "Uniqlo Pleated Wide-Tapered Trousers" not in w_resp.text
                 assert "Adidas Woven Mesh-Lined Tracksuit Bottoms" in w_resp.text
-                assert "Fit Benchmark Only (No Photo)" in w_resp.text
+                assert "No Photo · Fit Reference Only" in w_resp.text
+                assert "Benchmark Anchor" not in w_resp.text
                 assert "anchor_04_" not in w_resp.text
                 assert "anchor_02_" not in w_resp.text
                 assert 'name="use_as_visual_anchor"' not in w_resp.text
@@ -517,7 +518,7 @@ def _():
                 )
                 assert add_no_photo.status_code == 200
                 assert "Charcoal Pleated Chinos" in add_no_photo.text
-                assert "Fit Benchmark Only (No Photo)" in add_no_photo.text
+                assert "No Photo · Fit Reference Only" in add_no_photo.text
 
                 with Session(eng) as s:
                     chinos = s.execute(
