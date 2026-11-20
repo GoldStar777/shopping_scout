@@ -13,7 +13,6 @@ Privacy rule (AGENT_RULES.md §3):
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import logging
@@ -533,8 +532,7 @@ def compute_engine_badge(
     model_used: Optional[str] = None,
 ) -> str:
     """Return a concise UI badge identifying which tier answered inspection."""
-    if cached:
-        return "⚡ Cached"
+    del cached
     if source == "gemini":
         return "☁️ Gemini Flash (Free Tier)"
     if source == "local_vlm":
@@ -578,9 +576,7 @@ class GarmentInspectionResult(BaseModel):
 
     @property
     def engine_badge(self) -> str:
-        return compute_engine_badge(
-            self.source, cached=self.cached, model_used=self.model_used
-        )
+        return compute_engine_badge(self.source, model_used=self.model_used)
 
     @model_validator(mode="after")
     def _populate_derived_fields(self) -> "GarmentInspectionResult":
@@ -884,62 +880,14 @@ def _vision_category_hint(
 
 
 # ---------------------------------------------------------------------------
-# Persistent Local SQLite Cache (data/inspector_cache.sqlite)
+# Persistent Local SQLite Cache (data/inspector_cache.sqlite — brand size guides only)
 # ---------------------------------------------------------------------------
 def _utc_iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _normalize_enrichment_key(brand: str, title: str) -> tuple[str, str]:
-    b_raw = re.sub(r"\s+", " ", (brand or "").strip().lower())
-    b_norm = normalize_brand_key(b_raw) or b_raw
-    t_norm = re.sub(r"\s+", " ", (title or "").strip().lower())
-    if b_raw and t_norm:
-        prefixes = {b_raw}
-        canon = re.sub(r"\s+", " ", canonical_brand_display(brand).strip().lower())
-        if canon:
-            prefixes.add(canon)
-        for pref in sorted(prefixes, key=len, reverse=True):
-            if t_norm.startswith(pref):
-                rest = re.sub(r"^[\s\-–—:|/]+", "", t_norm[len(pref):]).strip()
-                if rest:
-                    t_norm = rest
-                    break
-    return b_norm, t_norm
-
-
-def _enrichment_cache_keys(
-    brand: str, title: str, image_hash: Optional[str] = None
-) -> tuple[str, str]:
-    b_norm, t_norm = _normalize_enrichment_key(brand, title)
-    img_key = (image_hash or "").strip().lower()[:16]
-    if img_key:
-        t_norm = f"{t_norm}#img:{img_key}" if t_norm else f"#img:{img_key}"
-    return b_norm, t_norm
-
-
-def _is_degraded_inspection_result(result: GarmentInspectionResult) -> bool:
-    """Return True if an inspection result came from an API error or local fallback."""
-    notes_low = (result.reasoning_notes or "").strip().lower()
-    if "gemini api error" in notes_low:
-        return True
-    if notes_low.startswith("gemini api error:") or notes_low.startswith("local fallback used"):
-        return True
-    return False
-
-
-def _is_cacheable_inspection_result(result: GarmentInspectionResult) -> bool:
-    """Only cache clean cloud Gemini results in image_inspection_cache."""
-    return result.source == "gemini" and not _is_degraded_inspection_result(result)
-
-
-def _url_cache_key(canonical: str) -> str:
-    """Compute a deterministic cache key for canonical product URLs."""
-    return f"url:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
-
-
 class InspectorCache:
-    """Thread-safe persistent SQLite cache preventing duplicate Gemini API calls."""
+    """Thread-safe persistent SQLite cache strictly for brand size guides (brand_size_guide_cache)."""
 
     def __init__(self, db_path: Path | str | None = None):
         self.db_path = Path(db_path) if db_path is not None else INSPECTOR_CACHE_PATH
@@ -952,63 +900,13 @@ class InspectorCache:
         conn.execute("PRAGMA journal_mode=WAL")
         return conn
 
-    def _purge_degraded_image_rows(self, conn: sqlite3.Connection) -> int:
-        rows = conn.execute(
-            """
-            SELECT image_sha256, result_json
-            FROM image_inspection_cache
-            WHERE source != 'gemini'
-               OR LOWER(result_json) LIKE '%gemini api error%'
-               OR LOWER(result_json) LIKE '%local fallback used%'
-            """
-        ).fetchall()
-        bad_keys: list[tuple[str]] = []
-        for sha_key, raw_json in rows:
-            if not raw_json:
-                bad_keys.append((sha_key,))
-                continue
-            try:
-                res = GarmentInspectionResult.model_validate_json(raw_json)
-            except Exception:
-                bad_keys.append((sha_key,))
-                continue
-            if not _is_cacheable_inspection_result(res):
-                bad_keys.append((sha_key,))
-        if bad_keys:
-            conn.executemany(
-                "DELETE FROM image_inspection_cache WHERE image_sha256 = ?",
-                bad_keys,
-            )
-        return len(bad_keys)
-
     def _init_schema(self) -> None:
         with self._lock:
             conn = self._connect()
             try:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS image_inspection_cache (
-                        image_sha256 TEXT PRIMARY KEY,
-                        result_json TEXT NOT NULL,
-                        source TEXT NOT NULL,
-                        model_used TEXT,
-                        updated_at TEXT NOT NULL
-                    )
-                    """
-                )
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS product_enrichment_cache (
-                        brand_norm TEXT NOT NULL,
-                        title_norm TEXT NOT NULL,
-                        result_json TEXT NOT NULL,
-                        source TEXT NOT NULL,
-                        model_used TEXT,
-                        updated_at TEXT NOT NULL,
-                        PRIMARY KEY (brand_norm, title_norm)
-                    )
-                    """
-                )
+                conn.execute("DROP TABLE IF EXISTS image_inspection_cache")
+                conn.execute("DROP TABLE IF EXISTS product_enrichment_cache")
+                conn.execute("DROP TABLE IF EXISTS web_lookup_cache")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS brand_size_guide_cache (
@@ -1021,182 +919,6 @@ class InspectorCache:
                         PRIMARY KEY (brand_norm, category_norm, size_norm)
                     )
                     """
-                )
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS web_lookup_cache (
-                        brand_norm TEXT NOT NULL,
-                        title_norm TEXT NOT NULL,
-                        lookup_json TEXT NOT NULL,
-                        updated_at TEXT NOT NULL,
-                        PRIMARY KEY (brand_norm, title_norm)
-                    )
-                    """
-                )
-                self._purge_degraded_image_rows(conn)
-                conn.commit()
-            finally:
-                conn.close()
-
-    def get_image_result(self, image_sha256: str) -> Optional[GarmentInspectionResult]:
-        key = (image_sha256 or "").strip().lower()
-        if not key:
-            return None
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT result_json FROM image_inspection_cache WHERE image_sha256 = ?",
-                    (key,),
-                ).fetchone()
-                if not row or not row[0]:
-                    return None
-                try:
-                    res = GarmentInspectionResult.model_validate_json(row[0])
-                except Exception:
-                    conn.execute(
-                        "DELETE FROM image_inspection_cache WHERE image_sha256 = ?",
-                        (key,),
-                    )
-                    conn.commit()
-                    return None
-                if not _is_cacheable_inspection_result(res):
-                    conn.execute(
-                        "DELETE FROM image_inspection_cache WHERE image_sha256 = ?",
-                        (key,),
-                    )
-                    conn.commit()
-                    return None
-                return res
-            finally:
-                conn.close()
-
-    def set_image_result(self, image_sha256: str, result: GarmentInspectionResult) -> None:
-        key = (image_sha256 or "").strip().lower()
-        if not key or not _is_cacheable_inspection_result(result):
-            return
-        payload_json = result.model_copy(update={"cached": False}).model_dump_json()
-        now = _utc_iso_now()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO image_inspection_cache (
-                        image_sha256, result_json, source, model_used, updated_at
-                    ) VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(image_sha256) DO UPDATE SET
-                        result_json = excluded.result_json,
-                        source = excluded.source,
-                        model_used = excluded.model_used,
-                        updated_at = excluded.updated_at
-                    """,
-                    (key, payload_json, result.source, result.model_used, now),
-                )
-                conn.commit()
-            finally:
-                conn.close()
-
-    def get_enrichment_result(
-        self, brand: str, title: str, *, image_hash: Optional[str] = None
-    ) -> Optional[GarmentInspectionResult]:
-        b_norm, t_norm = _enrichment_cache_keys(brand, title, image_hash=image_hash)
-        if not b_norm and not t_norm:
-            return None
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT result_json FROM product_enrichment_cache "
-                    "WHERE brand_norm = ? AND title_norm = ?",
-                    (b_norm, t_norm),
-                ).fetchone()
-            finally:
-                conn.close()
-        if not row or not row[0]:
-            return None
-        try:
-            res = GarmentInspectionResult.model_validate_json(row[0])
-            return res if (res.source in ("gemini", "local_vlm") or res.grounded) else None
-        except Exception:
-            return None
-
-    def set_enrichment_result(
-        self,
-        brand: str,
-        title: str,
-        result: GarmentInspectionResult,
-        *,
-        image_hash: Optional[str] = None,
-    ) -> None:
-        b_norm, t_norm = _enrichment_cache_keys(brand, title, image_hash=image_hash)
-        if (not b_norm and not t_norm) or (
-            result.source not in ("gemini", "local_vlm") and not result.grounded
-        ):
-            return
-        payload_json = result.model_copy(update={"cached": False}).model_dump_json()
-        now = _utc_iso_now()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO product_enrichment_cache (
-                        brand_norm, title_norm, result_json, source, model_used, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(brand_norm, title_norm) DO UPDATE SET
-                        result_json = excluded.result_json,
-                        source = excluded.source,
-                        model_used = excluded.model_used,
-                        updated_at = excluded.updated_at
-                    """,
-                    (b_norm, t_norm, payload_json, result.source, result.model_used, now),
-                )
-                conn.commit()
-            finally:
-                conn.close()
-
-    def get_web_lookup(self, brand: str, title: str) -> Optional[dict[str, Any]]:
-        b_norm, t_norm = _normalize_enrichment_key(brand, title)
-        if not b_norm and not t_norm:
-            return None
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT lookup_json FROM web_lookup_cache "
-                    "WHERE brand_norm = ? AND title_norm = ?",
-                    (b_norm, t_norm),
-                ).fetchone()
-            finally:
-                conn.close()
-        if not row or not row[0]:
-            return None
-        try:
-            data = json.loads(row[0])
-            return data if isinstance(data, dict) else None
-        except Exception:
-            return None
-
-    def set_web_lookup(self, brand: str, title: str, data: dict[str, Any]) -> None:
-        b_norm, t_norm = _normalize_enrichment_key(brand, title)
-        if (not b_norm and not t_norm) or not isinstance(data, dict):
-            return
-        payload_json = json.dumps(data, ensure_ascii=False)
-        now = _utc_iso_now()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO web_lookup_cache (
-                        brand_norm, title_norm, lookup_json, updated_at
-                    ) VALUES (?, ?, ?, ?)
-                    ON CONFLICT(brand_norm, title_norm) DO UPDATE SET
-                        lookup_json = excluded.lookup_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (b_norm, t_norm, payload_json, now),
                 )
                 conn.commit()
             finally:
@@ -2390,20 +2112,12 @@ def _free_web_product_lookup(
     http_client: Optional[httpx.Client] = None,
 ) -> Optional[dict[str, Any]]:
     """Zero-cost product lookup collecting top candidate product pages + images via DuckDuckGo HTML."""
+    del use_cache, cache_path
     clean_brand = (brand or "").strip()
     clean_title = (title or "").strip()
     if not clean_brand and not clean_title:
         return None
     effective_limit = max(1, int(max_results if max_results is not None else limit))
-
-    if use_cache:
-        cached = InspectorCache(cache_path).get_web_lookup(clean_brand, clean_title)
-        if (
-            cached is not None
-            and isinstance(cached.get("candidates"), list)
-            and len(cached["candidates"]) > 0
-        ):
-            return cached
 
     cfg = sources_cfg or load_sources()
     cat_hint = (
@@ -2708,8 +2422,6 @@ def _free_web_product_lookup(
         )
         if not has_signal:
             return None
-        if use_cache:
-            InspectorCache(cache_path).set_web_lookup(clean_brand, clean_title, out_data)
         return out_data
     finally:
         if own_client is not None:
@@ -3765,7 +3477,6 @@ def _finalize_enrichment_payload(
     use_cache: bool,
     cache_path: Optional[Path],
     visual_match_score: Optional[float] = None,
-    image_hash: Optional[str] = None,
 ) -> GarmentInspectionResult:
     candidates = (
         web_lookup.get("candidates")
@@ -3922,11 +3633,6 @@ def _finalize_enrichment_payload(
         use_cache=use_cache,
         cache_path=cache_path,
     )
-    if use_cache:
-        cache = InspectorCache(cache_path)
-        cache.set_enrichment_result(clean_brand, clean_title, res, image_hash=image_hash)
-        if not image_hash and (out_brand, out_title) != (clean_brand, clean_title):
-            cache.set_enrichment_result(out_brand, out_title, res)
     return res
 
 
@@ -3949,28 +3655,14 @@ def enrich_garment_from_details(
     vision_engine: Optional[FashionSigLIPEngine] = None,
     image_timeout: float = ENRICH_CANDIDATE_IMAGE_TIMEOUT_SECONDS,
 ) -> GarmentInspectionResult:
-    """Enrich product details via SQLite cache + visual web candidate ranking + Gemini or Local VLM."""
+    """Enrich product details fresh via free web lookup + visual candidate ranking + Gemini or Local VLM."""
+    del bypass_cache
     clean_brand = (brand or "").strip()
     clean_title = (title or "").strip()
     clean_cat = category.strip() if isinstance(category, str) and category.strip() else ""
     clean_size = (size_label or "").strip()
     if not clean_brand and not clean_title:
         raise ValueError("Please enter a brand or garment title to enrich.")
-
-    image_hash = hashlib.sha256(image_bytes).hexdigest()[:16] if image_bytes else None
-
-    if use_cache and not bypass_cache and ((clean_brand and clean_title) or image_hash):
-        cached_hit = InspectorCache(cache_path).get_enrichment_result(
-            clean_brand, clean_title, image_hash=image_hash
-        )
-        if cached_hit is not None:
-            res_cached = cached_hit.model_copy(update={"cached": True})
-            return _attach_size_guide_if_present(
-                res_cached,
-                size_override=clean_size or None,
-                use_cache=use_cache,
-                cache_path=cache_path,
-            )
 
     web_lookup: Optional[dict[str, Any]] = None
     if allow_web_lookup:
@@ -3980,8 +3672,6 @@ def enrich_garment_from_details(
                 clean_title,
                 limit=5,
                 category=clean_cat or None,
-                use_cache=use_cache and not bypass_cache,
-                cache_path=cache_path,
                 http_client=http_client,
             )
         except Exception as exc:
@@ -4132,7 +3822,6 @@ def enrich_garment_from_details(
                 use_cache=use_cache,
                 cache_path=cache_path,
                 visual_match_score=visual_match_score,
-                image_hash=image_hash,
             )
         except Exception as exc:
             if _is_rate_limit_error(exc):
@@ -4159,7 +3848,6 @@ def enrich_garment_from_details(
                 use_cache=use_cache,
                 cache_path=cache_path,
                 visual_match_score=visual_match_score,
-                image_hash=image_hash,
             )
 
     # Tier 4: Free web-scraped metadata + deterministic heuristics
@@ -4264,13 +3952,6 @@ def enrich_garment_from_details(
             raw_dict.get("title"),
         )
         fb_res = GarmentInspectionResult.model_validate(raw_dict)
-        if use_cache and has_hit and (clean_brand or clean_title):
-            InspectorCache(cache_path).set_enrichment_result(
-                clean_brand,
-                clean_title,
-                fb_res,
-                image_hash=image_hash,
-            )
     elif clean_size:
         fb_res = fb_res.model_copy(update={"estimated_size": clean_size})
 
@@ -4298,22 +3979,10 @@ def inspect_garment_image(
     allow_vlm_download: bool = False,
     trigger_vlm_bg_download: Optional[bool] = None,
 ) -> GarmentInspectionResult:
-    """3-Tier Zero-Billing Hybrid Inspector: Cache -> Pure Gemini Flash -> Local M3 VLM -> FashionSigLIP."""
-    del auto_enrich
+    """3-Tier Zero-Billing Hybrid Inspector: Pure Gemini Flash -> Local M3 VLM -> FashionSigLIP."""
+    del auto_enrich, bypass_cache
     if not image_bytes:
         raise ValueError("Empty image upload")
-
-    # Tier 1: Persistent SQLite SHA-256 Cache (0ms) — clean cloud Gemini results only
-    image_sha256 = hashlib.sha256(image_bytes).hexdigest()
-    if use_cache and not bypass_cache:
-        cached_hit = InspectorCache(cache_path).get_image_result(image_sha256)
-        if cached_hit is not None:
-            res_cached = cached_hit.model_copy(update={"cached": True})
-            return _attach_size_guide_if_present(
-                res_cached,
-                use_cache=use_cache,
-                cache_path=cache_path,
-            )
 
     key = _resolve_api_key(api_key)
     tier_note: Optional[str] = None
@@ -4367,9 +4036,6 @@ def inspect_garment_image(
                 use_cache=use_cache,
                 cache_path=cache_path,
             )
-
-            if use_cache and _is_cacheable_inspection_result(final_res):
-                InspectorCache(cache_path).set_image_result(image_sha256, final_res)
 
             return final_res
         except Exception as exc:
@@ -4441,6 +4107,7 @@ def inspect_garment_url(
     cache_path: Optional[Path] = None,
 ) -> GarmentInspectionResult:
     """Inspect a product URL via public metadata + Gemini Flash (with self-healing discovery), falling back offline."""
+    del bypass_cache
     raw_url = (url or "").strip()
     parsed = urlparse(raw_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -4450,17 +4117,6 @@ def inspect_garment_url(
     canon = canonical_url(raw_url)
     if is_blocked_domain(canon, cfg.blocked_domains):
         raise SourceBlocked(f"{domain_of(canon)} is in blocked_domains")
-
-    cache_key = _url_cache_key(canon)
-    if use_cache and not bypass_cache:
-        cached_hit = InspectorCache(cache_path).get_image_result(cache_key)
-        if cached_hit is not None:
-            res_cached = cached_hit.model_copy(update={"cached": True})
-            return _attach_size_guide_if_present(
-                res_cached,
-                use_cache=use_cache,
-                cache_path=cache_path,
-            )
 
     resolved_scraped = scraped
     if resolved_scraped is None and fetch_page:
@@ -4520,8 +4176,6 @@ def inspect_garment_url(
                 use_cache=use_cache,
                 cache_path=cache_path,
             )
-            if use_cache and _is_cacheable_inspection_result(res):
-                InspectorCache(cache_path).set_image_result(cache_key, res)
             return res
         except Exception as exc:
             if _is_rate_limit_error(exc):

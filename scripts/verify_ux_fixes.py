@@ -50,6 +50,7 @@ from app.ai_inspector import (  # noqa: E402
     _is_quota_exhausted_error,
     _prepare_image_for_gemini,
     _reconcile_category_with_fabric,
+    compute_engine_badge,
     discover_best_flash_model,
     enrich_garment_from_details,
     gemini_cooldown_remaining,
@@ -1491,7 +1492,7 @@ def _():
 
             mock_http = httpx.Client(transport=httpx.MockTransport(_mock_transport_handler))
             try:
-                # 1) Direct _free_web_product_lookup parses DuckDuckGo HTML redirect, skips ads/pinterest, caches SQLite
+                # 1) Direct _free_web_product_lookup parses DuckDuckGo HTML redirect, skips ads/pinterest, always runs fresh (no web_lookup_cache)
                 w1 = _free_web_product_lookup("Hollister", "Heavyweight Fleece Hoodie", http_client=mock_http)
                 assert w1 is not None
                 assert w1["matched_url"] == hollister_url
@@ -1500,7 +1501,19 @@ def _():
 
                 w2 = _free_web_product_lookup("Hollister", "Heavyweight Fleece Hoodie", http_client=mock_http)
                 assert w2 is not None and w2["matched_url"] == hollister_url
-                assert len(transport_calls) == 2, "2nd lookup must hit SQLite web_lookup_cache"
+                assert len(transport_calls) == 4, "2nd lookup must execute fresh (no web_lookup_cache)"
+                if ai_inspector.INSPECTOR_CACHE_PATH.is_file():
+                    c_web = sqlite3.connect(ai_inspector.INSPECTOR_CACHE_PATH)
+                    try:
+                        tables_web = {
+                            r[0]
+                            for r in c_web.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            ).fetchall()
+                        }
+                    finally:
+                        c_web.close()
+                    assert "web_lookup_cache" not in tables_web
 
                 # 2) enrich_garment_from_details uses free web lookup + pure Gemini (tools=None) & strict privacy
                 direct_client = _PureGeminiSpyClient()
@@ -1915,7 +1928,7 @@ def _():
             vlm_img = _png_bytes((18, 52, 84), (215, 195, 110))
             fallback_img = _png_bytes((85, 25, 35), (220, 220, 220))
 
-            # (a) Tier-1 cache hit & Tier-2 pure Gemini Vision (no google_search tools)
+            # (a) Tier-2 pure Gemini Vision (no google_search tools) always executes fresh (no image_inspection_cache)
             assert 'tools=[{"google_search"' not in (ROOT / "app" / "ai_inspector.py").read_text(encoding="utf-8")
             pure_spy = _PureVisionSpy()
             res1 = inspect_garment_image(
@@ -1938,7 +1951,7 @@ def _():
             assert res1.size_guide is not None
             assert 'Lyle & Scott Size M → Chest 96–101cm / 38–40"' in res1.size_guide.display_summary
 
-            # Repeat upload hits Tier-1 SHA-256 SQLite cache with 0 API calls
+            # Repeat upload executes fresh (no SHA-256 image cache) and keeps brand_size_guide_cache-only schema
             res2 = inspect_garment_image(
                 lyle_img,
                 "renamed_harrington.png",
@@ -1946,20 +1959,25 @@ def _():
                 client=pure_spy,
                 use_local_vlm=False,
             )
-            assert len(pure_spy.calls) == 1, "Repeat upload must hit Tier-1 SHA-256 cache with 0 API calls"
-            assert res2.cached is True
-            assert res2.engine_badge == "⚡ Cached"
+            assert len(pure_spy.calls) == 2, "Repeat upload must run fresh without image_inspection_cache"
+            assert res2.cached is False
+            assert res2.engine_badge == "☁️ Gemini Flash (Free Tier)"
             assert res2.source == "gemini"
             assert res2.title == res1.title
             assert res2.size_guide is not None
 
-            assert inspector_cache_db.is_file()
-            c_conn = sqlite3.connect(inspector_cache_db)
-            try:
-                img_cnt = c_conn.execute("SELECT COUNT(*) FROM image_inspection_cache").fetchone()[0]
-            finally:
-                c_conn.close()
-            assert img_cnt >= 1
+            if inspector_cache_db.is_file():
+                c_conn = sqlite3.connect(inspector_cache_db)
+                try:
+                    tbls_a = {
+                        r[0]
+                        for r in c_conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        ).fetchall()
+                    }
+                finally:
+                    c_conn.close()
+                assert tbls_a.issubset({"brand_size_guide_cache"}), tbls_a
 
             # (b) Tier-2 429 failover (3.5-flash-lite -> 3.8-flash) + 5-min cooldown when both hit 429
             failover_client = _RateLimitFailoverSpy(fail_both=False)
@@ -2077,20 +2095,20 @@ def _():
             assert 'Lyle & Scott Size M → Chest 96–101cm / 38–40"' in tier3_res.size_guide.display_summary
             assert len(vlm_calls) == 2
 
-            import hashlib
+            if inspector_cache_db.is_file():
+                c_vlm = sqlite3.connect(inspector_cache_db)
+                try:
+                    vlm_tbls = {
+                        r[0]
+                        for r in c_vlm.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        ).fetchall()
+                    }
+                finally:
+                    c_vlm.close()
+                assert "image_inspection_cache" not in vlm_tbls
 
-            vlm_sha = hashlib.sha256(vlm_img).hexdigest()
-            c_vlm = sqlite3.connect(inspector_cache_db)
-            try:
-                vlm_cached_cnt = c_vlm.execute(
-                    "SELECT COUNT(*) FROM image_inspection_cache WHERE image_sha256 = ?",
-                    (vlm_sha,),
-                ).fetchone()[0]
-            finally:
-                c_vlm.close()
-            assert vlm_cached_cnt == 0, "Tier-3 local_vlm fallback must NOT be written to image_inspection_cache"
-
-            # Repeat upload while still in cooldown does NOT hit Tier-1 cache; runs local VLM again
+            # Repeat upload while still in cooldown runs local VLM again
             tier3_repeat = inspect_garment_image(
                 vlm_img,
                 "IMG_4411_copy.png",
@@ -2341,13 +2359,17 @@ def _():
                 "<p>Fabric composition: 100% Cotton Twill shell, Cotton Tartan lining.</p>"
                 "</body></html>"
             )
-            mock_web_http = httpx.Client(
-                transport=httpx.MockTransport(
-                    lambda req: httpx.Response(200, text=ddg_lyle_html)
-                    if str(req.url).startswith(ai_inspector.DUCKDUCKGO_HTML_URL)
-                    else (httpx.Response(200, text=lyle_prod_html) if str(req.url) == lyle_url else httpx.Response(404))
-                )
-            )
+            web_requests: list[str] = []
+
+            def _lyle_web_handler(req: httpx.Request) -> httpx.Response:
+                web_requests.append(str(req.url))
+                if str(req.url).startswith(ai_inspector.DUCKDUCKGO_HTML_URL):
+                    return httpx.Response(200, text=ddg_lyle_html)
+                if str(req.url) == lyle_url:
+                    return httpx.Response(200, text=lyle_prod_html)
+                return httpx.Response(404)
+
+            mock_web_http = httpx.Client(transport=httpx.MockTransport(_lyle_web_handler))
             try:
                 res_web_enr = enrich_garment_from_details(
                     "Lyle & Scott",
@@ -2362,30 +2384,42 @@ def _():
                 )
                 assert len(skipped_spy.calls) == 0, "Enrichment must respect cooldown and still succeed via free web scrape!"
                 assert res_web_enr.grounded is True
+                assert res_web_enr.cached is False
                 assert res_web_enr.matched_url == lyle_url
                 assert "100% Cotton" in res_web_enr.fabric_composition
                 assert res_web_enr.size_guide is not None
+                first_web_calls = len(web_requests)
+                assert first_web_calls == 2
 
-                # Repeat enrich hits (brand, title) cache with 0 HTTP & 0 Gemini calls
-                res_web_cached = enrich_garment_from_details(
+                # Repeat enrich runs fresh (0 product_enrichment_cache / web_lookup_cache hits)
+                res_web_fresh = enrich_garment_from_details(
                     "Lyle & Scott",
                     "Harrington Jacket",
                     category="outerwear",
                     size_label="M",
                     api_key="fake-key",
                     client=skipped_spy,
-                    http_client=None,
-                    allow_web_lookup=False,
+                    http_client=mock_web_http,
+                    use_local_vlm=False,
+                    use_cache=True,
                 )
-                assert res_web_cached.cached is True
-                assert res_web_cached.engine_badge == "⚡ Cached"
-                c_conn2 = sqlite3.connect(inspector_cache_db)
-                try:
-                    enr_cnt = c_conn2.execute("SELECT COUNT(*) FROM product_enrichment_cache").fetchone()[0]
-                    web_cnt = c_conn2.execute("SELECT COUNT(*) FROM web_lookup_cache").fetchone()[0]
-                finally:
-                    c_conn2.close()
-                assert enr_cnt >= 1 and web_cnt >= 1
+                assert res_web_fresh.cached is False
+                assert res_web_fresh.engine_badge == "🧭 Local FashionSigLIP"
+                assert res_web_fresh.matched_url == lyle_url
+                assert len(web_requests) == first_web_calls * 2
+                if inspector_cache_db.is_file():
+                    c_conn2 = sqlite3.connect(inspector_cache_db)
+                    try:
+                        tbls2 = {
+                            r[0]
+                            for r in c_conn2.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            ).fetchall()
+                        }
+                    finally:
+                        c_conn2.close()
+                    assert "product_enrichment_cache" not in tbls2
+                    assert "web_lookup_cache" not in tbls2
             finally:
                 mock_web_http.close()
 
@@ -2441,6 +2475,19 @@ def _():
             assert g_barbour_2.source == "cache"
             assert g_barbour_2.chest_in == (39.0, 41.0)
             assert len(barbour_spy.calls) == 1
+            c_sg = sqlite3.connect(inspector_cache_db)
+            try:
+                sg_tbls = {
+                    r[0]
+                    for r in c_sg.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                sg_cnt = c_sg.execute("SELECT COUNT(*) FROM brand_size_guide_cache").fetchone()[0]
+            finally:
+                c_sg.close()
+            assert sg_tbls == {"brand_size_guide_cache"}, sg_tbls
+            assert sg_cnt >= 1
 
             # Feed Lyle & Scott Size M directly into fit_engine.py (differs from generic outerwear M 43.5-46")
             generic_outerwear_m = deduce_single_garment_measurements(
@@ -2544,7 +2591,7 @@ def _():
                     assert sg_json["resolved"] is True
                     assert 'Lyle & Scott Size M → Chest 96–101cm / 38–40"' in sg_json["display"]
 
-                    # 2) POST /api/inspect/image pure vision + repeat SHA-256 cache hit
+                    # 2) POST /api/inspect/image pure vision runs fresh on repeat uploads (no item cache)
                     api_img = _png_bytes((15, 25, 45), (200, 170, 60))
                     r_up1 = client.post(
                         "/api/inspect/image",
@@ -2566,10 +2613,10 @@ def _():
                     )
                     assert r_up2.status_code == 200, r_up2.text
                     j_up2 = r_up2.json()
-                    assert j_up2["cached"] is True
-                    assert j_up2["engine_badge"] == "⚡ Cached"
+                    assert j_up2["cached"] is False
+                    assert j_up2["engine_badge"] == "☁️ Gemini Flash (Free Tier)"
                     assert j_up2["title"] == j_up1["title"]
-                    assert _PureVisionSpy.init_count == 1
+                    assert _PureVisionSpy.init_count == 2
 
                     # 3) POST /api/wardrobe/upload persists size_guide, updates measurements & OOB fit panel
                     real_genai.Client = orig_client_cls  # type: ignore[misc]
@@ -2652,16 +2699,15 @@ def _():
         else:
             os.environ.pop("GEMINI_API_KEY", None)
 
-    return "3-Tier Hybrid AI (Cache, Pure Gemini+Cooldown, Mocked MLX VLM, Free Web Lookup & Brand Size Guides) OK"
+    return "3-Tier Hybrid AI (Fresh Pure Gemini+Cooldown, Mocked MLX VLM, Free Web Lookup & Brand Size Guides) OK"
 
 
 # ------------------------------------------------------------------ Check 10
-@check("Clean-Gemini-only cache (no fallback/API-error caching, legacy purge) & bypass_cache Re-run support")
+@check("No item/image/URL/web-lookup caching (fresh execution, legacy table drop migration, brand_size_guide_cache preserved)")
 def _():
-    import hashlib
-    import types as py_types
+    from urllib.parse import quote_plus
     import google.genai as real_genai
-    from google.genai.errors import ServerError
+    from app.fit_engine import BrandSizeGuide, normalize_size_guide_cache_key
 
     orig_client_cls = real_genai.Client
     orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
@@ -2669,27 +2715,9 @@ def _():
     orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
     orig_vlm_cached_fn = ai_inspector._is_local_vlm_cached
     orig_ingest_url_fn = main_mod.ingest_single_product_url
-    orig_sys_mlx = sys.modules.get("mlx_vlm", ...)
-    orig_sys_mlx_prompt = sys.modules.get("mlx_vlm.prompt_utils", ...)
-    orig_sys_mlx_utils = sys.modules.get("mlx_vlm.utils", ...)
+    orig_make_client = ai_inspector._make_enrichment_http_client
     prev_model_env = os.environ.pop("GEMINI_MODEL", None)
     prev_key = os.environ.pop("GEMINI_API_KEY", None)
-
-    class _Failing503Client:
-        def __init__(self):
-            self.calls: list[str] = []
-            self.models = SimpleNamespace(generate_content=self._generate_content)
-
-        def _generate_content(self, *, model, contents, config):
-            del contents, config
-            self.calls.append(model)
-            raise ServerError(
-                503,
-                {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Backend unavailable"}},
-            )
-
-        def close(self):
-            return None
 
     class _VersionedGeminiSpy:
         version_seq: list[str] = []
@@ -2724,13 +2752,93 @@ def _():
                         "category_confidence": 94,
                         "size_confidence": 85,
                         "fabric_confidence": 90,
-                        "reasoning_notes": f"Clean cloud inspection {label}.",
+                        "reasoning_notes": f"Fresh cloud inspection {label}.",
                     }
                 )
             )
 
         def close(self):
             return None
+
+    def _seed_legacy_cache_tables(db_path: Path) -> None:
+        barbour_guide = BrandSizeGuide(
+            brand="Barbour",
+            category="outerwear",
+            size_label="M",
+            canonical_size="M",
+            chest_cm=(99.0, 104.0),
+            chest_in=(39.0, 41.0),
+            measurement_basis="body",
+            source="gemini",
+            notes="Preserved Barbour size guide.",
+        )
+        c_seed = sqlite3.connect(db_path)
+        try:
+            c_seed.execute(
+                """
+                CREATE TABLE IF NOT EXISTS image_inspection_cache (
+                    image_sha256 TEXT PRIMARY KEY,
+                    result_json TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    model_used TEXT,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            c_seed.execute(
+                """
+                CREATE TABLE IF NOT EXISTS product_enrichment_cache (
+                    brand_norm TEXT NOT NULL,
+                    title_norm TEXT NOT NULL,
+                    result_json TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    model_used TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (brand_norm, title_norm)
+                )
+                """
+            )
+            c_seed.execute(
+                """
+                CREATE TABLE IF NOT EXISTS web_lookup_cache (
+                    brand_norm TEXT NOT NULL,
+                    title_norm TEXT NOT NULL,
+                    lookup_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (brand_norm, title_norm)
+                )
+                """
+            )
+            c_seed.execute(
+                """
+                CREATE TABLE IF NOT EXISTS brand_size_guide_cache (
+                    brand_norm TEXT NOT NULL,
+                    category_norm TEXT NOT NULL,
+                    size_norm TEXT NOT NULL,
+                    guide_json TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (brand_norm, category_norm, size_norm)
+                )
+                """
+            )
+            c_seed.execute(
+                "INSERT OR REPLACE INTO image_inspection_cache VALUES ('abc', '{}', 'gemini', 'm', '2026-11-19T00:00:00Z')"
+            )
+            c_seed.execute(
+                "INSERT OR REPLACE INTO product_enrichment_cache VALUES ('reiss', 'jumper', '{}', 'gemini', 'm', '2026-11-19T00:00:00Z')"
+            )
+            c_seed.execute(
+                "INSERT OR REPLACE INTO web_lookup_cache VALUES ('reiss', 'jumper', '{}', '2026-11-19T00:00:00Z')"
+            )
+            b_k, c_k, s_k = normalize_size_guide_cache_key("Barbour", "outerwear", "M")
+            c_seed.execute(
+                "INSERT OR REPLACE INTO brand_size_guide_cache VALUES (?, ?, ?, ?, 'gemini', '2026-11-19T00:00:00Z')",
+                (b_k, c_k, s_k, barbour_guide.model_dump_json()),
+            )
+            c_seed.commit()
+        finally:
+            c_seed.close()
 
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -2745,242 +2853,66 @@ def _():
             reset_gemini_model_cache(clear_disk=True)
             reset_inspector_cache()
 
-            img_err_fb = _png_bytes((20, 35, 65), (210, 210, 210))
-            img_err_vlm = _png_bytes((55, 25, 35), (220, 200, 140))
-            img_err_note = _png_bytes((35, 60, 45), (225, 225, 225))
+            # (1) Legacy table drop migration preserves brand_size_guide_cache
+            _seed_legacy_cache_tables(cache_db)
+            migrated_cache = InspectorCache(cache_db)
+            c_after = sqlite3.connect(cache_db)
+            try:
+                tables = {
+                    r[0]
+                    for r in c_after.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+            finally:
+                c_after.close()
+            assert tables == {"brand_size_guide_cache"}, tables
+            preserved = migrated_cache.get_size_guide("Barbour", "outerwear", "M")
+            assert preserved is not None
+            assert preserved.chest_cm == (99.0, 104.0)
+            for removed_attr in (
+                "get_image_result",
+                "set_image_result",
+                "get_enrichment_result",
+                "set_enrichment_result",
+                "get_web_lookup",
+                "set_web_lookup",
+            ):
+                assert not hasattr(migrated_cache, removed_attr), removed_attr
+
+            # (2) compute_engine_badge & frontend never emit ⚡ Cached
+            assert compute_engine_badge("gemini", cached=True) == "☁️ Gemini Flash (Free Tier)"
+            assert compute_engine_badge("local_vlm", cached=True) == "🖥️ Local M3 VLM (Qwen2.5-VL-3B)"
+            assert compute_engine_badge("local_fallback", cached=True) == "🧭 Local FashionSigLIP"
+            ai_src = (ROOT / "app" / "ai_inspector.py").read_text(encoding="utf-8")
+            autofill_js = (
+                ROOT / "app" / "templates" / "partials" / "ai_autofill_script.html"
+            ).read_text(encoding="utf-8")
+            assert "⚡ Cached" not in ai_src
+            assert "⚡ Cached" not in autofill_js
+            assert "bypass_cache" not in autofill_js
+
+            # (3) Direct inspect_garment_image, inspect_garment_url, _free_web_product_lookup, enrich_garment_from_details always run fresh
             img_refresh = _png_bytes((15, 25, 45), (200, 175, 70))
-
-            # (a1) Gemini API error -> local_fallback must NOT write to image_inspection_cache
-            failing_client = _Failing503Client()
-            res_fb_err = inspect_garment_image(
-                img_err_fb,
-                "Screenshot 2026-11-19 at 16.00.00.png",
-                api_key="fake-key",
-                client=failing_client,
-                use_cache=True,
-                use_local_vlm=False,
-            )
-            assert res_fb_err.source == "local_fallback"
-            assert "Gemini API error" in res_fb_err.reasoning_notes
-
-            # (a2) Gemini API error -> mocked local_vlm must NOT write to image_inspection_cache
-            fake_mlx_vlm = py_types.ModuleType("mlx_vlm")
-            fake_mlx_prompt = py_types.ModuleType("mlx_vlm.prompt_utils")
-            fake_mlx_utils = py_types.ModuleType("mlx_vlm.utils")
-            fake_mlx_vlm.load = lambda repo_id, **kw: (SimpleNamespace(repo=repo_id), SimpleNamespace(tok="proc"))  # type: ignore[attr-defined]
-            fake_mlx_utils.load_config = lambda repo_id, **kw: {"model_type": "qwen2_5_vl"}  # type: ignore[attr-defined]
-            fake_mlx_prompt.apply_chat_template = (  # type: ignore[attr-defined]
-                lambda processor, config, prompt, num_images=1, **kw: prompt
-            )
-            fake_mlx_vlm.generate = lambda *a, **kw: SimpleNamespace(  # type: ignore[attr-defined]
-                text=json.dumps(
-                    {
-                        "title": "Local VLM Fallback Jumper",
-                        "brand": "Generic",
-                        "sub_range": None,
-                        "category": "knitwear_top",
-                        "estimated_size": "",
-                        "fabric_composition": "100% Cotton",
-                        "fabric_summary": "100% Cotton knit",
-                        "description": "Fallback local VLM result.",
-                        "title_confidence": 75,
-                        "brand_confidence": 40,
-                        "category_confidence": 80,
-                        "size_confidence": 0,
-                        "fabric_confidence": 65,
-                        "reasoning_notes": "Local VLM guess.",
-                    }
-                )
-            )
-            sys.modules["mlx_vlm"] = fake_mlx_vlm
-            sys.modules["mlx_vlm.prompt_utils"] = fake_mlx_prompt
-            sys.modules["mlx_vlm.utils"] = fake_mlx_utils
-            ai_inspector._is_local_vlm_cached = lambda *a, **kw: True  # type: ignore[assignment]
-            reset_local_vlm_cache()
-
-            res_vlm_err = inspect_garment_image(
-                img_err_vlm,
-                "photo_vlm.png",
-                api_key="fake-key",
-                client=_Failing503Client(),
-                use_cache=True,
-                use_local_vlm=True,
-            )
-            assert res_vlm_err.source == "local_vlm"
-            assert "Gemini API error" in res_vlm_err.reasoning_notes
-
-            ai_inspector._is_local_vlm_cached = lambda *a, **kw: False  # type: ignore[assignment]
-            reset_local_vlm_cache()
-
-            # (a3) Gemini payload containing "Gemini API error" in reasoning_notes is also never cached
-            class _ErrorNoteGeminiClient:
-                def __init__(self):
-                    self.models = SimpleNamespace(generate_content=self._generate_content)
-
-                def _generate_content(self, *, model, contents, config):
-                    del model, contents, config
-                    return SimpleNamespace(
-                        text=json.dumps(
-                            {
-                                "title": "Degraded Note Item",
-                                "brand": "",
-                                "sub_range": None,
-                                "category": "knitwear_top",
-                                "estimated_size": "",
-                                "fabric_composition": "Cotton",
-                                "description": "Degraded response.",
-                                "title_confidence": 50,
-                                "brand_confidence": 0,
-                                "category_confidence": 50,
-                                "size_confidence": 0,
-                                "fabric_confidence": 40,
-                                "reasoning_notes": "Gemini API error: partial upstream response.",
-                            }
-                        )
-                    )
-
-            res_note_err = inspect_garment_image(
-                img_err_note,
-                "photo_note.png",
-                api_key="fake-key",
-                client=_ErrorNoteGeminiClient(),
-                use_cache=True,
-                use_local_vlm=False,
-            )
-            assert res_note_err.source == "gemini"
-            assert "Gemini API error" in res_note_err.reasoning_notes
-
-            # (a4) URL fallback after Gemini API error must NOT write to image_inspection_cache
-            err_url = "https://www.crewclothing.co.uk/p/error-test-jumper"
-            res_url_err = inspect_garment_url(
-                err_url,
-                api_key="fake-key",
-                fetch_page=False,
-                client=_Failing503Client(),
-                use_cache=True,
-            )
-            assert res_url_err.source == "local_fallback"
-            assert "Gemini API error" in res_url_err.reasoning_notes
-
-            c_check = sqlite3.connect(cache_db)
-            try:
-                total_err_rows = c_check.execute("SELECT COUNT(*) FROM image_inspection_cache").fetchone()[0]
-            finally:
-                c_check.close()
-            assert total_err_rows == 0, f"Expected 0 cached rows after degraded/error calls, got {total_err_rows}"
-
-            # (a5) Legacy degraded rows are ignored and purged on both get_image_result & InspectorCache init
-            cache = InspectorCache(cache_db)
-            legacy_err_sha = hashlib.sha256(img_refresh).hexdigest()
-            legacy_fb_sha = "deadbeef" * 8
-            legacy_vlm_sha = "cafebabe" * 8
-            poisoned_rows = [
-                (
-                    legacy_err_sha,
-                    ai_inspector.GarmentInspectionResult(
-                        title="Poisoned Error Guess",
-                        category="knitwear_top",
-                        reasoning_notes="Gemini API error: 429 RESOURCE_EXHAUSTED",
-                        source="local_fallback",
-                    ).model_dump_json(),
-                    "local_fallback",
-                    None,
-                ),
-                (
-                    legacy_fb_sha,
-                    ai_inspector.GarmentInspectionResult(
-                        title="Poisoned Local Fallback Guess",
-                        category="knitwear_top",
-                        reasoning_notes="Local fallback used (timeout).",
-                        source="gemini",
-                    ).model_dump_json(),
-                    "gemini",
-                    "gemini-3.5-flash-lite",
-                ),
-                (
-                    legacy_vlm_sha,
-                    ai_inspector.GarmentInspectionResult(
-                        title="Poisoned Local VLM Guess",
-                        category="knitwear_top",
-                        reasoning_notes="Analyzed locally.",
-                        source="local_vlm",
-                    ).model_dump_json(),
-                    "local_vlm",
-                    DEFAULT_LOCAL_VLM_MODEL,
-                ),
-            ]
-            c_ins = sqlite3.connect(cache_db)
-            try:
-                for k, js, src, mdl in poisoned_rows:
-                    c_ins.execute(
-                        "INSERT INTO image_inspection_cache (image_sha256, result_json, source, model_used, updated_at) "
-                        "VALUES (?, ?, ?, ?, '2026-11-19T00:00:00Z')",
-                        (k, js, src, mdl),
-                    )
-                c_ins.commit()
-            finally:
-                c_ins.close()
-
-            # Existing cache instance ignores and deletes each poisoned entry on get_image_result
-            for k, _, _, _ in poisoned_rows:
-                assert cache.get_image_result(k) is None
-
-            c_after_get = sqlite3.connect(cache_db)
-            try:
-                assert c_after_get.execute("SELECT COUNT(*) FROM image_inspection_cache").fetchone()[0] == 0
-                for k, js, src, mdl in poisoned_rows:
-                    c_after_get.execute(
-                        "INSERT INTO image_inspection_cache (image_sha256, result_json, source, model_used, updated_at) "
-                        "VALUES (?, ?, ?, ?, '2026-11-19T00:00:00Z')",
-                        (k, js, src, mdl),
-                    )
-                c_after_get.commit()
-            finally:
-                c_after_get.close()
-
-            # New InspectorCache instance purges all legacy poisoned entries during _init_schema
-            InspectorCache(cache_db)
-            c_after_init = sqlite3.connect(cache_db)
-            try:
-                assert c_after_init.execute("SELECT COUNT(*) FROM image_inspection_cache").fetchone()[0] == 0
-                # Re-insert poisoned row for img_refresh right before inspect_garment_image
-                c_after_init.execute(
-                    "INSERT INTO image_inspection_cache (image_sha256, result_json, source, model_used, updated_at) "
-                    "VALUES (?, ?, ?, ?, '2026-11-19T00:00:00Z')",
-                    (poisoned_rows[0][0], poisoned_rows[0][1], poisoned_rows[0][2], poisoned_rows[0][3]),
-                )
-                c_after_init.commit()
-            finally:
-                c_after_init.close()
-
-            # (b1) Direct inspect_garment_image: poisoned legacy ignored -> V1 cached -> bypass_cache=True refreshes to V2
             _VersionedGeminiSpy.calls.clear()
-            _VersionedGeminiSpy.version_seq = ["V1", "V2"]
+            _VersionedGeminiSpy.version_seq = ["IMG_V1", "IMG_V2", "IMG_V3"]
             vspy = _VersionedGeminiSpy()
 
-            r_img_v1 = inspect_garment_image(
+            r_img_1 = inspect_garment_image(
                 img_refresh,
                 "half_zip.png",
                 api_key="fake-key",
                 client=vspy,
                 use_local_vlm=False,
             )
-            assert r_img_v1.cached is False
-            assert r_img_v1.title == "V1 Merino Quarter-Zip"
-            assert len(_VersionedGeminiSpy.calls) == 1
-
-            r_img_cached = inspect_garment_image(
+            r_img_2 = inspect_garment_image(
                 img_refresh,
                 "half_zip.png",
                 api_key="fake-key",
                 client=vspy,
                 use_local_vlm=False,
             )
-            assert r_img_cached.cached is True
-            assert r_img_cached.title == "V1 Merino Quarter-Zip"
-            assert len(_VersionedGeminiSpy.calls) == 1
-
-            r_img_bypass = inspect_garment_image(
+            r_img_3 = inspect_garment_image(
                 img_refresh,
                 "half_zip.png",
                 api_key="fake-key",
@@ -2988,80 +2920,123 @@ def _():
                 use_local_vlm=False,
                 bypass_cache=True,
             )
-            assert r_img_bypass.cached is False
-            assert r_img_bypass.title == "V2 Merino Quarter-Zip"
-            assert len(_VersionedGeminiSpy.calls) == 2
+            assert [r_img_1.title, r_img_2.title, r_img_3.title] == [
+                "IMG_V1 Merino Quarter-Zip",
+                "IMG_V2 Merino Quarter-Zip",
+                "IMG_V3 Merino Quarter-Zip",
+            ]
+            assert all(r.cached is False for r in (r_img_1, r_img_2, r_img_3))
+            assert all(r.engine_badge == "☁️ Gemini Flash (Free Tier)" for r in (r_img_1, r_img_2, r_img_3))
+            assert len(_VersionedGeminiSpy.calls) == 3
 
-            r_img_refreshed_hit = inspect_garment_image(
-                img_refresh,
-                "half_zip.png",
-                api_key="fake-key",
-                client=vspy,
-                use_local_vlm=False,
-            )
-            assert r_img_refreshed_hit.cached is True
-            assert r_img_refreshed_hit.title == "V2 Merino Quarter-Zip"
-            assert len(_VersionedGeminiSpy.calls) == 2
-
-            # (b2) Direct inspect_garment_url: clean cache -> bypass_cache=True refreshes -> cache updated
             _VersionedGeminiSpy.calls.clear()
-            _VersionedGeminiSpy.version_seq = ["URL_V1", "URL_V2"]
-            url_vspy = _VersionedGeminiSpy()
+            _VersionedGeminiSpy.version_seq = ["URL_V1", "URL_V2", "URL_V3"]
             clean_url = "https://www.reiss.com/style/su123456/merino-quarter-zip"
-
-            r_url_v1 = inspect_garment_url(
-                clean_url,
-                api_key="fake-key",
-                fetch_page=False,
-                client=url_vspy,
+            r_url_1 = inspect_garment_url(
+                clean_url, api_key="fake-key", fetch_page=False, client=vspy
             )
-            assert r_url_v1.cached is False
-            assert r_url_v1.title == "URL_V1 Merino Quarter-Zip"
-            assert len(_VersionedGeminiSpy.calls) == 1
-
-            r_url_hit = inspect_garment_url(
-                clean_url,
-                api_key="fake-key",
-                fetch_page=False,
-                client=url_vspy,
+            r_url_2 = inspect_garment_url(
+                clean_url, api_key="fake-key", fetch_page=False, client=vspy
             )
-            assert r_url_hit.cached is True
-            assert r_url_hit.title == "URL_V1 Merino Quarter-Zip"
-            assert len(_VersionedGeminiSpy.calls) == 1
-
-            r_url_bypass = inspect_garment_url(
-                clean_url,
-                api_key="fake-key",
-                fetch_page=False,
-                client=url_vspy,
-                bypass_cache=True,
+            r_url_3 = inspect_garment_url(
+                clean_url, api_key="fake-key", fetch_page=False, client=vspy, bypass_cache=True
             )
-            assert r_url_bypass.cached is False
-            assert r_url_bypass.title == "URL_V2 Merino Quarter-Zip"
-            assert len(_VersionedGeminiSpy.calls) == 2
+            assert [r_url_1.title, r_url_2.title, r_url_3.title] == [
+                "URL_V1 Merino Quarter-Zip",
+                "URL_V2 Merino Quarter-Zip",
+                "URL_V3 Merino Quarter-Zip",
+            ]
+            assert all(r.cached is False for r in (r_url_1, r_url_2, r_url_3))
+            assert len(_VersionedGeminiSpy.calls) == 3
 
-            r_url_refreshed_hit = inspect_garment_url(
-                clean_url,
-                api_key="fake-key",
-                fetch_page=False,
-                client=url_vspy,
+            reiss_url = "https://www.reiss.com/style/su123456/merino-quarter-zip"
+            ddg_reiss_html = (
+                "<html><body>"
+                f'<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg={quote_plus(reiss_url)}">'
+                "Reiss Merino Quarter-Zip</a>"
+                '<a class="result__snippet">100% Extra-fine Merino Wool knitwear.</a></div>'
+                "</body></html>"
             )
-            assert r_url_refreshed_hit.cached is True
-            assert r_url_refreshed_hit.title == "URL_V2 Merino Quarter-Zip"
-            assert len(_VersionedGeminiSpy.calls) == 2
+            reiss_prod_html = (
+                "<html><head>"
+                '<script type="application/ld+json">'
+                '{"@context":"https://schema.org","@type":"Product",'
+                '"name":"Reiss Merino Quarter-Zip",'
+                '"brand":{"@type":"Brand","name":"Reiss"},'
+                '"description":"Fine gauge 100% Merino Wool quarter-zip jumper.",'
+                '"offers":{"@type":"Offer","price":"118.00","priceCurrency":"GBP"}}'
+                "</script></head><body>"
+                "<h1>Reiss Merino Quarter-Zip</h1>"
+                "<p>Composition: 100% Merino Wool.</p>"
+                "</body></html>"
+            )
+            http_hits: list[str] = []
 
-            # (b3) FastAPI endpoints POST /api/inspect/image & POST /api/inspect/url with bypass_cache
+            def _fresh_http_handler(req: httpx.Request) -> httpx.Response:
+                u = str(req.url)
+                http_hits.append(u)
+                if u.startswith(ai_inspector.DUCKDUCKGO_HTML_URL):
+                    return httpx.Response(200, text=ddg_reiss_html)
+                if u == reiss_url:
+                    return httpx.Response(200, text=reiss_prod_html)
+                return httpx.Response(404)
+
+            def _mock_enrich_client(*, timeout: float = 5.0, accept: str = "text/html,application/xhtml+xml"):
+                return httpx.Client(
+                    headers={"User-Agent": ai_inspector.USER_AGENT, "Accept": accept},
+                    timeout=httpx.Timeout(timeout),
+                    follow_redirects=True,
+                    transport=httpx.MockTransport(_fresh_http_handler),
+                )
+
+            ai_inspector._make_enrichment_http_client = _mock_enrich_client  # type: ignore[assignment]
+            with _mock_enrich_client() as direct_http:
+                w_a = _free_web_product_lookup("Reiss", "Merino Quarter-Zip", http_client=direct_http)
+                w_b = _free_web_product_lookup("Reiss", "Merino Quarter-Zip", http_client=direct_http)
+                assert w_a is not None and w_b is not None
+                assert len(http_hits) == 4
+
+                _VersionedGeminiSpy.calls.clear()
+                _VersionedGeminiSpy.version_seq = ["ENR_V1", "ENR_V2"]
+                e1 = enrich_garment_from_details(
+                    "Reiss",
+                    "Merino Quarter-Zip",
+                    category="knitwear_top",
+                    api_key="fake-key",
+                    client=vspy,
+                    http_client=direct_http,
+                    use_local_vlm=False,
+                )
+                e2 = enrich_garment_from_details(
+                    "Reiss",
+                    "Merino Quarter-Zip",
+                    category="knitwear_top",
+                    api_key="fake-key",
+                    client=vspy,
+                    http_client=direct_http,
+                    use_local_vlm=False,
+                    bypass_cache=True,
+                )
+                assert e1.cached is False and e2.cached is False
+                assert len(_VersionedGeminiSpy.calls) == 2
+                assert len(http_hits) == 8
+
+            # (4) FastAPI lifespan startup drops seeded legacy tables while preserving brand_size_guide_cache,
+            #     and repeated /api/inspect/{image,url,enrich} calls all execute fresh
+            _seed_legacy_cache_tables(cache_db)
             ws_paths = _copy_workspace_to_temp(td_path / "ws")
             os.environ["GEMINI_API_KEY"] = "fake-key"
-            reset_inspector_cache()
             reset_gemini_cooldown()
             _VersionedGeminiSpy.calls.clear()
             _VersionedGeminiSpy.version_seq = [
                 "API_IMG_V1",
                 "API_IMG_V2",
+                "API_IMG_V3",
                 "API_URL_V1",
                 "API_URL_V2",
                 "API_URL_V3",
+                "API_ENR_V1",
+                "API_ENR_V2",
             ]
             real_genai.Client = _VersionedGeminiSpy  # type: ignore[misc]
 
@@ -3072,101 +3047,101 @@ def _():
             main_mod.ingest_single_product_url = _mock_ingest_url  # type: ignore[assignment]
             with _ScopedAppWorkspace(ws_paths):
                 with TestClient(app) as client:
+                    c_startup = sqlite3.connect(cache_db)
+                    try:
+                        startup_tables = {
+                            r[0]
+                            for r in c_startup.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            ).fetchall()
+                        }
+                    finally:
+                        c_startup.close()
+                    assert startup_tables == {"brand_size_guide_cache"}, startup_tables
+                    assert resolve_brand_size_guide("Barbour", "outerwear", "M", allow_gemini=False) is not None
+
                     api_img_bytes = _png_bytes((24, 42, 74), (225, 220, 210))
                     ri1 = client.post(
                         "/api/inspect/image",
                         files={"file": ("knit.png", api_img_bytes, "image/png")},
                     )
-                    assert ri1.status_code == 200, ri1.text
-                    assert ri1.json()["cached"] is False
-                    assert ri1.json()["title"] == "API_IMG_V1 Merino Quarter-Zip"
-
                     ri2 = client.post(
                         "/api/inspect/image",
                         files={"file": ("knit.png", api_img_bytes, "image/png")},
                     )
-                    assert ri2.status_code == 200
-                    assert ri2.json()["cached"] is True
-                    assert ri2.json()["title"] == "API_IMG_V1 Merino Quarter-Zip"
-                    assert len(_VersionedGeminiSpy.calls) == 1
-
-                    ri_bypass = client.post(
+                    ri3 = client.post(
                         "/api/inspect/image",
                         data={"bypass_cache": "true"},
                         files={"file": ("knit.png", api_img_bytes, "image/png")},
                     )
-                    assert ri_bypass.status_code == 200, ri_bypass.text
-                    assert ri_bypass.json()["cached"] is False
-                    assert ri_bypass.json()["title"] == "API_IMG_V2 Merino Quarter-Zip"
-                    assert len(_VersionedGeminiSpy.calls) == 2
-
-                    ri3 = client.post(
-                        "/api/inspect/image",
-                        files={"file": ("knit.png", api_img_bytes, "image/png")},
-                    )
-                    assert ri3.status_code == 200
-                    assert ri3.json()["cached"] is True
-                    assert ri3.json()["title"] == "API_IMG_V2 Merino Quarter-Zip"
-                    assert len(_VersionedGeminiSpy.calls) == 2
+                    assert all(r.status_code == 200 for r in (ri1, ri2, ri3))
+                    assert [r.json()["title"] for r in (ri1, ri2, ri3)] == [
+                        "API_IMG_V1 Merino Quarter-Zip",
+                        "API_IMG_V2 Merino Quarter-Zip",
+                        "API_IMG_V3 Merino Quarter-Zip",
+                    ]
+                    assert all(r.json()["cached"] is False for r in (ri1, ri2, ri3))
+                    assert all(r.json()["engine_badge"] == "☁️ Gemini Flash (Free Tier)" for r in (ri1, ri2, ri3))
 
                     api_url = "https://www.reiss.com/style/su999999/cashmere-knit"
                     ru1 = client.post("/api/inspect/url", data={"url": api_url})
-                    assert ru1.status_code == 200, ru1.text
-                    assert ru1.json()["cached"] is False
-                    assert ru1.json()["title"] == "API_URL_V1 Merino Quarter-Zip"
-
                     ru2 = client.post("/api/inspect/url", data={"url": api_url})
-                    assert ru2.status_code == 200
-                    assert ru2.json()["cached"] is True
-                    assert ru2.json()["title"] == "API_URL_V1 Merino Quarter-Zip"
-                    assert len(_VersionedGeminiSpy.calls) == 3
-
-                    ru_bypass_form = client.post(
-                        "/api/inspect/url",
-                        data={"url": api_url, "bypass_cache": "true"},
-                    )
-                    assert ru_bypass_form.status_code == 200, ru_bypass_form.text
-                    assert ru_bypass_form.json()["cached"] is False
-                    assert ru_bypass_form.json()["title"] == "API_URL_V2 Merino Quarter-Zip"
-                    assert len(_VersionedGeminiSpy.calls) == 4
-
-                    ru_bypass_json = client.post(
+                    ru3 = client.post(
                         "/api/inspect/url",
                         json={"url": api_url, "bypass_cache": True},
                     )
-                    assert ru_bypass_json.status_code == 200, ru_bypass_json.text
-                    assert ru_bypass_json.json()["cached"] is False
-                    assert ru_bypass_json.json()["title"] == "API_URL_V3 Merino Quarter-Zip"
-                    assert len(_VersionedGeminiSpy.calls) == 5
+                    assert all(r.status_code == 200 for r in (ru1, ru2, ru3))
+                    assert [r.json()["title"] for r in (ru1, ru2, ru3)] == [
+                        "API_URL_V1 Merino Quarter-Zip",
+                        "API_URL_V2 Merino Quarter-Zip",
+                        "API_URL_V3 Merino Quarter-Zip",
+                    ]
+                    assert all(r.json()["cached"] is False for r in (ru1, ru2, ru3))
 
-                    ru3 = client.post("/api/inspect/url", data={"url": api_url})
-                    assert ru3.status_code == 200
-                    assert ru3.json()["cached"] is True
-                    assert ru3.json()["title"] == "API_URL_V3 Merino Quarter-Zip"
-                    assert len(_VersionedGeminiSpy.calls) == 5
+                    http_hits.clear()
+                    re1 = client.post(
+                        "/api/inspect/enrich",
+                        data={"brand": "Reiss", "title": "Merino Quarter-Zip", "category": "knitwear_top"},
+                    )
+                    re2 = client.post(
+                        "/api/inspect/enrich",
+                        data={
+                            "brand": "Reiss",
+                            "title": "Merino Quarter-Zip",
+                            "category": "knitwear_top",
+                            "bypass_cache": "true",
+                        },
+                    )
+                    assert re1.status_code == 200 and re2.status_code == 200
+                    assert re1.json()["cached"] is False and re2.json()["cached"] is False
+                    assert len(http_hits) == 4
+                    assert len(_VersionedGeminiSpy.calls) == 8
 
-            # (b4) Frontend Re-run wiring sends bypass_cache=true
-            autofill_js = (
-                ROOT / "app" / "templates" / "partials" / "ai_autofill_script.html"
-            ).read_text(encoding="utf-8")
-            assert 'fd.append("bypass_cache", "true")' in autofill_js
-            assert "inspectImageFile(form, dropzone, f, { bypassCache: true })" in autofill_js
-            assert "inspectProductUrl(form, urlInput, btn, { bypassCache: isRerun })" in autofill_js
+                    sg_api = client.get(
+                        "/api/size-guide",
+                        params={"brand": "Barbour", "category": "outerwear", "size_label": "M"},
+                    )
+                    assert sg_api.status_code == 200
+                    assert sg_api.json()["resolved"] is True
+
+                    c_final = sqlite3.connect(cache_db)
+                    try:
+                        final_tables = {
+                            r[0]
+                            for r in c_final.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            ).fetchall()
+                        }
+                    finally:
+                        c_final.close()
+                    assert final_tables == {"brand_size_guide_cache"}, final_tables
     finally:
         reset_gemini_cooldown()
         reset_local_vlm_cache()
         reset_gemini_model_cache(clear_disk=True)
+        ai_inspector._make_enrichment_http_client = orig_make_client  # type: ignore[assignment]
         ai_inspector._is_local_vlm_cached = orig_vlm_cached_fn  # type: ignore[assignment]
         main_mod.ingest_single_product_url = orig_ingest_url_fn  # type: ignore[assignment]
-        for mod_name, orig_mod in (
-            ("mlx_vlm", orig_sys_mlx),
-            ("mlx_vlm.prompt_utils", orig_sys_mlx_prompt),
-            ("mlx_vlm.utils", orig_sys_mlx_utils),
-        ):
-            if orig_mod is ...:
-                sys.modules.pop(mod_name, None)
-            else:
-                sys.modules[mod_name] = orig_mod
         ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
         ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
         ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
@@ -3180,7 +3155,7 @@ def _():
         else:
             os.environ.pop("GEMINI_API_KEY", None)
 
-    return "Clean-Gemini-only cache (no degraded/error caching, legacy purge) & bypass_cache Re-run support OK"
+    return "No item/image/URL/web-lookup caching (fresh execution, legacy drop migration, brand_size_guide_cache preserved) OK"
 
 
 # ------------------------------------------------------------------ Check 11

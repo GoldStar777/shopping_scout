@@ -1007,7 +1007,7 @@ def _():
                     assert 'name="fit_notes"' not in w_page.text
                     assert 'name="use_as_visual_anchor"' not in w_page.text
                     assert "/toggle-anchor" not in w_page.text
-                    assert "⚡ Cached" in w_page.text
+                    assert "⚡ Cached" not in w_page.text
                     assert "☁️ Gemini Flash (Free Tier)" in w_page.text
                     assert "🖥️ Local M3 VLM (Qwen2.5-VL-3B)" in w_page.text
                     assert "🧭 Local FashionSigLIP" in w_page.text

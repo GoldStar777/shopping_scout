@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.ai_inspector import (
     VALID_INSPECTOR_CATEGORIES,
+    InspectorCache,
     _fallback_inspect_image,
     enrich_garment_from_details,
     fallback_enrich_garment_fast,
@@ -249,6 +250,7 @@ async def lifespan(app: FastAPI):
     wishlist_dir = Path(getattr(app.state, "wishlist_dir", DEFAULT_WISHLIST_DIR))
 
     engine = getattr(app.state, "engine", None) or init_db(db_path)
+    InspectorCache()
     app.state.engine = engine
     app.state.db_path = db_path
     app.state.config_dir = config_dir
@@ -1044,38 +1046,24 @@ def get_visual_dupes(
     )
 
 
-def _is_truthy_flag(raw: Any) -> bool:
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, (int, float)):
-        return bool(raw)
-    if isinstance(raw, str):
-        return raw.strip().lower() in ("1", "true", "yes", "on")
-    return False
-
-
 # ---------------------------------------------------------------------------
 # AI Garment Inspector Endpoints (Stage 2)
 # ---------------------------------------------------------------------------
 @app.post("/api/inspect/image")
 async def api_inspect_image(
-    request: Request,
     file: UploadFile = File(...),
     bypass_cache: bool = Form(False),
 ):
+    del bypass_cache
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Empty image upload")
-    effective_bypass = bool(bypass_cache) or _is_truthy_flag(
-        request.query_params.get("bypass_cache")
-    )
     try:
         result = await asyncio.wait_for(
             asyncio.to_thread(
                 inspect_garment_image,
                 raw,
                 file.filename or "",
-                bypass_cache=effective_bypass,
             ),
             timeout=INSPECT_ENDPOINT_TIMEOUT_SECONDS,
         )
@@ -1108,20 +1096,14 @@ async def api_inspect_url(
     url: Optional[str] = Form(None),
     bypass_cache: bool = Form(False),
 ):
+    del bypass_cache
     raw_url = (url or "").strip()
-    effective_bypass = bool(bypass_cache) or _is_truthy_flag(
-        request.query_params.get("bypass_cache")
-    )
     if "application/json" in request.headers.get("content-type", "").lower():
         try:
             body = await request.json()
             if isinstance(body, dict):
                 if not raw_url:
                     raw_url = str(body.get("url") or "").strip()
-                if "bypass_cache" in body:
-                    effective_bypass = effective_bypass or _is_truthy_flag(
-                        body.get("bypass_cache")
-                    )
         except Exception:
             if not raw_url:
                 raw_url = ""
@@ -1159,7 +1141,6 @@ async def api_inspect_url(
             sources_cfg=cfg.sources,
             scraped=scraped,
             fetch_page=False,
-            bypass_cache=effective_bypass,
         )
 
     try:
@@ -1269,14 +1250,12 @@ async def api_inspect_enrich(
     file: Optional[UploadFile] = File(None),
     session: Session = Depends(get_db),
 ):
+    del bypass_cache
     raw_brand = brand.strip()
     raw_title = title.strip()
     raw_cat = category.strip() if isinstance(category, str) and category.strip() else None
     raw_size = size_label.strip() if isinstance(size_label, str) and size_label.strip() else None
     resolved_item_id = item_id
-    effective_bypass = bool(bypass_cache) or _is_truthy_flag(
-        request.query_params.get("bypass_cache")
-    )
 
     if (
         not raw_brand
@@ -1296,10 +1275,6 @@ async def api_inspect_enrich(
                     raw_size = bsz.strip()
                 if body.get("item_id") is not None:
                     resolved_item_id = int(body.get("item_id"))
-                if "bypass_cache" in body:
-                    effective_bypass = effective_bypass or _is_truthy_flag(
-                        body.get("bypass_cache")
-                    )
         except Exception:
             pass
 
@@ -1357,7 +1332,6 @@ async def api_inspect_enrich(
                 raw_cat,
                 image_bytes,
                 size_label=raw_size,
-                bypass_cache=effective_bypass,
             ),
             timeout=INSPECT_ENDPOINT_TIMEOUT_SECONDS,
         )
