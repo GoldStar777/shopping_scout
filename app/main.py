@@ -1265,6 +1265,7 @@ async def api_inspect_enrich(
     category: Optional[str] = Form(None),
     size_label: Optional[str] = Form(None),
     item_id: Optional[int] = Form(None),
+    bypass_cache: bool = Form(False),
     file: Optional[UploadFile] = File(None),
     session: Session = Depends(get_db),
 ):
@@ -1273,6 +1274,9 @@ async def api_inspect_enrich(
     raw_cat = category.strip() if isinstance(category, str) and category.strip() else None
     raw_size = size_label.strip() if isinstance(size_label, str) and size_label.strip() else None
     resolved_item_id = item_id
+    effective_bypass = bool(bypass_cache) or _is_truthy_flag(
+        request.query_params.get("bypass_cache")
+    )
 
     if (
         not raw_brand
@@ -1292,6 +1296,10 @@ async def api_inspect_enrich(
                     raw_size = bsz.strip()
                 if body.get("item_id") is not None:
                     resolved_item_id = int(body.get("item_id"))
+                if "bypass_cache" in body:
+                    effective_bypass = effective_bypass or _is_truthy_flag(
+                        body.get("bypass_cache")
+                    )
         except Exception:
             pass
 
@@ -1311,18 +1319,34 @@ async def api_inspect_enrich(
         if wi is not None:
             if raw_size is None and wi.size_label:
                 raw_size = wi.size_label.strip() or None
+            if raw_cat is None and wi.category:
+                raw_cat = wi.category.strip() or None
             if wi.image_path:
                 _, anchor_dir, _ = _get_paths(request)
-                candidate = Path(wi.image_path)
-                if not candidate.is_absolute():
-                    candidate = (PROJECT_ROOT / candidate).resolve()
-                if not candidate.is_file():
-                    candidate = (anchor_dir / Path(wi.image_path).name).resolve()
-                if candidate.is_file():
+                anchor_base = anchor_dir.resolve()
+                by_anchor = (anchor_base / Path(wi.image_path).name).resolve()
+                raw_p = Path(wi.image_path)
+                by_raw = raw_p if raw_p.is_absolute() else (PROJECT_ROOT / raw_p).resolve()
+                chosen = (
+                    by_anchor
+                    if (by_anchor.parent == anchor_base and by_anchor.is_file())
+                    else by_raw
+                )
+                if chosen.is_file():
                     try:
-                        image_bytes = candidate.read_bytes()
+                        image_bytes = chosen.read_bytes()
                     except OSError:
                         image_bytes = None
+            if image_bytes is None and wi.product_id:
+                prod = session.get(Product, wi.product_id)
+                if prod and prod.image_url and prod.image_url.startswith("/wishlist-images/"):
+                    w_base = _get_wishlist_dir(request).resolve()
+                    w_cand = (w_base / Path(prod.image_url).name).resolve()
+                    if w_cand.parent == w_base and w_cand.is_file():
+                        try:
+                            image_bytes = w_cand.read_bytes()
+                        except OSError:
+                            image_bytes = None
 
     try:
         result = await asyncio.wait_for(
@@ -1333,6 +1357,7 @@ async def api_inspect_enrich(
                 raw_cat,
                 image_bytes,
                 size_label=raw_size,
+                bypass_cache=effective_bypass,
             ),
             timeout=INSPECT_ENDPOINT_TIMEOUT_SECONDS,
         )

@@ -3401,6 +3401,331 @@ def _():
     return "Sweatshirt vs. knitwear fabric reconciliation (Gemini & Local VLM) OK"
 
 
+# ------------------------------------------------------------------ Check 12
+@check("Subtle brand emblem prompt & image-grounded visual candidate ranking in POST /api/inspect/enrich")
+def _():
+    from urllib.parse import quote_plus
+    import google.genai as real_genai
+
+    # 1) Prompt explicitly mentions non-text brand marks without brand/sub-range example leakage
+    prompt_low = ai_inspector._IMAGE_PROMPT.lower()
+    for expected_cue in (
+        "tongue",
+        "heel tab",
+        "chest crest",
+        "zipper pull",
+        "stitching",
+        "sub-brand",
+    ):
+        assert expected_cue in prompt_low, f"Missing subtle brand cue '{expected_cue}' in _IMAGE_PROMPT"
+    for forbidden_brand in ("decathlon", "kipsta", "crew clothing", "hollister", "uniqlo", "reiss"):
+        assert forbidden_brand not in prompt_low, f"Unexpected brand example in _IMAGE_PROMPT: {forbidden_brand}"
+
+    # Parent brand + sub-brand text/domain mapping (e.g. Decathlon / Kipsta)
+    det_b, det_sub, det_conf = ai_inspector._detect_brand_and_subrange(
+        "Decathlon Kipsta Eskudo Futsal Shoes"
+    )
+    assert det_b == "Decathlon" and det_sub == "Kipsta" and det_conf >= 75, (det_b, det_sub, det_conf)
+    assert ai_inspector.ENRICH_CANDIDATE_IMAGE_TIMEOUT_SECONDS == 3.0
+
+    # Prepare distinct shoe query image, slightly recompressed shoe thumbnail, and unrelated decoy image
+    shoe_src = ROOT / "data" / "anchor_images" / "anchor_05_asics_gel_resolution_x.png"
+    decoy_src = ROOT / "data" / "anchor_images" / "anchor_01_crew_clothing_striped_half_zip.png"
+    if shoe_src.is_file() and decoy_src.is_file():
+        query_shoe_bytes = shoe_src.read_bytes()
+        with Image.open(BytesIO(query_shoe_bytes)) as im:
+            rgb_shoe = im.convert("RGB")
+            rgb_shoe.thumbnail((384, 384))
+            buf_match = BytesIO()
+            rgb_shoe.save(buf_match, format="JPEG", quality=78)
+            cand_match_img_bytes = buf_match.getvalue()
+        with Image.open(decoy_src) as im_dec:
+            rgb_dec = im_dec.convert("RGB")
+            rgb_dec.thumbnail((384, 384))
+            buf_dec = BytesIO()
+            rgb_dec.save(buf_dec, format="JPEG", quality=78)
+            cand_decoy_img_bytes = buf_dec.getvalue()
+    else:
+        query_shoe_bytes = _png_bytes((240, 240, 240), (30, 90, 200))
+        cand_match_img_bytes = _png_bytes((235, 235, 235), (32, 92, 198))
+        cand_decoy_img_bytes = _png_bytes((18, 22, 24), (160, 40, 40))
+
+    decoy_url = "https://www.decathlon.co.uk/p/essential-canvas-plimsolls"
+    match_url = "https://www.decathlon.co.uk/p/kipsta-ginka-pro-futsal-shoes"
+    timeout_url = "https://www.decathlon.co.uk/p/agility-100-indoor-trainers"
+
+    decoy_img_url = "https://cdn.decathlon.co.uk/images/decoy-canvas-shoe.jpg"
+    match_img_url = "https://cdn.decathlon.co.uk/images/kipsta-ginka-pro.jpg"
+    timeout_img_url = "https://cdn.decathlon.co.uk/images/slow-agility-100.jpg"
+
+    ddg_html = (
+        "<html><body>"
+        f'<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg={quote_plus(decoy_url)}">'
+        "Decathlon Essential Canvas Plimsolls</a>"
+        '<a class="result__snippet">Lightweight canvas everyday trainers.</a></div>'
+        f'<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg={quote_plus(match_url)}">'
+        "Decathlon Kipsta Ginka Pro Futsal Shoes</a>"
+        '<a class="result__snippet">Low-profile court futsal shoes with polyurethane upper and natural rubber outsole.</a></div>'
+        f'<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg={quote_plus(timeout_url)}">'
+        "Decathlon Agility 100 Indoor Trainers</a>"
+        '<a class="result__snippet">Entry-level indoor trainers.</a></div>'
+        "</body></html>"
+    )
+    decoy_page_html = (
+        "<html><head>"
+        "<title>Decathlon Essential Canvas Plimsolls</title>"
+        f'<meta property="og:image" content="{decoy_img_url}" />'
+        '<script type="application/ld+json">'
+        '{"@context":"https://schema.org","@type":"Product",'
+        '"name":"Decathlon Essential Canvas Plimsolls",'
+        '"brand":{"@type":"Brand","name":"Decathlon"},'
+        '"description":"Casual canvas plimsoll trainers in 100% Cotton Canvas with rubber sole.",'
+        '"offers":{"@type":"Offer","price":"19.99","priceCurrency":"GBP"}}'
+        "</script></head><body>"
+        "<p>Material composition: 100% Cotton Canvas upper, Vulcanized Rubber outsole.</p>"
+        "</body></html>"
+    )
+    match_page_html = (
+        "<html><head>"
+        "<title>Decathlon Kipsta Ginka Pro Futsal Shoes</title>"
+        f'<meta property="og:image" content="{match_img_url}" />'
+        '<meta property="og:description" content="Flexible futsal shoes with leather-feel polyurethane upper and natural rubber outsole." />'
+        "</head><body>"
+        "<h1>Decathlon Kipsta Ginka Pro Futsal Shoes</h1>"
+        "<p>Upper: 70% Polyurethane, 30% Polyester mesh; Outsole: 100% Natural Rubber.</p>"
+        "</body></html>"
+    )
+    timeout_page_html = (
+        "<html><head>"
+        "<title>Decathlon Agility 100 Indoor Trainers</title>"
+        f'<meta property="og:image" content="{timeout_img_url}" />'
+        "</head><body>"
+        "<h1>Decathlon Agility 100 Indoor Trainers</h1>"
+        "<p>Upper: 100% Synthetic Polyurethane; Outsole: 100% Rubber.</p>"
+        "</body></html>"
+    )
+
+    seen_timeouts: list[tuple[str, object]] = []
+    seen_urls: list[str] = []
+
+    def _enrichment_transport(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        seen_urls.append(url_str)
+        timeout_ext = request.extensions.get("timeout")
+        if url_str in (decoy_img_url, match_img_url, timeout_img_url):
+            seen_timeouts.append((url_str, timeout_ext))
+        if url_str.startswith(ai_inspector.DUCKDUCKGO_HTML_URL):
+            return httpx.Response(200, text=ddg_html)
+        if url_str == decoy_url:
+            return httpx.Response(200, text=decoy_page_html)
+        if url_str == match_url:
+            return httpx.Response(200, text=match_page_html)
+        if url_str == timeout_url:
+            return httpx.Response(200, text=timeout_page_html)
+        if url_str == decoy_img_url:
+            return httpx.Response(200, content=cand_decoy_img_bytes, headers={"content-type": "image/jpeg"})
+        if url_str == match_img_url:
+            return httpx.Response(200, content=cand_match_img_bytes, headers={"content-type": "image/jpeg"})
+        if url_str == timeout_img_url:
+            raise httpx.ReadTimeout("Simulated >3s thumbnail timeout", request=request)
+        return httpx.Response(404, text="Not found")
+
+    orig_make_client = ai_inspector._make_enrichment_http_client
+    orig_client_cls = real_genai.Client
+    orig_cache_path = ai_inspector.GEMINI_MODEL_CACHE_PATH
+    orig_inspector_cache = ai_inspector.INSPECTOR_CACHE_PATH
+    orig_vlm_auto = ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD
+    orig_vlm_cached_fn = ai_inspector._is_local_vlm_cached
+    prev_model_env = os.environ.pop("GEMINI_MODEL", None)
+    prev_key = os.environ.pop("GEMINI_API_KEY", None)
+
+    class _VisualEnrichGeminiSpy:
+        calls: list[dict] = []
+
+        def __init__(self, *, api_key=None, http_options=None, **kwargs):
+            del api_key, http_options, kwargs
+            self.models = SimpleNamespace(generate_content=self._generate_content)
+
+        def _generate_content(self, *, model, contents, config):
+            del config
+            type(self).calls.append({"model": model, "contents": list(contents)})
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "title": "Decathlon Kipsta Ginka Pro Futsal Shoes",
+                        "brand": "Decathlon",
+                        "sub_range": "Kipsta",
+                        "category": "footwear",
+                        "fabric_composition": "70% Polyurethane, 30% Polyester mesh upper; 100% Natural Rubber outsole",
+                        "fabric_summary": "70% Polyurethane / 30% Polyester mesh upper with natural rubber court sole",
+                        "description": "Low-profile indoor futsal shoes matching the uploaded tongue & panel silhouette.",
+                        "matched_url": match_url,
+                        "title_confidence": 94,
+                        "brand_confidence": 96,
+                        "category_confidence": 98,
+                        "fabric_confidence": 91,
+                        "reasoning_notes": "Matched tongue/heel proportions and court rubber outsole against ranked candidates.",
+                    }
+                )
+            )
+
+        def close(self):
+            return None
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ai_inspector.GEMINI_MODEL_CACHE_PATH = td_path / ".gemini_model_cache.json"
+            ai_inspector.INSPECTOR_CACHE_PATH = td_path / "inspector_cache.sqlite"
+            ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = False
+            ai_inspector._is_local_vlm_cached = lambda *a, **kw: False  # type: ignore[assignment]
+            reset_gemini_cooldown()
+            reset_local_vlm_cache()
+            reset_gemini_model_cache(clear_disk=True)
+            reset_inspector_cache()
+
+            def _mock_factory(*, timeout: float = 5.0, accept: str = "text/html,application/xhtml+xml"):
+                return httpx.Client(
+                    headers={"User-Agent": ai_inspector.USER_AGENT, "Accept": accept},
+                    timeout=httpx.Timeout(timeout),
+                    follow_redirects=True,
+                    transport=httpx.MockTransport(_enrichment_transport),
+                )
+
+            ai_inspector._make_enrichment_http_client = _mock_factory  # type: ignore[assignment]
+
+            # 2) _free_web_product_lookup(..., limit=5) collects all candidates + og:image URLs (no early break)
+            with _mock_factory() as direct_http:
+                multi = _free_web_product_lookup(
+                    "Decathlon",
+                    "Futsal Shoes",
+                    limit=5,
+                    category="footwear",
+                    use_cache=False,
+                    http_client=direct_http,
+                )
+            assert multi is not None
+            assert isinstance(multi.get("candidates"), list)
+            assert len(multi["candidates"]) == 3, multi
+            cand_urls = [c["url"] for c in multi["candidates"]]
+            assert cand_urls == [decoy_url, match_url, timeout_url], cand_urls
+            assert multi["candidates"][0]["image_url"] == decoy_img_url
+            assert multi["candidates"][1]["image_url"] == match_img_url
+            assert "Polyurethane" in (multi["candidates"][1]["fabric"] or "")
+
+            ws_paths = _copy_workspace_to_temp(td_path / "ws")
+            with _ScopedAppWorkspace(ws_paths):
+                with TestClient(app) as client:
+                    # 3a) Uploaded photo via POST /api/inspect/enrich (no GEMINI_API_KEY -> FashionSigLIP ranking picks match_url over DDG #1 decoy)
+                    seen_timeouts.clear()
+                    seen_urls.clear()
+                    r_upload = client.post(
+                        "/api/inspect/enrich",
+                        data={
+                            "brand": "Decathlon",
+                            "title": "Futsal Shoes",
+                            "category": "footwear",
+                        },
+                        files={"file": ("Screenshot 2026-11-20 at 10.00.00.png", query_shoe_bytes, "image/png")},
+                    )
+                    assert r_upload.status_code == 200, r_upload.text
+                    j_up = r_upload.json()
+                    assert j_up["grounded"] is True
+                    assert j_up["matched_url"] == match_url, j_up
+                    assert j_up["image_url"] == match_img_url, j_up
+                    assert j_up["title"] == "Decathlon Kipsta Ginka Pro Futsal Shoes", j_up
+                    assert j_up["brand_display"] == "Decathlon Kipsta", j_up
+                    assert "Polyurethane" in j_up["fabric_composition"], j_up
+                    assert j_up["visual_match_score"] is not None and j_up["visual_match_score"] > 0.7, j_up
+                    assert "fashionsiglip" in j_up["reasoning_notes"].lower()
+
+                    # Verify strict 3.0s per-image timeout on every thumbnail request & resilience to ReadTimeout on candidate 3
+                    assert len(seen_timeouts) == 3, seen_timeouts
+                    for thumb_u, t_ext in seen_timeouts:
+                        assert isinstance(t_ext, dict) and t_ext.get("read") == 3.0, (thumb_u, t_ext)
+
+                    # 3b) Wardrobe item_id photo + Gemini Vision receives uploaded photo + visually ranked top candidate
+                    save_resp = client.post(
+                        "/api/wardrobe/upload",
+                        data={
+                            "name": "Futsal Shoes",
+                            "brand": "Decathlon",
+                            "category": "footwear",
+                            "size_label": "UK 8.5",
+                            "fit_rating": "5",
+                            "rating": "5",
+                        },
+                        files={"file": ("futsal_shoe.png", query_shoe_bytes, "image/png")},
+                    )
+                    assert save_resp.status_code == 200, save_resp.text
+                    with Session(app.state.engine) as s:
+                        shoe_wi = s.execute(
+                            select(WardrobeItem).where(WardrobeItem.name == "Futsal Shoes")
+                        ).scalar_one()
+                        shoe_item_id = shoe_wi.id
+
+                    os.environ["GEMINI_API_KEY"] = "fake-key"
+                    _VisualEnrichGeminiSpy.calls.clear()
+                    real_genai.Client = _VisualEnrichGeminiSpy  # type: ignore[misc]
+                    r_item = client.post(
+                        "/api/inspect/enrich",
+                        data={
+                            "brand": "Decathlon",
+                            "title": "Futsal Shoes",
+                            "category": "footwear",
+                            "item_id": str(shoe_item_id),
+                            "bypass_cache": "true",
+                        },
+                    )
+                    assert r_item.status_code == 200, r_item.text
+                    j_item = r_item.json()
+                    assert j_item["source"] == "gemini"
+                    assert j_item["grounded"] is True
+                    assert j_item["matched_url"] == match_url, j_item
+                    assert j_item["image_url"] == match_img_url, j_item
+                    assert j_item["brand_display"] == "Decathlon Kipsta", j_item
+                    assert j_item["title"] == "Decathlon Kipsta Ginka Pro Futsal Shoes", j_item
+                    assert j_item["visual_match_score"] is not None and j_item["visual_match_score"] > 0.7
+                    assert len(_VisualEnrichGeminiSpy.calls) == 1
+                    sent_contents = _VisualEnrichGeminiSpy.calls[0]["contents"]
+                    has_image_part = any(
+                        getattr(part, "inline_data", None) is not None for part in sent_contents
+                    )
+                    assert has_image_part, "Expected attached wardrobe photo bytes in Gemini enrichment call"
+                    prompt_blob = "\n".join(str(p) for p in sent_contents if isinstance(p, str))
+                    assert match_url in prompt_blob
+                    assert "ranked_candidates" in prompt_blob
+
+            # 4) Verify frontend JS attaches dropzone _selectedFile and edit-card item_id/file
+            autofill_js = (
+                ROOT / "app" / "templates" / "partials" / "ai_autofill_script.html"
+            ).read_text(encoding="utf-8")
+            assert "dropzone._selectedFile" in autofill_js
+            assert "allowVisualModelUpdate" in autofill_js
+            assert 'fd.append("item_id", itemId)' in autofill_js
+            assert 'fd.append("file", selectedFile' in autofill_js
+    finally:
+        reset_gemini_cooldown()
+        reset_local_vlm_cache()
+        reset_gemini_model_cache(clear_disk=True)
+        ai_inspector._make_enrichment_http_client = orig_make_client  # type: ignore[assignment]
+        ai_inspector._is_local_vlm_cached = orig_vlm_cached_fn  # type: ignore[assignment]
+        ai_inspector.GEMINI_MODEL_CACHE_PATH = orig_cache_path
+        ai_inspector.INSPECTOR_CACHE_PATH = orig_inspector_cache
+        ai_inspector.LOCAL_VLM_AUTO_DOWNLOAD = orig_vlm_auto
+        real_genai.Client = orig_client_cls  # type: ignore[misc]
+        if prev_model_env is not None:
+            os.environ["GEMINI_MODEL"] = prev_model_env
+        else:
+            os.environ.pop("GEMINI_MODEL", None)
+        if prev_key is not None:
+            os.environ["GEMINI_API_KEY"] = prev_key
+        else:
+            os.environ.pop("GEMINI_API_KEY", None)
+
+    return "Subtle brand emblem prompt & image-grounded Marqo-FashionSigLIP candidate ranking OK"
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.ERROR, format="%(levelname)s %(name)s: %(message)s")
 

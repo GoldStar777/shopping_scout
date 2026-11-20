@@ -236,8 +236,9 @@
 
   function hasFormContent(form) {
     if (!form) return false;
+    const dz = form.querySelector("[data-dropzone]");
     const fileInput = form.querySelector('input[type="file"]');
-    if (fileInput && fileInput.files && fileInput.files.length > 0) return true;
+    if ((fileInput && fileInput.files && fileInput.files.length > 0) || (dz && dz._selectedFile)) return true;
 
     const textSelectors = [
       'input[name="name"]',
@@ -347,6 +348,13 @@
     const isCached = Boolean(options.cached);
     const isGemini = options.source === "gemini";
     const isLocalVlm = options.source === "local_vlm";
+    const hasVisualMatch =
+      options.visualMatchScore !== null &&
+      options.visualMatchScore !== undefined &&
+      !Number.isNaN(Number(options.visualMatchScore));
+    const visualMatchSuffix = hasVisualMatch
+      ? " · Photo Match " + Math.max(0, Math.min(100, Math.round(Number(options.visualMatchScore) * 100))) + "%"
+      : "";
 
     if (isCached) {
       banner.classList.add("bg-emerald-50/70", "border-emerald-200");
@@ -365,17 +373,17 @@
         sourceBadge.title = options.modelUsed ? "Cached result (" + options.modelUsed + ")" : "Cached in SQLite";
       } else if (isGemini) {
         sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white";
-        sourceBadge.textContent = options.grounded
+        sourceBadge.textContent = (options.grounded
           ? "☁️ Gemini Flash (Free Tier) · Web Verified"
-          : "☁️ Gemini Flash (Free Tier)";
+          : "☁️ Gemini Flash (Free Tier)") + visualMatchSuffix;
         sourceBadge.title = options.modelUsed || "";
       } else if (isLocalVlm) {
         sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-700 text-white";
-        sourceBadge.textContent = options.engineBadge || "🖥️ Local M3 VLM (Qwen2.5-VL-3B)";
+        sourceBadge.textContent = (options.engineBadge || "🖥️ Local M3 VLM (Qwen2.5-VL-3B)") + visualMatchSuffix;
         sourceBadge.title = options.modelUsed || "";
       } else {
         sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-200";
-        sourceBadge.textContent = options.engineBadge || "🧭 Local FashionSigLIP";
+        sourceBadge.textContent = (options.engineBadge || "🧭 Local FashionSigLIP") + visualMatchSuffix;
         sourceBadge.removeAttribute("title");
       }
     }
@@ -407,6 +415,15 @@
   function populateFormFromInspection(form, data, options) {
     if (!form || !data) return;
     const preserveIdentity = Boolean(options && options.preserveIdentity);
+    const hasVisualMatch =
+      data.visual_match_score !== null &&
+      data.visual_match_score !== undefined &&
+      !Number.isNaN(Number(data.visual_match_score));
+    const allowVisualRefine = Boolean(
+      preserveIdentity &&
+        data.grounded &&
+        (hasVisualMatch || (options && options.allowVisualModelUpdate))
+    );
 
     if (!preserveIdentity) {
       const titleInput = form.querySelector('input[name="name"], input[name="title"]');
@@ -431,6 +448,32 @@
       const priceInput = form.querySelector('input[name="price"]');
       if (priceInput && data.price !== null && data.price !== undefined && !Number.isNaN(Number(data.price))) {
         priceInput.value = Number(data.price).toFixed(2);
+      }
+    } else if (allowVisualRefine) {
+      const titleInput = form.querySelector('input[name="name"], input[name="title"]');
+      const nextTitle = (data.title || "").trim();
+      if (
+        titleInput &&
+        nextTitle &&
+        nextTitle !== "Uploaded Garment" &&
+        nextTitle !== "Inspected Garment"
+      ) {
+        titleInput.value = nextTitle;
+      }
+
+      const brandInput = form.querySelector('input[name="brand"]');
+      const nextBrand = (data.brand_display || data.brand || "").trim();
+      if (brandInput && nextBrand) {
+        const curBrand = brandInput.value.trim();
+        if (
+          !curBrand ||
+          (nextBrand.toLowerCase().includes(curBrand.toLowerCase()) &&
+            nextBrand.length > curBrand.length)
+        ) {
+          brandInput.value = nextBrand;
+          resetUnknownBrandConfirm(form);
+          clearValidationBox(form);
+        }
       }
     }
 
@@ -483,6 +526,8 @@
       engineBadge: data.engine_badge || null,
       grounded: Boolean(data.grounded),
       cached: Boolean(data.cached),
+      visualMatchScore:
+        data.visual_match_score !== undefined ? data.visual_match_score : null,
       matchedUrl: data.matched_url || null,
       notes: descNote,
       imageUrl: data.image_url || null,
@@ -607,7 +652,16 @@
     const titleInput = form.querySelector('input[name="name"], input[name="title"]');
     const catSelect = form.querySelector('select[name="category"]');
     const sizeInput = form.querySelector('input[name="size_label"], input[name="size_hint"]');
+    const dropzone = form.querySelector("[data-dropzone]");
     const fileInput = form.querySelector('input[type="file"]');
+    const selectedFile =
+      (fileInput && fileInput.files && fileInput.files[0]) ||
+      (dropzone && dropzone._selectedFile) ||
+      null;
+    const itemId =
+      (btn && btn.getAttribute("data-item-id")) ||
+      form.getAttribute("data-item-id") ||
+      "";
 
     const brandVal = brandInput ? brandInput.value.trim() : "";
     const titleVal = titleInput ? titleInput.value.trim() : "";
@@ -617,7 +671,7 @@
     }
 
     const origText = btn ? btn.textContent : "";
-    if (btn) btn.textContent = "Looking up…";
+    if (btn) btn.textContent = selectedFile ? "Matching photo & web…" : "Looking up…";
     setFormInspecting(form, true);
 
     const controller = new AbortController();
@@ -631,8 +685,9 @@
       fd.append("title", titleVal);
       if (catSelect && catSelect.value) fd.append("category", catSelect.value);
       if (sizeInput && sizeInput.value.trim()) fd.append("size_label", sizeInput.value.trim());
-      if (fileInput && fileInput.files && fileInput.files[0]) {
-        fd.append("file", fileInput.files[0], fileInput.files[0].name || "garment.png");
+      if (itemId) fd.append("item_id", itemId);
+      if (selectedFile) {
+        fd.append("file", selectedFile, selectedFile.name || "garment.png");
       }
       const resp = await fetch("/api/inspect/enrich", {
         method: "POST",
@@ -646,7 +701,10 @@
         setBanner(form, { error: payload.detail || "Could not re-enrich from brand and title." });
         return;
       }
-      populateFormFromInspection(form, payload, { preserveIdentity: true });
+      populateFormFromInspection(form, payload, {
+        preserveIdentity: true,
+        allowVisualModelUpdate: Boolean(selectedFile),
+      });
     } catch (err) {
       const msg = err && err.name === "AbortError"
         ? "Online product lookup timed out — please retry or edit fields manually."
@@ -669,6 +727,8 @@
     const catSelect = form.querySelector('select[name="category"]');
     const sizeInput = form.querySelector('input[name="size_label"]');
     const fileInput = form.querySelector('input[type="file"]');
+    const selectedFile =
+      (fileInput && fileInput.files && fileInput.files[0]) || null;
     const statusEl = form.querySelector("[data-edit-enrich-status]");
 
     const brandVal = brandInput ? brandInput.value.trim() : "";
@@ -683,9 +743,12 @@
 
     const origText = btn.textContent;
     btn.disabled = true;
-    btn.textContent = "Looking up…";
+    btn.textContent = selectedFile || itemId ? "Matching photo & web…" : "Looking up…";
     if (statusEl) {
-      statusEl.textContent = "Searching product listing…";
+      statusEl.textContent =
+        selectedFile || itemId
+          ? "Matching photo & product listings…"
+          : "Searching product listing…";
       statusEl.className = "text-[10px] text-indigo-700 animate-pulse";
     }
 
@@ -701,8 +764,8 @@
       if (catSelect && catSelect.value) fd.append("category", catSelect.value);
       if (sizeInput && sizeInput.value.trim()) fd.append("size_label", sizeInput.value.trim());
       if (itemId) fd.append("item_id", itemId);
-      if (fileInput && fileInput.files && fileInput.files[0]) {
-        fd.append("file", fileInput.files[0], fileInput.files[0].name || "garment.png");
+      if (selectedFile) {
+        fd.append("file", selectedFile, selectedFile.name || "garment.png");
       }
 
       const resp = await fetch("/api/inspect/enrich", {
@@ -719,6 +782,34 @@
           statusEl.className = "text-[10px] text-rose-700";
         }
         return;
+      }
+
+      if (
+        payload.grounded &&
+        payload.visual_match_score !== null &&
+        payload.visual_match_score !== undefined &&
+        !Number.isNaN(Number(payload.visual_match_score))
+      ) {
+        const nextTitle = (payload.title || "").trim();
+        if (
+          titleInput &&
+          nextTitle &&
+          nextTitle !== "Uploaded Garment" &&
+          nextTitle !== "Inspected Garment"
+        ) {
+          titleInput.value = nextTitle;
+        }
+        const nextBrand = (payload.brand_display || payload.brand || "").trim();
+        if (brandInput && nextBrand) {
+          const curBrand = brandInput.value.trim();
+          if (
+            !curBrand ||
+            (nextBrand.toLowerCase().includes(curBrand.toLowerCase()) &&
+              nextBrand.length > curBrand.length)
+          ) {
+            brandInput.value = nextBrand;
+          }
+        }
       }
 
       const fabricText = payload.fabric_summary || payload.fabric_composition || "";
@@ -767,21 +858,29 @@
         setSizePreviewResolved(form, editSizePreview, payload.size_guide.display_summary);
       }
 
+      const hasEditVisual =
+        payload.visual_match_score !== null &&
+        payload.visual_match_score !== undefined &&
+        !Number.isNaN(Number(payload.visual_match_score));
+      const editMatchSuffix = hasEditVisual
+        ? " · Photo match (" + Math.max(0, Math.min(100, Math.round(Number(payload.visual_match_score) * 100))) + "%)"
+        : "";
+
       if (statusEl) {
         if (payload.cached) {
-          statusEl.textContent = "⚡ Cached";
+          statusEl.textContent = "⚡ Cached" + editMatchSuffix;
           statusEl.className = "text-[10px] text-emerald-700 font-medium";
         } else if (payload.source === "gemini") {
-          statusEl.textContent = payload.grounded
+          statusEl.textContent = (payload.grounded
             ? "✓ Verified via Web + ☁️ Gemini Flash (Free Tier)"
-            : "✓ Enriched via ☁️ Gemini Flash (Free Tier)";
+            : "✓ Enriched via ☁️ Gemini Flash (Free Tier)") + editMatchSuffix;
           statusEl.className = "text-[10px] text-emerald-700 font-medium";
         } else if (payload.source === "local_vlm") {
-          statusEl.textContent = payload.engine_badge || "✓ 🖥️ Local M3 VLM (Qwen2.5-VL-3B)";
+          statusEl.textContent = (payload.engine_badge || "✓ 🖥️ Local M3 VLM (Qwen2.5-VL-3B)") + editMatchSuffix;
           statusEl.className = "text-[10px] text-sky-700 font-medium";
         } else {
           statusEl.textContent = payload.grounded
-            ? "✓ Verified via Free Web Lookup"
+            ? ("✓ Verified via Free Web Lookup" + editMatchSuffix)
             : (payload.reasoning_notes || "🧭 Local FashionSigLIP fallback used.");
           statusEl.className = payload.grounded
             ? "text-[10px] text-emerald-700 font-medium"
@@ -814,6 +913,7 @@
       dropzone._objectUrl = null;
     }
     if (!file) {
+      dropzone._selectedFile = null;
       previewWrap.classList.add("hidden");
       if (emptyEl) emptyEl.classList.remove("hidden");
       imgEl.removeAttribute("src");
@@ -821,6 +921,7 @@
       return;
     }
 
+    dropzone._selectedFile = file;
     const objUrl = URL.createObjectURL(file);
     dropzone._objectUrl = objUrl;
     imgEl.src = objUrl;
@@ -989,6 +1090,7 @@
         evt.preventDefault();
         evt.stopPropagation();
         fileInput.value = "";
+        dropzone._selectedFile = null;
         showPreview(dropzone, null);
         clearFormInspectionUI(form);
         if (inspectBtn) inspectBtn.classList.add("hidden");
@@ -999,7 +1101,7 @@
     if (inspectBtn) {
       inspectBtn.addEventListener("click", function (evt) {
         evt.preventDefault();
-        const f = fileInput.files && fileInput.files[0];
+        const f = (fileInput.files && fileInput.files[0]) || dropzone._selectedFile;
         if (!f) {
           setBanner(form, { error: "Drop or choose a photo first." });
           return;

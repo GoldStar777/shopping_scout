@@ -25,12 +25,13 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal, Optional
-from urllib.parse import parse_qs, unquote, urlparse
+from typing import Any, Literal, Optional, Sequence
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 import numpy as np
@@ -111,6 +112,7 @@ LOCAL_VLM_AUTO_DOWNLOAD: bool = (
     not in ("0", "false", "no")
 )
 DUCKDUCKGO_HTML_URL: str = "https://html.duckduckgo.com/html/"
+ENRICH_CANDIDATE_IMAGE_TIMEOUT_SECONDS: float = 3.0
 NO_API_KEY_MESSAGE = "No GEMINI_API_KEY found in .env — used local classifier"
 
 VALID_INSPECTOR_CATEGORIES: tuple[str, ...] = (
@@ -350,6 +352,7 @@ _DOMAIN_BRANDS: dict[str, str] = {
     "thenorthface": "The North Face",
     "patagonia": "Patagonia",
     "carhartt-wip": "Carhartt WIP",
+    "decathlon": "Decathlon",
     "sportsdirect": "Sports Direct",
     "boohooman": "boohooMAN",
 }
@@ -374,6 +377,7 @@ _KNOWN_BRANDS: tuple[tuple[str, str], ...] = (
     ("moss bros", "Moss Bros"),
     ("carhartt wip", "Carhartt WIP"),
     ("carhartt", "Carhartt"),
+    ("decathlon", "Decathlon"),
     ("hollister", "Hollister"),
     ("castore", "Castore"),
     ("uniqlo", "Uniqlo"),
@@ -404,6 +408,7 @@ _SUBRANGE_BRAND_MAP: tuple[tuple[str, str, Optional[str]], ...] = (
     ("heattech", "Heattech", "Uniqlo"),
     ("protek", "Protek", "Castore"),
     ("gel-resolution", "Gel-Resolution", "Asics"),
+    ("kipsta", "Kipsta", "Decathlon"),
 )
 
 _SCREENSHOT_FILENAME_RE = re.compile(
@@ -564,6 +569,7 @@ class GarmentInspectionResult(BaseModel):
     price: Optional[float] = None
     image_url: Optional[str] = None
     matched_url: Optional[str] = None
+    visual_match_score: Optional[float] = None
     grounded: bool = False
     cached: bool = False
     size_guide: Optional[BrandSizeGuide] = None
@@ -902,6 +908,16 @@ def _normalize_enrichment_key(brand: str, title: str) -> tuple[str, str]:
     return b_norm, t_norm
 
 
+def _enrichment_cache_keys(
+    brand: str, title: str, image_hash: Optional[str] = None
+) -> tuple[str, str]:
+    b_norm, t_norm = _normalize_enrichment_key(brand, title)
+    img_key = (image_hash or "").strip().lower()[:16]
+    if img_key:
+        t_norm = f"{t_norm}#img:{img_key}" if t_norm else f"#img:{img_key}"
+    return b_norm, t_norm
+
+
 def _is_degraded_inspection_result(result: GarmentInspectionResult) -> bool:
     """Return True if an inspection result came from an API error or local fallback."""
     notes_low = (result.reasoning_notes or "").strip().lower()
@@ -1082,9 +1098,9 @@ class InspectorCache:
                 conn.close()
 
     def get_enrichment_result(
-        self, brand: str, title: str
+        self, brand: str, title: str, *, image_hash: Optional[str] = None
     ) -> Optional[GarmentInspectionResult]:
-        b_norm, t_norm = _normalize_enrichment_key(brand, title)
+        b_norm, t_norm = _enrichment_cache_keys(brand, title, image_hash=image_hash)
         if not b_norm and not t_norm:
             return None
         with self._lock:
@@ -1106,9 +1122,14 @@ class InspectorCache:
             return None
 
     def set_enrichment_result(
-        self, brand: str, title: str, result: GarmentInspectionResult
+        self,
+        brand: str,
+        title: str,
+        result: GarmentInspectionResult,
+        *,
+        image_hash: Optional[str] = None,
     ) -> None:
-        b_norm, t_norm = _normalize_enrichment_key(brand, title)
+        b_norm, t_norm = _enrichment_cache_keys(brand, title, image_hash=image_hash)
         if (not b_norm and not t_norm) or (
             result.source not in ("gemini", "local_vlm") and not result.grounded
         ):
@@ -1258,17 +1279,24 @@ _CATEGORY_GUIDANCE = (
 _IMAGE_PROMPT = (
     "You are a menswear & apparel garment cataloguing specialist. "
     "Analyze ONLY the garment visible in this single photo (and the filename hint if provided).\n"
+    "Closely inspect subtle non-text brand marks and construction signatures in addition to any printed labels: "
+    "check shoe tongue emblems, heel tabs, midsole/outsole logos, chest crests and tonal or contrast embroidery, "
+    "woven side/hem tabs, branded zipper pulls or hardware, and distinctive panel or stitching signatures.\n"
     "Return structured JSON with:\n"
     "- title: concise descriptive item name based solely on what is visible (colour, garment type, neckline or silhouette).\n"
-    "- brand: manufacturer brand ONLY if visibly printed or embroidered on the garment, logo, or tag, else empty string '' (never invent or guess a brand).\n"
-    "- sub_range: leave empty (\"\") unless a specific sub-range or collection name is explicitly printed on a visible label or listing.\n"
+    "- brand: manufacturer or parent brand whenever visibly printed/embroidered on the garment/tag OR strongly "
+    "identified by an unmistakable non-text emblem, chest crest, shoe tongue/heel tab mark, zipper pull, or distinctive "
+    "panel/stitching signature; return empty string '' ONLY when visual cues are genuinely ambiguous (never randomly guess a brand).\n"
+    "- sub_range: leave empty (\"\") unless a specific sub-range, sports line, or sub-brand is explicitly printed on a "
+    "visible label or listing OR strongly identified alongside a parent brand by a recognizable visual emblem/mark "
+    "(put the parent maker in 'brand' and the sub-brand/line in 'sub_range').\n"
     f"- category: {_CATEGORY_GUIDANCE}\n"
     "- estimated_size: read any visible neck/waist/collar/shoe size tag accurately (high confidence 80-98); if no size tag is visibly readable, return an empty string '' with size_confidence 0 (NEVER guess '32x30' or another size).\n"
     "- fabric_composition: likely fabric composition or weave identified visually or from standard garment knowledge for the visible garment (e.g. '80% Cotton, 20% Polyester', '100% Cotton loopback jersey', '100% Merino Wool', 'brushed cotton-blend fleece', 'quilted nylon', 'heavy cotton pique').\n"
     "- fabric_summary: concise fabric composition & weave summary (e.g. '80% Cotton, 20% Polyester — smooth loopback jersey').\n"
     "- description: 1 concise sentence describing fabric feel/weight, collar/silhouette, and colour.\n"
     "- title_confidence, brand_confidence, category_confidence, size_confidence, fabric_confidence: integers 0-100 reflecting true certainty.\n"
-    "- reasoning_notes: brief 1-2 sentence explanation of visual cues (logos, weave, silhouette, visible care/size labels)."
+    "- reasoning_notes: brief 1-2 sentence explanation of observed visual cues (logos, non-text emblems, chest crests, tongue/heel tabs, zipper pulls, panel/stitching signatures, weave, silhouette, visible care/size labels)."
 )
 
 
@@ -2180,6 +2208,17 @@ _FABRIC_LINE_KEYWORDS: tuple[str, ...] = (
     "lining",
     "shell",
     "outer:",
+    "upper",
+    "outsole",
+    "midsole",
+    "sole",
+    "rubber",
+    "mesh",
+    "leather",
+    "suede",
+    "synthetic",
+    "polyurethane",
+    "eva",
 )
 
 
@@ -2251,27 +2290,119 @@ def _make_lookup_source(url: str, cfg: SourcesConfig) -> Source:
     )
 
 
+_NON_PRODUCT_IMG_RE = re.compile(
+    r"(?:\b(?:logo|icon|sprite|pixel|spacer|badge|favicon|avatar)\b|\.svg(?:\?|$))",
+    re.I,
+)
+
+
+def _make_enrichment_http_client(
+    *,
+    timeout: float = 5.0,
+    accept: str = "text/html,application/xhtml+xml",
+) -> httpx.Client:
+    """Create a short-lived httpx.Client for web product & thumbnail lookups."""
+    return httpx.Client(
+        headers={"User-Agent": USER_AGENT, "Accept": accept},
+        timeout=httpx.Timeout(timeout),
+        follow_redirects=True,
+    )
+
+
+def _extract_primary_image_url(html_text: str, page_url: str) -> Optional[str]:
+    """Extract og:image / twitter:image / primary product image URL from a product page."""
+    if not html_text:
+        return None
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    def _resolve(raw: Optional[str]) -> Optional[str]:
+        if not isinstance(raw, str):
+            return None
+        val = raw.strip()
+        if not val or val.startswith("data:"):
+            return None
+        return _normalize_http_url(urljoin(page_url, val))
+
+    def _meta_val(prop: str, attr: str = "property") -> Optional[str]:
+        el = soup.find("meta", attrs={attr: prop})
+        if el is None or not el.get("content"):
+            return None
+        return str(el.get("content")).strip() or None
+
+    for prop, attr in (
+        ("og:image:secure_url", "property"),
+        ("og:image", "property"),
+        ("og:image", "name"),
+        ("twitter:image", "name"),
+        ("twitter:image", "property"),
+    ):
+        resolved = _resolve(_meta_val(prop, attr))
+        if resolved and not _NON_PRODUCT_IMG_RE.search(resolved):
+            return resolved
+
+    link_img = soup.find(
+        "link",
+        attrs={
+            "rel": lambda rel_val: bool(
+                rel_val
+                and "image_src"
+                in [
+                    str(tok).lower()
+                    for tok in (rel_val if isinstance(rel_val, list) else [rel_val])
+                ]
+            )
+        },
+    )
+    if link_img and link_img.get("href"):
+        resolved = _resolve(str(link_img.get("href")))
+        if resolved and not _NON_PRODUCT_IMG_RE.search(resolved):
+            return resolved
+
+    itemprop_img = soup.find("img", attrs={"itemprop": "image"})
+    img_candidates = [itemprop_img] if itemprop_img is not None else []
+    img_candidates.extend(soup.find_all("img", limit=15))
+    for img in img_candidates:
+        if img is None:
+            continue
+        alt = str(img.get("alt") or "")
+        if _NON_PRODUCT_IMG_RE.search(alt):
+            continue
+        raw_src = img.get("src") or img.get("data-src")
+        if not raw_src and img.get("srcset"):
+            raw_src = str(img.get("srcset")).split(",")[0].strip().split(" ")[0]
+        resolved = _resolve(str(raw_src) if raw_src else None)
+        if resolved and not _NON_PRODUCT_IMG_RE.search(resolved):
+            return resolved
+    return None
+
+
 def _free_web_product_lookup(
     brand: str,
     title: str,
+    limit: int = 5,
     *,
     category: Optional[str] = None,
     sources_cfg: Optional[SourcesConfig] = None,
     timeout: float = 5.0,
-    max_results: int = 3,
+    max_results: Optional[int] = None,
     use_cache: bool = True,
     cache_path: Optional[Path] = None,
     http_client: Optional[httpx.Client] = None,
 ) -> Optional[dict[str, Any]]:
-    """Zero-cost product lookup using DuckDuckGo HTML + app/ingestor.py extraction."""
+    """Zero-cost product lookup collecting top candidate product pages + images via DuckDuckGo HTML."""
     clean_brand = (brand or "").strip()
     clean_title = (title or "").strip()
     if not clean_brand and not clean_title:
         return None
+    effective_limit = max(1, int(max_results if max_results is not None else limit))
 
     if use_cache:
         cached = InspectorCache(cache_path).get_web_lookup(clean_brand, clean_title)
-        if cached is not None:
+        if (
+            cached is not None
+            and isinstance(cached.get("candidates"), list)
+            and len(cached["candidates"]) > 0
+        ):
             return cached
 
     cfg = sources_cfg or load_sources()
@@ -2283,17 +2414,20 @@ def _free_web_product_lookup(
     query_parts = [clean_brand, clean_title]
     if cat_hint and cat_hint not in clean_title.lower():
         query_parts.append(cat_hint)
-    query_parts.append("mens fabric composition")
+    is_footwear_query = cat_hint == "footwear" or bool(
+        re.search(
+            r"\b(?:shoes?|trainers?|sneakers?|boots?|futsal|cleats?|loafers?)\b",
+            clean_title,
+            re.I,
+        )
+    )
+    query_parts.append("mens" if is_footwear_query else "mens fabric composition")
     query = " ".join(p for p in query_parts if p).strip()
 
     own_client: Optional[httpx.Client] = None
     active_http = http_client
     if active_http is None:
-        own_client = httpx.Client(
-            headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
-            timeout=timeout,
-            follow_redirects=True,
-        )
+        own_client = _make_enrichment_http_client(timeout=timeout)
         active_http = own_client
 
     try:
@@ -2348,7 +2482,7 @@ def _free_web_product_lookup(
         brand_compact = re.sub(r"[^a-z0-9]+", "", clean_brand.lower())
         whitelisted_domains = {s.domain.lower() for s in cfg.whitelisted_sources}
 
-        filtered_hits: list[tuple[int, str, str, str]] = []
+        filtered_hits: list[tuple[int, int, str, str, str]] = []
         for idx, (url, r_title, snippet) in enumerate(raw_hits):
             dom = domain_of(url).lower()
             if not dom:
@@ -2367,79 +2501,210 @@ def _free_web_product_lookup(
                 rank += 4
             if "/p/" in url or "/products/" in url:
                 rank += 2
-            filtered_hits.append((-rank, idx, url, r_title + (" — " + snippet if snippet else "")))
+            filtered_hits.append((-rank, idx, url, r_title, snippet))
 
         if not filtered_hits:
             return None
 
         filtered_hits.sort(key=lambda item: (item[0], item[1]))
-        candidates = filtered_hits[: max(1, int(max_results))]
-        snippets_list = [c[3][:350] for c in candidates if c[3]]
+        top_hits = filtered_hits[:effective_limit]
+        snippets_list = [
+            (h_title + (" — " + h_snip if h_snip else ""))[:350]
+            for _, _, _, h_title, h_snip in top_hits
+            if h_title or h_snip
+        ]
 
-        chosen_url: Optional[str] = candidates[0][2]
-        scraped_prod: Optional[ScrapedProduct] = None
-        page_fabric_detail: Optional[str] = None
-        page_excerpt: str = ""
-
-        for _neg_rank, _idx, cand_url, _hit_text in candidates:
+        def _fetch_one_candidate(
+            cand_rank: int,
+            cand_url: str,
+            hit_title: str,
+            hit_snippet: str,
+            client_override: Optional[httpx.Client],
+        ) -> Optional[dict[str, Any]]:
             source = _make_lookup_source(cand_url, cfg)
-            # Check Shopify JSON when using default live client
-            if http_client is None:
-                try:
-                    scraped_cand = _sync_scrape_product_url(cand_url, cfg, timeout=timeout)
-                except SourceBlocked:
-                    continue
-                if scraped_cand is not None:
-                    scraped_prod = scraped_cand
-                    chosen_url = cand_url
-                    if scraped_cand.fabric or scraped_cand.description:
-                        break
-                    continue
+            cand_prod: Optional[ScrapedProduct] = None
+            cand_detail_fab: Optional[str] = None
+            cand_excerpt: str = ""
+            cand_image: Optional[str] = None
+
+            local_client: Optional[httpx.Client] = None
+            client_to_use = client_override
+            if client_to_use is None:
+                local_client = _make_enrichment_http_client(timeout=timeout)
+                client_to_use = local_client
 
             try:
-                page_resp = active_http.get(cand_url)
-            except httpx.HTTPError:
-                continue
-            if page_resp.status_code >= 400 or not page_resp.text:
-                continue
-            try:
-                _check_block(page_resp.status_code, page_resp.text, None)
-            except SourceBlocked:
-                continue
+                parsed_cand = urlparse(cand_url)
+                m_shopify = re.search(r"(/products/[^/?#]+)", parsed_cand.path)
+                if client_override is None and m_shopify:
+                    json_url = (
+                        f"{parsed_cand.scheme or 'https'}://{parsed_cand.netloc}"
+                        f"{m_shopify.group(1)}.json"
+                    )
+                    try:
+                        r_json = client_to_use.get(
+                            json_url,
+                            headers={"Accept": "application/json"},
+                        )
+                        if r_json.status_code == 200:
+                            payload_json = r_json.json()
+                            if isinstance(payload_json, dict) and isinstance(
+                                payload_json.get("product"), dict
+                            ):
+                                items = parse_shopify_products(
+                                    {"products": [payload_json["product"]]}, source
+                                )
+                                if items:
+                                    cand_prod = items[0]
+                    except (httpx.HTTPError, ValueError):
+                        pass
 
-            cand_prod = _extract_single_product_from_html(page_resp.text, source, cand_url)
-            cand_detail_fab = extract_detail_fabric(page_resp.text)
-            cand_excerpt = _extract_fabric_excerpt(page_resp.text)
-            if cand_prod is not None or cand_detail_fab or cand_excerpt:
-                chosen_url = cand_url
-                scraped_prod = cand_prod
-                page_fabric_detail = cand_detail_fab
-                page_excerpt = cand_excerpt
-                if (cand_prod and cand_prod.fabric) or cand_detail_fab:
-                    break
+                if cand_prod is None or not cand_prod.image_url or not cand_prod.fabric:
+                    try:
+                        page_resp = client_to_use.get(cand_url)
+                    except httpx.HTTPError:
+                        page_resp = None
+                    if page_resp is not None and page_resp.status_code < 400 and page_resp.text:
+                        try:
+                            _check_block(page_resp.status_code, page_resp.text, None)
+                            html_prod = _extract_single_product_from_html(
+                                page_resp.text, source, cand_url
+                            )
+                            if html_prod is not None:
+                                if cand_prod is None:
+                                    cand_prod = html_prod
+                                else:
+                                    if not cand_prod.image_url and html_prod.image_url:
+                                        cand_prod.image_url = html_prod.image_url
+                                    if not cand_prod.fabric and html_prod.fabric:
+                                        cand_prod.fabric = html_prod.fabric
+                                    if not cand_prod.description and html_prod.description:
+                                        cand_prod.description = html_prod.description
+                            cand_detail_fab = extract_detail_fabric(page_resp.text)
+                            cand_excerpt = _extract_fabric_excerpt(page_resp.text)
+                            cand_image = _normalize_http_url(
+                                (cand_prod.image_url if cand_prod else None)
+                                or _extract_primary_image_url(page_resp.text, cand_url)
+                            )
+                        except SourceBlocked:
+                            if cand_prod is None:
+                                return None
 
-        snippet_fabric = extract_fabric(" ".join(snippets_list))
-        resolved_fabric = (
-            (scraped_prod.fabric if scraped_prod else None)
-            or page_fabric_detail
-            or snippet_fabric
+                if cand_image is None and cand_prod is not None:
+                    cand_image = _normalize_http_url(cand_prod.image_url)
+
+                if (
+                    cand_prod is None
+                    and not cand_detail_fab
+                    and not cand_excerpt
+                    and not cand_image
+                ):
+                    return None
+
+                cand_fabric = (
+                    (cand_prod.fabric if cand_prod else None)
+                    or cand_detail_fab
+                    or extract_fabric(hit_snippet)
+                )
+                cand_desc = (
+                    (cand_prod.description if cand_prod and cand_prod.description else None)
+                    or (hit_snippet if hit_snippet else None)
+                )
+                return {
+                    "url": _normalize_http_url(
+                        (cand_prod.url if cand_prod else None) or cand_url
+                    ),
+                    "title": (
+                        cand_prod.title if cand_prod and cand_prod.title else hit_title
+                    )
+                    or "",
+                    "brand": cand_prod.brand if cand_prod and cand_prod.brand else None,
+                    "image_url": cand_image,
+                    "fabric": cand_fabric,
+                    "description": cand_desc,
+                    "price": cand_prod.current_price if cand_prod else None,
+                    "category": cand_prod.category if cand_prod else None,
+                    "snippet": hit_snippet[:350],
+                    "page_excerpt": cand_excerpt,
+                    "search_rank": cand_rank,
+                }
+            finally:
+                if local_client is not None:
+                    local_client.close()
+
+        collected_candidates: list[dict[str, Any]] = []
+        if http_client is not None or len(top_hits) <= 1:
+            for cand_idx, (_, _, cand_url, h_title, h_snip) in enumerate(top_hits):
+                res_cand = _fetch_one_candidate(cand_idx, cand_url, h_title, h_snip, http_client)
+                if res_cand is not None:
+                    collected_candidates.append(res_cand)
+        else:
+            ordered_results: list[Optional[dict[str, Any]]] = [None] * len(top_hits)
+            with ThreadPoolExecutor(max_workers=min(5, len(top_hits))) as pool:
+                future_map = {
+                    pool.submit(
+                        _fetch_one_candidate, cand_idx, cand_url, h_title, h_snip, None
+                    ): cand_idx
+                    for cand_idx, (_, _, cand_url, h_title, h_snip) in enumerate(top_hits)
+                }
+                for fut, cand_idx in future_map.items():
+                    try:
+                        ordered_results[cand_idx] = fut.result()
+                    except Exception:
+                        ordered_results[cand_idx] = None
+            collected_candidates = [c for c in ordered_results if c is not None]
+
+        if not collected_candidates:
+            for cand_idx, (_, _, cand_url, h_title, h_snip) in enumerate(top_hits):
+                if h_title or h_snip:
+                    collected_candidates.append(
+                        {
+                            "url": _normalize_http_url(cand_url),
+                            "title": h_title,
+                            "brand": None,
+                            "image_url": None,
+                            "fabric": extract_fabric(h_snip),
+                            "description": h_snip or None,
+                            "price": None,
+                            "category": None,
+                            "snippet": h_snip[:350],
+                            "page_excerpt": "",
+                            "search_rank": cand_idx,
+                        }
+                    )
+
+        if not collected_candidates:
+            return None
+
+        primary = next(
+            (c for c in collected_candidates if c.get("fabric") or c.get("description")),
+            collected_candidates[0],
         )
+        snippet_fabric = extract_fabric(" ".join(snippets_list))
+        resolved_fabric = primary.get("fabric") or snippet_fabric
         out_data: dict[str, Any] = {
             "query": query,
-            "matched_url": _normalize_http_url((scraped_prod.url if scraped_prod else None) or chosen_url),
-            "scraped_title": scraped_prod.title if scraped_prod else None,
-            "scraped_brand": scraped_prod.brand if scraped_prod else None,
+            "matched_url": _normalize_http_url(primary.get("url")),
+            "scraped_title": primary.get("title") or None,
+            "scraped_brand": primary.get("brand") or None,
             "fabric": resolved_fabric,
-            "description": scraped_prod.description if scraped_prod else None,
-            "price": scraped_prod.current_price if scraped_prod else None,
-            "image_url": scraped_prod.image_url if scraped_prod else None,
-            "category": scraped_prod.category if scraped_prod else None,
+            "description": primary.get("description") or None,
+            "price": primary.get("price"),
+            "image_url": _normalize_http_url(primary.get("image_url")),
+            "category": primary.get("category") or None,
             "snippets": snippets_list[:3],
-            "page_excerpt": page_excerpt,
+            "page_excerpt": primary.get("page_excerpt") or "",
+            "candidates": collected_candidates,
         }
         has_signal = bool(
             out_data["matched_url"]
-            and (out_data["fabric"] or out_data["description"] or out_data["page_excerpt"] or out_data["snippets"])
+            and (
+                out_data["fabric"]
+                or out_data["description"]
+                or out_data["page_excerpt"]
+                or out_data["snippets"]
+                or out_data["image_url"]
+            )
         )
         if not has_signal:
             return None
@@ -2449,6 +2714,130 @@ def _free_web_product_lookup(
     finally:
         if own_client is not None:
             own_client.close()
+
+
+def _download_candidate_thumbnail(
+    image_url: str,
+    *,
+    http_client: Optional[httpx.Client] = None,
+    timeout: float = ENRICH_CANDIDATE_IMAGE_TIMEOUT_SECONDS,
+) -> Optional[Image.Image]:
+    """Download and decode a candidate product thumbnail with a strict per-image timeout."""
+    norm_url = _normalize_http_url(image_url)
+    if not norm_url:
+        return None
+    own_client: Optional[httpx.Client] = None
+    active_client = http_client
+    if active_client is None:
+        own_client = _make_enrichment_http_client(
+            timeout=timeout,
+            accept="image/*,*/*;q=0.8",
+        )
+        active_client = own_client
+    try:
+        resp = active_client.get(norm_url, timeout=timeout)
+        if resp.status_code != 200 or not resp.content:
+            return None
+        if len(resp.content) > 10 * 1024 * 1024:
+            return None
+        with Image.open(BytesIO(resp.content)) as im:
+            return im.convert("RGB")
+    except (httpx.HTTPError, OSError, UnidentifiedImageError, ValueError) as exc:
+        log.debug("Candidate thumbnail fetch failed for %s: %s", norm_url, exc)
+        return None
+    finally:
+        if own_client is not None:
+            own_client.close()
+
+
+def _rank_web_candidates_by_image(
+    image_bytes: bytes,
+    candidates: Sequence[dict[str, Any]],
+    *,
+    vision_engine: Optional[FashionSigLIPEngine] = None,
+    http_client: Optional[httpx.Client] = None,
+    image_timeout: float = ENRICH_CANDIDATE_IMAGE_TIMEOUT_SECONDS,
+) -> list[dict[str, Any]]:
+    """Rank scraped web candidates by Marqo-FashionSigLIP cosine similarity against user photo."""
+    if not image_bytes or not candidates:
+        return [dict(c) for c in candidates]
+
+    ranked_list = [dict(c) for c in candidates]
+    with_images: list[tuple[int, str]] = []
+    for idx, cand in enumerate(ranked_list):
+        img_u = _normalize_http_url(cand.get("image_url"))
+        if img_u:
+            cand["image_url"] = img_u
+            with_images.append((idx, img_u))
+
+    if not with_images:
+        return ranked_list
+
+    query_pil: Optional[Image.Image] = None
+    decoded_thumbs: list[tuple[int, Image.Image]] = []
+    try:
+        query_pil = _decode_rgb_image(image_bytes)
+        if http_client is not None or len(with_images) <= 1:
+            for idx, img_u in with_images:
+                thumb = _download_candidate_thumbnail(
+                    img_u,
+                    http_client=http_client,
+                    timeout=image_timeout,
+                )
+                if thumb is not None:
+                    decoded_thumbs.append((idx, thumb))
+        else:
+            raw_thumbs: list[tuple[int, Optional[Image.Image]]] = []
+            with ThreadPoolExecutor(max_workers=min(5, len(with_images))) as pool:
+                fut_map = {
+                    pool.submit(
+                        _download_candidate_thumbnail,
+                        img_u,
+                        http_client=None,
+                        timeout=image_timeout,
+                    ): idx
+                    for idx, img_u in with_images
+                }
+                for fut, idx in fut_map.items():
+                    try:
+                        raw_thumbs.append((idx, fut.result()))
+                    except Exception:
+                        raw_thumbs.append((idx, None))
+            raw_thumbs.sort(key=lambda item: item[0])
+            decoded_thumbs = [(idx, im) for idx, im in raw_thumbs if im is not None]
+
+        if not decoded_thumbs:
+            return ranked_list
+
+        vis = vision_engine or get_vision_engine()
+        batch = [query_pil, *(im for _, im in decoded_thumbs)]
+        vecs = vis.encode_pil_images(batch)
+        query_vec = vecs[0]
+        for pos, (cand_idx, _) in enumerate(decoded_thumbs, start=1):
+            sim = float(cosine_similarity(query_vec, vecs[pos]))
+            ranked_list[cand_idx]["visual_similarity"] = round(sim, 4)
+
+        indexed = list(enumerate(ranked_list))
+        indexed.sort(
+            key=lambda pair: (
+                0 if pair[1].get("visual_similarity") is not None else 1,
+                -(
+                    float(pair[1]["visual_similarity"])
+                    if pair[1].get("visual_similarity") is not None
+                    else -2.0
+                ),
+                pair[0],
+            )
+        )
+        return [item for _, item in indexed]
+    except Exception as exc:
+        log.debug("Visual candidate ranking unavailable; keeping text order: %s", exc)
+        return ranked_list
+    finally:
+        if query_pil is not None:
+            query_pil.close()
+        for _, im in decoded_thumbs:
+            im.close()
 
 
 # ---------------------------------------------------------------------------
@@ -3375,14 +3764,70 @@ def _finalize_enrichment_payload(
     model_used: Optional[str],
     use_cache: bool,
     cache_path: Optional[Path],
+    visual_match_score: Optional[float] = None,
+    image_hash: Optional[str] = None,
 ) -> GarmentInspectionResult:
-    web_url = _normalize_http_url(web_lookup.get("matched_url")) if web_lookup else None
-    web_fabric = str(web_lookup.get("fabric") or "").strip() if web_lookup else ""
-    web_desc = str(web_lookup.get("description") or "").strip() if web_lookup else ""
-    web_price = web_lookup.get("price") if web_lookup else None
-    web_image_url = _normalize_http_url(web_lookup.get("image_url")) if web_lookup else None
+    candidates = (
+        web_lookup.get("candidates")
+        if web_lookup and isinstance(web_lookup.get("candidates"), list)
+        else []
+    )
+    payload_url = _normalize_http_url(payload.get("matched_url"))
+    matched_cand: Optional[dict[str, Any]] = None
+    if payload_url and candidates:
+        payload_canon = canonical_url(payload_url)
+        matched_cand = next(
+            (
+                c
+                for c in candidates
+                if c.get("url")
+                and (c.get("url") == payload_url or canonical_url(str(c["url"])) == payload_canon)
+            ),
+            None,
+        )
+
+    web_url = _normalize_http_url(
+        (matched_cand.get("url") if matched_cand else None)
+        or (web_lookup.get("matched_url") if web_lookup else None)
+    )
+    web_title = str(
+        (matched_cand.get("title") if matched_cand else None)
+        or (web_lookup.get("scraped_title") if web_lookup else "")
+        or ""
+    ).strip()
+    web_fabric = str(
+        (matched_cand.get("fabric") if matched_cand else None)
+        or (web_lookup.get("fabric") if web_lookup else "")
+        or ""
+    ).strip()
+    web_desc = str(
+        (matched_cand.get("description") if matched_cand else None)
+        or (web_lookup.get("description") if web_lookup else "")
+        or ""
+    ).strip()
+    web_price = (
+        matched_cand.get("price")
+        if matched_cand and matched_cand.get("price") is not None
+        else (web_lookup.get("price") if web_lookup else None)
+    )
+    web_image_url = _normalize_http_url(
+        (matched_cand.get("image_url") if matched_cand else None)
+        or (web_lookup.get("image_url") if web_lookup else None)
+    )
+    resolved_visual_score: Optional[float] = (
+        float(matched_cand["visual_similarity"])
+        if matched_cand and matched_cand.get("visual_similarity") is not None
+        else visual_match_score
+    )
     has_web_hit = bool(
-        web_lookup and (web_url or web_fabric or web_lookup.get("snippets") or web_lookup.get("page_excerpt"))
+        web_lookup
+        and (
+            web_url
+            or web_fabric
+            or web_lookup.get("snippets")
+            or web_lookup.get("page_excerpt")
+            or web_image_url
+        )
     )
 
     payload_brand = str(payload.get("brand") or "").strip()
@@ -3398,11 +3843,24 @@ def _finalize_enrichment_payload(
         sub_range = None
 
     payload_title = str(payload.get("title") or "").strip()
-    out_title = clean_title or payload_title or "Inspected Garment"
+    if resolved_visual_score is not None:
+        out_title = payload_title or web_title or clean_title or "Inspected Garment"
+    else:
+        out_title = clean_title or payload_title or web_title or "Inspected Garment"
+
+    if not sub_range:
+        det_b, det_sub, _ = _detect_brand_and_subrange(f"{out_brand} {out_title}")
+        if det_sub and (
+            not det_b
+            or not out_brand
+            or det_b.lower() == out_brand.lower()
+            or det_b.lower() in out_brand.lower()
+        ):
+            sub_range = det_sub
 
     raw_cat = str(payload.get("category") or clean_cat or "").strip()
     out_cat = normalize_inspector_category(raw_cat)
-    matched_url = web_url or _normalize_http_url(payload.get("matched_url"))
+    matched_url = web_url or payload_url
 
     fab_comp = str(payload.get("fabric_composition") or "").strip() or web_fabric
     fab_summary = str(payload.get("fabric_summary") or "").strip()
@@ -3410,6 +3868,9 @@ def _finalize_enrichment_payload(
     notes = str(payload.get("reasoning_notes") or "").strip()
     fabric_context = " ".join(p for p in (fab_summary, fab_comp, desc) if p)
     out_cat = _reconcile_category_with_fabric(out_cat, fabric_context, notes, out_title)
+    if resolved_visual_score is not None and "fashionsiglip" not in notes.lower():
+        vis_note = f"Visually matched via Marqo-FashionSigLIP ({resolved_visual_score:.2f} cosine similarity)."
+        notes = f"{vis_note} {notes}".strip()
     if has_web_hit:
         web_note = (
             f"Verified via free web product lookup ({matched_url})."
@@ -3445,6 +3906,7 @@ def _finalize_enrichment_payload(
         price=float(web_price) if isinstance(web_price, (int, float)) else None,
         image_url=web_image_url,
         matched_url=matched_url,
+        visual_match_score=resolved_visual_score,
         grounded=has_web_hit,
         cached=False,
         source=source,
@@ -3462,8 +3924,8 @@ def _finalize_enrichment_payload(
     )
     if use_cache:
         cache = InspectorCache(cache_path)
-        cache.set_enrichment_result(clean_brand, clean_title, res)
-        if (out_brand, out_title) != (clean_brand, clean_title):
+        cache.set_enrichment_result(clean_brand, clean_title, res, image_hash=image_hash)
+        if not image_hash and (out_brand, out_title) != (clean_brand, clean_title):
             cache.set_enrichment_result(out_brand, out_title, res)
     return res
 
@@ -3479,12 +3941,15 @@ def enrich_garment_from_details(
     client: Any = None,
     preferred_model: Optional[str] = None,
     use_cache: bool = True,
+    bypass_cache: bool = False,
     cache_path: Optional[Path] = None,
     allow_web_lookup: bool = True,
     http_client: Optional[httpx.Client] = None,
     use_local_vlm: bool = True,
+    vision_engine: Optional[FashionSigLIPEngine] = None,
+    image_timeout: float = ENRICH_CANDIDATE_IMAGE_TIMEOUT_SECONDS,
 ) -> GarmentInspectionResult:
-    """Enrich product details via SQLite cache + free DuckDuckGo/HTML scrape + pure Gemini or Local VLM."""
+    """Enrich product details via SQLite cache + visual web candidate ranking + Gemini or Local VLM."""
     clean_brand = (brand or "").strip()
     clean_title = (title or "").strip()
     clean_cat = category.strip() if isinstance(category, str) and category.strip() else ""
@@ -3492,8 +3957,12 @@ def enrich_garment_from_details(
     if not clean_brand and not clean_title:
         raise ValueError("Please enter a brand or garment title to enrich.")
 
-    if use_cache and clean_brand and clean_title:
-        cached_hit = InspectorCache(cache_path).get_enrichment_result(clean_brand, clean_title)
+    image_hash = hashlib.sha256(image_bytes).hexdigest()[:16] if image_bytes else None
+
+    if use_cache and not bypass_cache and ((clean_brand and clean_title) or image_hash):
+        cached_hit = InspectorCache(cache_path).get_enrichment_result(
+            clean_brand, clean_title, image_hash=image_hash
+        )
         if cached_hit is not None:
             res_cached = cached_hit.model_copy(update={"cached": True})
             return _attach_size_guide_if_present(
@@ -3509,8 +3978,9 @@ def enrich_garment_from_details(
             web_lookup = _free_web_product_lookup(
                 clean_brand,
                 clean_title,
+                limit=5,
                 category=clean_cat or None,
-                use_cache=use_cache,
+                use_cache=use_cache and not bypass_cache,
                 cache_path=cache_path,
                 http_client=http_client,
             )
@@ -3518,37 +3988,110 @@ def enrich_garment_from_details(
             log.debug("Free web product lookup failed cleanly: %s", exc)
             web_lookup = None
 
-    cat_hint = normalize_inspector_category(clean_cat) if clean_cat else "auto"
-    public_web_block = (
-        json.dumps(
-            {
-                "matched_url": web_lookup.get("matched_url"),
-                "scraped_title": web_lookup.get("scraped_title"),
-                "scraped_brand": web_lookup.get("scraped_brand"),
-                "fabric": web_lookup.get("fabric"),
-                "description": (web_lookup.get("description") or "")[:900],
-                "snippets": web_lookup.get("snippets") or [],
-                "page_excerpt": (web_lookup.get("page_excerpt") or "")[:1200],
-            },
-            ensure_ascii=False,
+    effective_web_lookup: Optional[dict[str, Any]] = dict(web_lookup) if web_lookup else None
+    visual_match_score: Optional[float] = None
+    if effective_web_lookup is not None and image_bytes:
+        raw_candidates = effective_web_lookup.get("candidates")
+        if not isinstance(raw_candidates, list) or not raw_candidates:
+            raw_candidates = [
+                {
+                    "url": effective_web_lookup.get("matched_url"),
+                    "title": effective_web_lookup.get("scraped_title") or clean_title,
+                    "brand": effective_web_lookup.get("scraped_brand") or clean_brand,
+                    "image_url": effective_web_lookup.get("image_url"),
+                    "fabric": effective_web_lookup.get("fabric"),
+                    "description": effective_web_lookup.get("description"),
+                    "price": effective_web_lookup.get("price"),
+                    "category": effective_web_lookup.get("category"),
+                    "page_excerpt": effective_web_lookup.get("page_excerpt") or "",
+                    "search_rank": 0,
+                }
+            ]
+        ranked_candidates = _rank_web_candidates_by_image(
+            image_bytes,
+            raw_candidates,
+            vision_engine=vision_engine,
+            http_client=http_client,
+            image_timeout=image_timeout,
         )
-        if web_lookup
-        else "{}"
-    )
+        effective_web_lookup["candidates"] = ranked_candidates
+        if ranked_candidates and ranked_candidates[0].get("visual_similarity") is not None:
+            top = ranked_candidates[0]
+            visual_match_score = float(top["visual_similarity"])
+            effective_web_lookup.update(
+                {
+                    "matched_url": top.get("url") or effective_web_lookup.get("matched_url"),
+                    "scraped_title": top.get("title") or effective_web_lookup.get("scraped_title"),
+                    "scraped_brand": top.get("brand") or effective_web_lookup.get("scraped_brand"),
+                    "fabric": top.get("fabric") or effective_web_lookup.get("fabric"),
+                    "description": top.get("description") or effective_web_lookup.get("description"),
+                    "price": (
+                        top.get("price")
+                        if top.get("price") is not None
+                        else effective_web_lookup.get("price")
+                    ),
+                    "image_url": top.get("image_url") or effective_web_lookup.get("image_url"),
+                    "category": top.get("category") or effective_web_lookup.get("category"),
+                    "page_excerpt": top.get("page_excerpt")
+                    or effective_web_lookup.get("page_excerpt")
+                    or "",
+                    "visual_similarity": visual_match_score,
+                }
+            )
 
+    cat_hint = normalize_inspector_category(clean_cat) if clean_cat else "auto"
+    if effective_web_lookup:
+        web_payload: dict[str, Any] = {
+            "matched_url": effective_web_lookup.get("matched_url"),
+            "scraped_title": effective_web_lookup.get("scraped_title"),
+            "scraped_brand": effective_web_lookup.get("scraped_brand"),
+            "fabric": effective_web_lookup.get("fabric"),
+            "description": (effective_web_lookup.get("description") or "")[:900],
+            "snippets": effective_web_lookup.get("snippets") or [],
+            "page_excerpt": (effective_web_lookup.get("page_excerpt") or "")[:1200],
+        }
+        if visual_match_score is not None:
+            web_payload["visual_similarity"] = visual_match_score
+            cands = effective_web_lookup.get("candidates")
+            if isinstance(cands, list) and cands:
+                web_payload["ranked_candidates"] = [
+                    {
+                        "url": c.get("url"),
+                        "title": c.get("title"),
+                        "brand": c.get("brand"),
+                        "fabric": c.get("fabric"),
+                        "description": (c.get("description") or "")[:300],
+                        "visual_similarity": c.get("visual_similarity"),
+                    }
+                    for c in cands[:3]
+                ]
+        public_web_block = json.dumps(web_payload, ensure_ascii=False)
+    else:
+        public_web_block = "{}"
+
+    photo_rules = (
+        "- Compare the attached garment photo (including non-text brand marks, shoe tongue/heel tabs, "
+        "chest crests, zipper pulls, panelling, stitching, colourway, and fabric) against the visually ranked "
+        "product candidates below, and choose the specific product model that visually matches the uploaded photo "
+        "rather than a generic keyword result.\n"
+        if image_bytes
+        else ""
+    )
     prompt = (
         "You are a menswear & apparel product research specialist.\n"
-        "Synthesize accurate retail details ONLY from the product identity and fetched public web listing metadata below:\n"
+        "Synthesize accurate retail details ONLY from the product identity, attached garment photo (if provided), "
+        "and fetched public web listing metadata below:\n"
         f"- Brand: {clean_brand or '(unspecified)'}\n"
         f"- Item Title: {clean_title or '(unspecified)'}\n"
         f"- Category Hint: {cat_hint}\n"
         f"- Fetched Public Product Listing Data JSON:\n{public_web_block}\n\n"
         "Rules:\n"
-        "- Keep the user's supplied brand and product identity intact rather than substituting another brand.\n"
-        "- Leave sub_range empty (\"\") unless a sub-range or collection is explicitly printed on a visible label or listing.\n"
+        f"{photo_rules}"
+        "- Keep the user's supplied brand and product identity intact rather than substituting an unrelated brand.\n"
+        "- Leave sub_range empty (\"\") unless a sub-range, sports line, or sub-brand is explicitly printed on a visible label/listing or identified alongside a parent brand by a visual emblem.\n"
         "- Extract the retail fabric/material composition and weave/construction summary from the fetched public listing data (or visual/garment clues if unavailable).\n"
         "- Output ONLY a single valid JSON object (no surrounding prose) with keys:\n"
-        f"  title, brand, sub_range (empty \"\" unless printed on a label or listing), category ({_CATEGORY_GUIDANCE}), "
+        f"  title, brand, sub_range (empty \"\" unless printed on a label/listing or clearly identified sub-brand), category ({_CATEGORY_GUIDANCE}), "
         "fabric_composition, fabric_summary, description, matched_url (fetched product URL or null), "
         "title_confidence (0-100), brand_confidence (0-100), category_confidence (0-100), "
         "fabric_confidence (0-100), reasoning_notes."
@@ -3583,11 +4126,13 @@ def enrich_garment_from_details(
                 clean_title=clean_title,
                 clean_cat=clean_cat,
                 clean_size=clean_size,
-                web_lookup=web_lookup,
+                web_lookup=effective_web_lookup,
                 source="gemini",
                 model_used=used_model,
                 use_cache=use_cache,
                 cache_path=cache_path,
+                visual_match_score=visual_match_score,
+                image_hash=image_hash,
             )
         except Exception as exc:
             if _is_rate_limit_error(exc):
@@ -3608,50 +4153,124 @@ def enrich_garment_from_details(
                 clean_title=clean_title,
                 clean_cat=clean_cat,
                 clean_size=clean_size,
-                web_lookup=web_lookup,
+                web_lookup=effective_web_lookup,
                 source="local_vlm",
                 model_used=_resolve_local_vlm_model(),
                 use_cache=use_cache,
                 cache_path=cache_path,
+                visual_match_score=visual_match_score,
+                image_hash=image_hash,
             )
 
     # Tier 4: Free web-scraped metadata + deterministic heuristics
+    web_cat = (
+        effective_web_lookup.get("category")
+        if effective_web_lookup
+        and effective_web_lookup.get("category") not in (None, "", "other")
+        else None
+    )
+    resolved_fb_cat = clean_cat or web_cat
+    if (
+        not resolved_fb_cat
+        and effective_web_lookup
+        and effective_web_lookup.get("scraped_title")
+    ):
+        cls_web_title = classify_category(str(effective_web_lookup.get("scraped_title")))
+        if cls_web_title != "other":
+            resolved_fb_cat = cls_web_title
+
     fb_res = fallback_enrich_garment_fast(
         clean_brand,
         clean_title,
-        category=clean_cat or (web_lookup.get("category") if web_lookup else None),
+        category=resolved_fb_cat,
         fallback_reason=gemini_err_reason,
     )
-    if web_lookup:
-        w_url = _normalize_http_url(web_lookup.get("matched_url"))
-        w_fab = str(web_lookup.get("fabric") or "").strip() or extract_fabric(
-            str(web_lookup.get("page_excerpt") or ""),
-            " ".join(web_lookup.get("snippets") or []),
+    if effective_web_lookup:
+        w_url = _normalize_http_url(effective_web_lookup.get("matched_url"))
+        w_title = str(effective_web_lookup.get("scraped_title") or "").strip()
+        w_brand = str(effective_web_lookup.get("scraped_brand") or "").strip()
+        w_fab = str(effective_web_lookup.get("fabric") or "").strip() or extract_fabric(
+            str(effective_web_lookup.get("page_excerpt") or ""),
+            " ".join(effective_web_lookup.get("snippets") or []),
         )
-        w_desc = str(web_lookup.get("description") or "").strip()
-        w_price = web_lookup.get("price")
-        w_img = _normalize_http_url(web_lookup.get("image_url"))
-        has_hit = bool(w_url and (w_fab or w_desc or web_lookup.get("page_excerpt") or web_lookup.get("snippets")))
+        w_desc = str(effective_web_lookup.get("description") or "").strip()
+        w_price = effective_web_lookup.get("price")
+        w_img = _normalize_http_url(effective_web_lookup.get("image_url"))
+        has_hit = bool(
+            w_url
+            and (
+                w_fab
+                or w_desc
+                or effective_web_lookup.get("page_excerpt")
+                or effective_web_lookup.get("snippets")
+                or w_img
+            )
+        )
         updates: dict[str, Any] = {
             "matched_url": w_url,
             "grounded": has_hit,
             "price": float(w_price) if isinstance(w_price, (int, float)) else fb_res.price,
             "image_url": w_img or fb_res.image_url,
             "estimated_size": clean_size,
+            "visual_match_score": visual_match_score,
         }
+        if visual_match_score is not None and w_title:
+            updates["title"] = w_title
+            updates["title_confidence"] = max(fb_res.title_confidence, 90)
+        resolved_fb_title = str(updates.get("title", fb_res.title))
+        if not fb_res.brand and w_brand:
+            updates["brand"] = w_brand
+        resolved_fb_brand = str(updates.get("brand", fb_res.brand))
+        if not fb_res.sub_range:
+            det_b, det_s, _ = _detect_brand_and_subrange(
+                f"{resolved_fb_brand} {resolved_fb_title}"
+            )
+            if det_s and (
+                not det_b
+                or not resolved_fb_brand
+                or det_b.lower() == resolved_fb_brand.lower()
+                or det_b.lower() in resolved_fb_brand.lower()
+            ):
+                updates["sub_range"] = det_s
         if w_fab:
             updates["fabric_composition"] = w_fab
             updates["fabric_summary"] = f"{w_fab} — {w_desc[:120]}" if w_desc else w_fab
             updates["fabric_confidence"] = max(fb_res.fabric_confidence, 82)
         if w_desc:
             updates["description"] = w_desc[:220]
+        note_bits: list[str] = []
         if has_hit:
-            updates["reasoning_notes"] = (
-                f"Verified via free web product lookup ({w_url}). {fb_res.reasoning_notes}"
-            ).strip()
-        fb_res = fb_res.model_copy(update=updates)
-        if use_cache and has_hit and clean_brand and clean_title:
-            InspectorCache(cache_path).set_enrichment_result(clean_brand, clean_title, fb_res)
+            note_bits.append(f"Verified via free web product lookup ({w_url}).")
+        if visual_match_score is not None:
+            note_bits.append(
+                f"Visually matched via Marqo-FashionSigLIP ({visual_match_score:.2f} cosine similarity)."
+            )
+        if fb_res.reasoning_notes:
+            note_bits.append(fb_res.reasoning_notes)
+        if note_bits:
+            updates["reasoning_notes"] = " ".join(note_bits).strip()
+
+        raw_dict = fb_res.model_dump()
+        raw_dict.update(updates)
+        if "sub_range" in updates or "brand" in updates:
+            raw_dict["brand_display"] = ""
+        if "fabric_composition" in updates or "description" in updates:
+            if "fabric_summary" not in updates:
+                raw_dict["fabric_summary"] = ""
+        raw_dict["category"] = _reconcile_category_with_fabric(
+            normalize_inspector_category(raw_dict.get("category")),
+            raw_dict.get("fabric_summary") or raw_dict.get("fabric_composition"),
+            raw_dict.get("reasoning_notes"),
+            raw_dict.get("title"),
+        )
+        fb_res = GarmentInspectionResult.model_validate(raw_dict)
+        if use_cache and has_hit and (clean_brand or clean_title):
+            InspectorCache(cache_path).set_enrichment_result(
+                clean_brand,
+                clean_title,
+                fb_res,
+                image_hash=image_hash,
+            )
     elif clean_size:
         fb_res = fb_res.model_copy(update={"estimated_size": clean_size})
 
