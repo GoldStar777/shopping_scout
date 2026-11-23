@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.wardrobescout.scraper</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/aaditya/Desktop/Aaditya/aadi's_projects/shopping_scout/.venv/bin/python</string>
+    <string>/Users/aaditya/Desktop/Aaditya/aadi's_projects/shopping_scout/scripts/daily_scrape.py</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/aaditya/Desktop/Aaditya/aadi's_projects/shopping_scout</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>7</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <false/>
+
+  <key>StandardOutPath</key>
+  <string>/tmp/wardrobescout.scraper.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/tmp/wardrobescout.scraper.err.log</string>
+</dict>
+</plist>

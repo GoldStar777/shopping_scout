@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import plistlib
 import re
 import shutil
 import sqlite3
@@ -93,11 +94,15 @@ from app.fit_engine import (  # noqa: E402
     parse_fit_notes,
 )
 from app.ingestor import (  # noqa: E402
+    IngestResult,
     Ingestor,
+    ScrapedProduct,
     detect_gender,
     extract_detail_fabric,
     extract_products_from_html,
     get_90_day_price_stats_map,
+    reconcile_missing_products,
+    save_products,
     source_default_gender,
 )
 from app.main import app  # noqa: E402
@@ -111,6 +116,7 @@ from app.scoring_engine import (  # noqa: E402
     learn_styling_usage_preferences,
     parse_styling_usage_cues,
     parse_unified_wardrobe_notes,
+    score_all_products,
     score_product,
 )
 from app.vision_engine import (  # noqa: E402
@@ -4406,6 +4412,323 @@ def _():
         assert sync_kwargs_seen and sync_kwargs_seen[0].get("detail_fabric_limit") == 20, sync_kwargs_seen
 
     return "Explicit gender:mens config, SPA Next.js/Apollo/Uniqlo/card extraction & bounded detail_fabric_limit OK"
+
+
+# ------------------------------------------------------------------ Check 16
+@check("Phase 3 lifecycle: Product.last_seen preservation, OOS reconciliation, PriceHistory dedupe & daily scraper")
+def _():
+    from datetime import timezone
+
+    import scripts.daily_scrape as daily_scrape
+
+    def _as_utc(dt):
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+    assert Product.__table__.c.last_seen.onupdate is None, "Product.last_seen must not have SQLAlchemy onupdate"
+    assert daily_scrape.DEFAULT_MAX_SHOPIFY_PAGES == 2
+    assert daily_scrape.DEFAULT_MAX_PRODUCTS_PER_SOURCE == 150
+    assert daily_scrape.DEFAULT_DETAIL_FABRIC_LIMIT == 25
+
+    cfg = load_all_configs()
+    src = cfg.sources.active_sources[0]
+    other_source_name = (
+        cfg.sources.active_sources[1].name
+        if len(cfg.sources.active_sources) > 1
+        else "Other Source"
+    )
+    vis = get_vision_engine()
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        paths = _copy_workspace_to_temp(td_path / "ws")
+        eng = init_db(paths["db_path"])
+        try:
+            old_ts = utcnow() - timedelta(days=5)
+            kept_url = "https://example.com/phase3/kept-tee"
+            gone_url = "https://example.com/phase3/disappeared-polo"
+            wishlist_url = "https://example.com/phase3/wishlist-knit"
+            other_url = "https://example.com/phase3/other-source-jacket"
+            dedupe_url = "https://example.com/phase3/dedupe-shirt"
+
+            with Session(eng) as s:
+                # Seed isolated products for Phase 3 checks (remove copied products so score_all_products is fast)
+                s.query(PriceHistory).delete()
+                s.query(UserFeedback).delete()
+                s.query(Product).delete()
+                s.flush()
+
+                kept_p = Product(
+                    url=kept_url,
+                    source_name=src.name,
+                    brand="TestBrand",
+                    title="Kept Crew T-Shirt",
+                    category="tshirt",
+                    gender="mens",
+                    current_price=30.0,
+                    rrp=50.0,
+                    sizes_available=["M", "L"],
+                    in_stock=True,
+                    first_seen=old_ts,
+                    last_seen=old_ts,
+                )
+                gone_p = Product(
+                    url=gone_url,
+                    source_name=src.name,
+                    brand="TestBrand",
+                    title="Disappeared Pique Polo",
+                    category="polo",
+                    gender="mens",
+                    current_price=45.0,
+                    rrp=75.0,
+                    sizes_available=["M", "L"],
+                    in_stock=True,
+                    first_seen=old_ts,
+                    last_seen=old_ts,
+                )
+                wl_p = Product(
+                    url=wishlist_url,
+                    source_name=src.name,
+                    brand="TestBrand",
+                    title="Saved Wishlist Merino Jumper",
+                    category="knitwear_top",
+                    gender="mens",
+                    current_price=65.0,
+                    rrp=110.0,
+                    sizes_available=["L"],
+                    in_stock=True,
+                    first_seen=old_ts,
+                    last_seen=old_ts,
+                )
+                other_p = Product(
+                    url=other_url,
+                    source_name=other_source_name,
+                    brand="OtherBrand",
+                    title="Unrelated Source Jacket",
+                    category="outerwear",
+                    gender="mens",
+                    current_price=90.0,
+                    rrp=150.0,
+                    sizes_available=["M"],
+                    in_stock=True,
+                    first_seen=old_ts,
+                    last_seen=old_ts,
+                )
+                s.add_all([kept_p, gone_p, wl_p, other_p])
+                s.flush()
+                s.add(
+                    UserFeedback(
+                        product_id=wl_p.id,
+                        action=FeedbackAction.SAVE,
+                        reason="target:55",
+                        price_at_time=65.0,
+                    )
+                )
+                s.commit()
+
+                # (a) score_all_products must NOT mutate Product.last_seen
+                score_all_products(
+                    s,
+                    embed_missing=False,
+                    anchor_dir=paths["anchor_dir"],
+                    cache_path=paths["cache_path"],
+                    vision_engine=vis,
+                )
+                s.commit()
+
+            with Session(eng) as s:
+                for u in (kept_url, gone_url, wishlist_url, other_url):
+                    row = s.scalar(select(Product).where(Product.url == u))
+                    assert row is not None
+                    assert row.goodness_score is not None and row.deal_score is not None
+                    diff_s = abs((_as_utc(row.last_seen) - _as_utc(old_ts)).total_seconds())
+                    assert diff_s < 1.0, f"score_all_products mutated last_seen for {u}: {row.last_seen} vs {old_ts}"
+
+            # (b) Disappearing/delisted product reconciliation in Ingestor.ingest_source
+            ing = Ingestor(
+                sources_cfg=cfg.sources,
+                engine=eng,
+                max_products_per_source=2,
+                detail_fabric_limit=0,
+                polite_delay_s=0.0,
+            )
+
+            # 1) Empty 0-item scrape (error) must NOT mark anything OOS
+            async def _scrape_empty(_src, _res):
+                return []
+
+            ing.scrape_source = _scrape_empty  # type: ignore[method-assign]
+            res_empty = asyncio.run(ing.ingest_source(src, hydrate_fabric=False))
+            assert res_empty.status == "error"
+            assert res_empty.reconciled_oos == 0
+
+            # 2) Truncated scrape (> max_products) must NOT mark anything OOS
+            kept_sp = ScrapedProduct(
+                title="Kept Crew T-Shirt",
+                url=kept_url,
+                source_name=src.name,
+                brand="TestBrand",
+                current_price=30.0,
+                rrp=50.0,
+                sizes_available=["M", "L"],
+                category="tshirt",
+                gender="mens",
+                in_stock=True,
+            )
+            extra_sp_1 = ScrapedProduct(
+                title="Extra Tee 1",
+                url="https://example.com/phase3/extra-1",
+                source_name=src.name,
+                brand="TestBrand",
+                current_price=25.0,
+                rrp=40.0,
+                sizes_available=["M"],
+                category="tshirt",
+                gender="mens",
+                in_stock=True,
+            )
+            extra_sp_2 = ScrapedProduct(
+                title="Extra Tee 2",
+                url="https://example.com/phase3/extra-2",
+                source_name=src.name,
+                brand="TestBrand",
+                current_price=25.0,
+                rrp=40.0,
+                sizes_available=["L"],
+                category="tshirt",
+                gender="mens",
+                in_stock=True,
+            )
+
+            async def _scrape_truncated(_src, _res):
+                return [kept_sp, extra_sp_1, extra_sp_2]
+
+            ing.scrape_source = _scrape_truncated  # type: ignore[method-assign]
+            res_trunc = asyncio.run(ing.ingest_source(src, hydrate_fabric=False))
+            assert res_trunc.status == "ok" and res_trunc.truncated is True
+            assert res_trunc.reconciled_oos == 0
+            with Session(eng) as s:
+                assert s.scalar(select(Product).where(Product.url == gone_url)).in_stock is True
+
+            # 3) Full non-truncated scrape reconciles missing non-wishlist products for that source
+            async def _scrape_full(_src, _res):
+                return [kept_sp, extra_sp_1]
+
+            ing.scrape_source = _scrape_full  # type: ignore[method-assign]
+            res_full = asyncio.run(ing.ingest_source(src, hydrate_fabric=False))
+            assert res_full.status == "ok" and res_full.truncated is False
+            assert res_full.reconciled_oos == 1, res_full
+
+            with Session(eng) as s:
+                kept_after = s.scalar(select(Product).where(Product.url == kept_url))
+                gone_after = s.scalar(select(Product).where(Product.url == gone_url))
+                wl_after = s.scalar(select(Product).where(Product.url == wishlist_url))
+                other_after = s.scalar(select(Product).where(Product.url == other_url))
+
+                assert kept_after is not None and kept_after.in_stock is True
+                assert _as_utc(kept_after.last_seen) > _as_utc(old_ts) + timedelta(days=4)
+
+                assert gone_after is not None
+                assert gone_after.in_stock is False
+                assert gone_after.sizes_available == []
+                assert abs((_as_utc(gone_after.last_seen) - _as_utc(old_ts)).total_seconds()) < 1.0
+                gone_hist = s.scalars(
+                    select(PriceHistory).where(PriceHistory.product_id == gone_after.id)
+                ).all()
+                assert len(gone_hist) == 1 and gone_hist[0].in_stock is False and gone_hist[0].price == 45.0
+
+                # Wishlist product protected from OOS reconciliation
+                assert wl_after is not None and wl_after.in_stock is True and wl_after.sizes_available == ["L"]
+                # Unrelated source untouched
+                assert other_after is not None and other_after.in_stock is True and other_after.sizes_available == ["M"]
+
+            # Re-running the same full scrape must not duplicate OOS history rows
+            res_full_2 = asyncio.run(ing.ingest_source(src, hydrate_fabric=False))
+            assert res_full_2.reconciled_oos == 0
+            with Session(eng) as s:
+                gone_id = s.scalar(select(Product.id).where(Product.url == gone_url))
+                gone_hist_2 = s.scalars(select(PriceHistory).where(PriceHistory.product_id == gone_id)).all()
+                assert len(gone_hist_2) == 1
+
+            # (c) PriceHistory deduplication within 12 hours
+            def _dedupe_item(price: float, rrp: float, in_stock: bool) -> ScrapedProduct:
+                return ScrapedProduct(
+                    title="Dedupe Oxford Shirt",
+                    url=dedupe_url,
+                    source_name=src.name,
+                    brand="TestBrand",
+                    current_price=price,
+                    rrp=rrp,
+                    sizes_available=["M"] if in_stock else [],
+                    category="shirts",
+                    gender="mens",
+                    in_stock=in_stock,
+                )
+
+            with Session(eng) as s:
+                _, _, r1 = save_products(s, [_dedupe_item(50.0, 80.0, True)])
+                s.commit()
+                assert r1 == 1
+
+                # Identical re-scrape within 12h -> 0 new PriceHistory rows
+                _, _, r2 = save_products(s, [_dedupe_item(50.0, 80.0, True)])
+                s.commit()
+                assert r2 == 0
+
+                # Price drop within 12h -> appends row
+                _, _, r3 = save_products(s, [_dedupe_item(42.0, 80.0, True)])
+                s.commit()
+                assert r3 == 1
+
+                # RRP change within 12h -> appends row
+                _, _, r4 = save_products(s, [_dedupe_item(42.0, 85.0, True)])
+                s.commit()
+                assert r4 == 1
+
+                # in_stock transition within 12h -> appends row
+                _, _, r5 = save_products(s, [_dedupe_item(42.0, 85.0, False)])
+                s.commit()
+                assert r5 == 1
+
+                # Backdate latest PriceHistory >= 12h -> identical scrape appends row
+                dedupe_id = s.scalar(select(Product.id).where(Product.url == dedupe_url))
+                latest_ph = s.scalars(
+                    select(PriceHistory)
+                    .where(PriceHistory.product_id == dedupe_id)
+                    .order_by(PriceHistory.scraped_at.desc(), PriceHistory.id.desc())
+                    .limit(1)
+                ).first()
+                assert latest_ph is not None
+                latest_ph.scraped_at = utcnow() - timedelta(hours=13)
+                s.commit()
+
+                _, _, r6 = save_products(s, [_dedupe_item(42.0, 85.0, False)])
+                s.commit()
+                assert r6 == 1
+
+                all_dedupe_hist = s.scalars(
+                    select(PriceHistory).where(PriceHistory.product_id == dedupe_id)
+                ).all()
+                assert len(all_dedupe_hist) == 5, len(all_dedupe_hist)
+        finally:
+            eng.dispose()
+
+        # (d) Verify launchd scraper plist configuration (repo template + installed LaunchAgent)
+        for plist_path in (
+            ROOT / "scripts" / "com.wardrobescout.scraper.plist",
+            Path.home() / "Library" / "LaunchAgents" / "com.wardrobescout.scraper.plist",
+        ):
+            assert plist_path.is_file(), f"Missing plist: {plist_path}"
+            with open(plist_path, "rb") as pf:
+                plist_data = plistlib.load(pf)
+            assert plist_data["Label"] == "com.wardrobescout.scraper"
+            assert plist_data["RunAtLoad"] is False
+            assert plist_data["StartCalendarInterval"] == {"Hour": 7, "Minute": 30}
+            assert plist_data["StandardOutPath"] == "/tmp/wardrobescout.scraper.out.log"
+            assert plist_data["StandardErrorPath"] == "/tmp/wardrobescout.scraper.err.log"
+            assert str(ROOT / ".venv" / "bin" / "python") in plist_data["ProgramArguments"]
+            assert str(ROOT / "scripts" / "daily_scrape.py") in plist_data["ProgramArguments"]
+
+    return "Product.last_seen preservation, OOS reconciliation, 12h PriceHistory dedupe & daily scraper plist OK"
 
 
 if __name__ == "__main__":

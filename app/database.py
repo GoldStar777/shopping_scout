@@ -120,7 +120,7 @@ class Product(Base):
     deal_score: Mapped[Optional[float]] = mapped_column(Float)
     first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_seen: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+        DateTime(timezone=True), default=utcnow
     )
 
     price_history: Mapped[list["PriceHistory"]] = relationship(

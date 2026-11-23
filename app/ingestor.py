@@ -41,7 +41,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
@@ -54,7 +54,7 @@ from sqlalchemy.engine import Engine  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from app.config_loader import CrossGenderRules, Source, SourcesConfig, load_sources  # noqa: E402
-from app.database import PriceHistory, Product, init_db, utcnow  # noqa: E402
+from app.database import FeedbackAction, PriceHistory, Product, UserFeedback, init_db, utcnow  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -95,11 +95,24 @@ class IngestResult:
     created: int = 0
     updated: int = 0
     price_rows: int = 0
+    truncated: bool = False
+    reconciled_oos: int = 0
     rejected: dict[str, int] = field(default_factory=dict)
     message: str = ""
 
     def reject(self, reason: str) -> None:
         self.rejected[reason] = self.rejected.get(reason, 0) + 1
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """Normalize naive SQLite datetimes to UTC so arithmetic with utcnow() never fails."""
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _same_price(a: Optional[float], b: Optional[float]) -> bool:
+    if a is None or b is None:
+        return a is b
+    return abs(float(a) - float(b)) < 1e-6
 
 
 class SourceBlocked(Exception):
@@ -1248,7 +1261,13 @@ class Ingestor:
                 result.method = "shopify_json_via_browser"
             batch = parse_shopify_products(data, source)
             products.extend(batch)
-            if len(data.get("products") or []) < SHOPIFY_PAGE_LIMIT or len(products) >= self.max_products:
+            raw_count = len(data.get("products") or [])
+            if len(products) >= self.max_products or (
+                page == self.max_shopify_pages and raw_count >= SHOPIFY_PAGE_LIMIT
+            ):
+                result.truncated = True
+                break
+            if raw_count < SHOPIFY_PAGE_LIMIT:
                 break
             await asyncio.sleep(self.delay)
         return products
@@ -1461,8 +1480,11 @@ class Ingestor:
             log.error("%s: ingestion failed: %s", source.name, result.message)
             return result
 
+        if len(items) > self.max_products:
+            result.truncated = True
         items = items[: self.max_products]
         result.scraped = len(items)
+        observed_urls = {p.url for p in items if p.url}
         kept: list[ScrapedProduct] = []
         for p in items:
             reason = self.rules.evaluate(p)
@@ -1474,6 +1496,8 @@ class Ingestor:
                 kept.append(p)
         with Session(self.engine) as s:
             c, u, ph = save_products(s, kept)
+            if result.status == "ok" and result.scraped > 0 and not result.truncated:
+                result.reconciled_oos = reconcile_missing_products(s, source.name, observed_urls)
             s.commit()
         if _kept_out is not None:
             _kept_out.extend(kept)
@@ -1506,8 +1530,51 @@ _UPDATABLE = ("title", "brand", "category", "gender", "description", "fabric", "
               "sizes_available", "current_price", "rrp", "currency", "in_stock", "source_name")
 
 
+def reconcile_missing_products(
+    session: Session,
+    source_name: str,
+    observed_urls: set[str],
+    *,
+    now: Optional[datetime] = None,
+) -> int:
+    """Mark products absent from a full successful source scrape as out-of-stock.
+
+    User-saved Wishlist products (``FeedbackAction.SAVE``) are protected.
+    """
+    ts = now or utcnow()
+    wishlist_ids = set(
+        session.scalars(
+            select(UserFeedback.product_id).where(UserFeedback.action == FeedbackAction.SAVE)
+        ).all()
+    )
+    existing = session.scalars(select(Product).where(Product.source_name == source_name)).all()
+    reconciled = 0
+    for prod in existing:
+        if prod.url in observed_urls or prod.id in wishlist_ids:
+            continue
+        was_in_stock = bool(prod.in_stock)
+        had_sizes = bool(prod.sizes_available)
+        if not was_in_stock and not had_sizes:
+            continue
+        prod.in_stock = False
+        prod.sizes_available = []
+        if was_in_stock and prod.current_price is not None:
+            session.add(
+                PriceHistory(
+                    product_id=prod.id,
+                    price=prod.current_price,
+                    rrp=prod.rrp,
+                    in_stock=False,
+                    scraped_at=ts,
+                )
+            )
+        reconciled += 1
+    session.flush()
+    return reconciled
+
+
 def save_products(session: Session, items: Iterable[ScrapedProduct]) -> tuple[int, int, int]:
-    """Upsert products by URL and append one ``PriceHistory`` row per observation.
+    """Upsert products by URL and append ``PriceHistory`` rows on change or >=12h elapsed.
 
     Returns ``(created, updated, price_rows)``. Caller commits.
     """
@@ -1534,9 +1601,30 @@ def save_products(session: Session, items: Iterable[ScrapedProduct]) -> tuple[in
         prod.last_seen = now
         session.flush()
         if p.current_price is not None:
-            session.add(PriceHistory(product_id=prod.id, price=p.current_price, rrp=p.rrp,
-                                     in_stock=p.in_stock, scraped_at=now))
-            rows += 1
+            latest = session.execute(
+                select(PriceHistory)
+                .where(PriceHistory.product_id == prod.id)
+                .order_by(PriceHistory.scraped_at.desc(), PriceHistory.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            should_append = (
+                latest is None
+                or not _same_price(latest.price, p.current_price)
+                or not _same_price(latest.rrp, p.rrp)
+                or bool(latest.in_stock) != bool(p.in_stock)
+                or (_as_utc(now) - _as_utc(latest.scraped_at)) >= timedelta(hours=12)
+            )
+            if should_append:
+                session.add(
+                    PriceHistory(
+                        product_id=prod.id,
+                        price=p.current_price,
+                        rrp=p.rrp,
+                        in_stock=p.in_stock,
+                        scraped_at=now,
+                    )
+                )
+                rows += 1
     session.flush()
     return created, updated, rows
 
