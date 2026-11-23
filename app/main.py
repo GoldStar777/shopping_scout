@@ -116,7 +116,9 @@ from app.vision_engine import (
     DEFAULT_ANCHOR_DIR,
     DEFAULT_CACHE_PATH,
     RATING_WEIGHTS,
+    EmbeddingCache,
     VisualDupe,
+    _file_cache_key,
     bytes_to_embedding,
     compute_visual_similarity,
     cosine_similarity,
@@ -2595,6 +2597,254 @@ def remove_from_wishlist(
     _rescore_products_for_wardrobe(session, cfg)
     session.commit()
     return HTMLResponse("")
+
+
+async def _copy_product_image_to_anchor(
+    prod: Product,
+    anchor_dir: Path,
+    wishlist_dir: Path,
+) -> tuple[Optional[str], Optional[Path]]:
+    """Copy a local or remote product image into ``data/anchor_images/``."""
+    raw_url = (prod.image_url or "").strip()
+    if not raw_url:
+        return None, None
+
+    raw_bytes: Optional[bytes] = None
+    if raw_url.startswith("/wishlist-images/"):
+        w_base = wishlist_dir.resolve()
+        cand = (w_base / Path(raw_url).name).resolve()
+        if cand.parent == w_base and cand.is_file():
+            try:
+                raw_bytes = cand.read_bytes()
+            except OSError:
+                raw_bytes = None
+    elif raw_url.startswith(("http://", "https://")):
+        try:
+            async with httpx.AsyncClient(
+                headers={"User-Agent": USER_AGENT},
+                timeout=5.0,
+                follow_redirects=True,
+            ) as client:
+                resp = await client.get(raw_url)
+            if resp.status_code < 400 and resp.content:
+                raw_bytes = resp.content
+        except httpx.HTTPError:
+            raw_bytes = None
+    else:
+        parsed = urlparse(raw_url)
+        cand = Path(parsed.path) if parsed.scheme == "file" else Path(raw_url)
+        if cand.is_file():
+            try:
+                raw_bytes = cand.read_bytes()
+            except OSError:
+                raw_bytes = None
+
+    if not raw_bytes:
+        return None, None
+    try:
+        rel_path, dest_name = _save_wardrobe_photo(
+            raw_bytes, prod.title or "wardrobe_item", anchor_dir
+        )
+    except HTTPException:
+        return None, None
+    return rel_path, anchor_dir / dest_name
+
+
+def _resolve_brand_with_subrange(
+    prod: Product,
+    sub_range: str,
+    cfg: AppConfig,
+) -> Optional[str]:
+    """Preserve brand and sub_range cleanly when moving a product into WardrobeItem."""
+    raw_brand = (prod.brand or "").strip()
+    raw_sub = (sub_range or "").strip()
+    if not raw_sub and raw_brand:
+        haystack = f"{prod.source_name or ''} {prod.title or ''}".lower()
+        for rule in cfg.profile.brand_affinities:
+            if (
+                rule.sub_range
+                and rule.brand.lower() == raw_brand.lower()
+                and rule.sub_range.lower() in haystack
+            ):
+                raw_sub = rule.sub_range.strip()
+                break
+    if raw_brand and raw_sub:
+        if raw_sub.lower() in raw_brand.lower():
+            return raw_brand[:120]
+        return f"{raw_brand} {raw_sub}"[:120]
+    combined = (raw_brand or raw_sub).strip()
+    return combined[:120] if combined else None
+
+
+@app.post("/api/wishlist/{item_id}/move-to-wardrobe", response_class=HTMLResponse)
+async def move_wishlist_to_wardrobe(
+    request: Request,
+    item_id: int,
+    size_label: str = Form(""),
+    rating: int = Form(4),
+    fit_rating: int = Form(4),
+    sub_range: str = Form(""),
+    notes: Optional[str] = Form(None),
+    session: Session = Depends(get_db),
+):
+    if not (1 <= int(rating) <= 5):
+        raise HTTPException(status_code=422, detail="rating must be between 1 and 5")
+    if not (1 <= int(fit_rating) <= 5):
+        raise HTTPException(status_code=422, detail="fit_rating must be between 1 and 5")
+
+    prod = session.get(Product, item_id)
+    if prod is None:
+        raise HTTPException(status_code=404, detail=f"Product {item_id} not found")
+
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    wishlist_dir = _get_wishlist_dir(request)
+    cfg = load_all_configs(config_dir)
+
+    rel_path, saved_img_path = await _copy_product_image_to_anchor(
+        prod, anchor_dir, wishlist_dir
+    )
+    emb_bytes = prod.embedding
+    if emb_bytes is not None and saved_img_path is not None and saved_img_path.is_file():
+        vec = bytes_to_embedding(emb_bytes)
+        if vec is not None:
+            EmbeddingCache(cache_path).set(_file_cache_key(saved_img_path), vec)
+
+    clean_size = size_label.strip() or None
+    clean_cat = (prod.category or "").strip() or classify_category(prod.title) or "other"
+    resolved_brand = _resolve_brand_with_subrange(prod, sub_range, cfg)
+    resolved_fit_rating, resolved_fit_feedback = _resolve_fit_rating_and_feedback(
+        int(fit_rating), None
+    )
+    resolved_guide = (
+        resolve_brand_size_guide(
+            resolved_brand or "",
+            clean_cat,
+            clean_size,
+            allow_gemini=False,
+        )
+        if clean_size
+        else None
+    )
+    fp = _deduce_fit_profile_for_session(session, cfg.profile)
+    meas = deduce_single_garment_measurements(
+        prod.title,
+        clean_cat,
+        clean_size,
+        resolved_fit_feedback,
+        cfg.profile,
+        fit_profile=fp,
+        brand=resolved_brand,
+        size_guide=resolved_guide,
+    )
+
+    clean_notes = (
+        notes.strip()
+        if notes is not None and notes.strip()
+        else ((prod.description or "").strip() or None)
+    )
+    clean_fabric = (prod.fabric or "").strip() or None
+    visual_anchor_flag = bool(
+        (rel_path is not None or emb_bytes is not None) and int(rating) > 1
+    )
+
+    existing_wi = session.execute(
+        select(WardrobeItem).where(WardrobeItem.product_id == prod.id)
+    ).scalar_one_or_none()
+
+    if existing_wi is None:
+        wi = WardrobeItem(
+            name=(prod.title or "Wardrobe Item")[:255],
+            brand=resolved_brand,
+            category=clean_cat,
+            size_label=clean_size,
+            fit_feedback=resolved_fit_feedback,
+            fit_rating=resolved_fit_rating,
+            is_benchmark=False,
+            use_as_visual_anchor=visual_anchor_flag,
+            image_path=rel_path,
+            embedding=emb_bytes,
+            measurements=meas,
+            size_guide=resolved_guide.model_dump(mode="json") if resolved_guide else None,
+            notes=clean_notes,
+            user_notes=clean_notes,
+            rating=int(rating),
+            fabric_summary=clean_fabric,
+            product_id=prod.id,
+        )
+        session.add(wi)
+    else:
+        existing_wi.name = (prod.title or existing_wi.name)[:255]
+        existing_wi.brand = resolved_brand or existing_wi.brand
+        existing_wi.category = clean_cat
+        if clean_size is not None:
+            existing_wi.size_label = clean_size
+        existing_wi.fit_feedback = resolved_fit_feedback
+        existing_wi.fit_rating = resolved_fit_rating
+        if rel_path is not None:
+            if existing_wi.image_path and existing_wi.image_path != rel_path:
+                _unlink_anchor_file(existing_wi.image_path, anchor_dir)
+            existing_wi.image_path = rel_path
+        if emb_bytes is not None:
+            existing_wi.embedding = emb_bytes
+        existing_wi.measurements = meas or existing_wi.measurements
+        if resolved_guide is not None:
+            existing_wi.size_guide = resolved_guide.model_dump(mode="json")
+        if clean_notes is not None:
+            existing_wi.notes = clean_notes
+            existing_wi.user_notes = clean_notes
+        if clean_fabric is not None:
+            existing_wi.fabric_summary = clean_fabric
+        existing_wi.rating = int(rating)
+        existing_wi.use_as_visual_anchor = bool(
+            (existing_wi.image_path is not None or existing_wi.embedding is not None)
+            and int(rating) > 1
+        )
+
+    session.execute(
+        delete(UserFeedback).where(
+            UserFeedback.product_id == prod.id,
+            UserFeedback.action == FeedbackAction.SAVE,
+        )
+    )
+    session.add(
+        UserFeedback(
+            product_id=prod.id,
+            action=FeedbackAction.OWNED,
+            goodness_at_time=prod.goodness_score,
+            deal_at_time=prod.deal_score,
+            price_at_time=prod.current_price,
+        )
+    )
+    session.flush()
+
+    _recompute_wardrobe_taste(
+        session,
+        profile=cfg.profile,
+        anchor_dir=anchor_dir,
+        cache_path=cache_path,
+    )
+    updated_fp = _deduce_fit_profile_for_session(session, cfg.profile)
+    _rescore_products_for_wardrobe(session, cfg, fit_profile=updated_fp)
+    session.commit()
+
+    weights = _get_weights(session)
+    ctx = _wishlist_context(
+        session,
+        cfg,
+        weights,
+        wishlist_message=(
+            f"Moved '{prod.title}' to My Wardrobe ({int(rating)}★, "
+            f"{fit_rating_short_label(resolved_fit_rating, resolved_fit_feedback)}) "
+            "and updated taste centroid."
+        ),
+        oob_wishlist_count=True,
+        oob_weights=True,
+    )
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/wishlist_items.html",
+        context=ctx,
+    )
 
 
 # ---------------------------------------------------------------------------

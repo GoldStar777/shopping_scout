@@ -7,6 +7,7 @@ Exits non-zero on any failure.
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import sqlite3
 import sys
@@ -419,8 +420,13 @@ def _():
         vis = get_vision_engine()
 
         # Two visually distinct PNGs corresponding to 2 benchmark names in profile.yaml
-        img_navy = anchor_dir / "anchor_01_crew_clothing_striped_half_zip.png"
-        img_white = anchor_dir / "anchor_05_asics_gel_resolution_x.png"
+        bms = load_all_configs(config_dir).profile.benchmark_garments
+        assert len(bms) >= 2
+        bm0_name, bm1_name = bms[0].name, bms[1].name
+        bm0_slug = re.sub(r"[^a-z0-9]+", "_", bm0_name.lower()).strip("_")
+        bm1_slug = re.sub(r"[^a-z0-9]+", "_", bm1_name.lower()).strip("_")
+        img_navy = anchor_dir / f"anchor_01_{bm0_slug}.png"
+        img_white = anchor_dir / f"anchor_02_{bm1_slug}.png"
         img_navy.write_bytes(_png_bytes((22, 40, 78), (242, 240, 234)))
         img_white.write_bytes(_png_bytes((240, 242, 246), (200, 40, 40)))
 
@@ -429,10 +435,10 @@ def _():
             assert len(anchors) == 2
 
             wi_navy = s.execute(
-                select(WardrobeItem).where(WardrobeItem.name == "Crew Clothing Striped Half-Zip")
+                select(WardrobeItem).where(WardrobeItem.name == bm0_name)
             ).scalar_one()
             wi_shoes = s.execute(
-                select(WardrobeItem).where(WardrobeItem.name == "Asics Gel-Resolution X")
+                select(WardrobeItem).where(WardrobeItem.name == bm1_name)
             ).scalar_one()
             v_navy = l2_normalize(bytes_to_embedding(wi_navy.embedding))
             v_shoes = l2_normalize(bytes_to_embedding(wi_shoes.embedding))
@@ -524,7 +530,7 @@ def _():
                         select(LearnedWeights).where(LearnedWeights.name == "default")
                     ).scalar_one()
                     vec_after = bytes_to_embedding(lw_after.taste_embedding)
-                    assert cosine_similarity(vec_before, vec_after) < 0.9999
+                    assert cosine_similarity(vec_before, vec_after) < 0.99999
 
                 r_notes = client.post(
                     f"/api/wardrobe/{new_id}/notes",

@@ -19,17 +19,17 @@ user:
   build_notes: Medium athletic build; thick muscular thighs (standard slim trousers
     bind on thighs and gape at waist); runs warm and sweats easily.
 benchmark_garments:
-- name: Crew Clothing Striped Half-Zip
-  category: knitwear_top
+- name: Padstow Striped Quarter-Zip Sweatshirt
+  category: hoodie_sweatshirt
   size_label: M
   fit_feedback: ideal
   visual_anchor: true
 - name: Canterbury Stadium Track Pants
   category: track_pants
   size_label: M
-  fit_feedback: ideal
+  fit_feedback: layering_relaxed
   visual_anchor: true
-- name: Asics Gel-Resolution X
+- name: Gel-Resolution X
   category: footwear
   size_label: UK 8.5 / EU 42.5
   fit_feedback: ideal

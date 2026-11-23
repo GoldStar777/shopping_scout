@@ -504,6 +504,7 @@ def _():
 
             lw0 = s.execute(select(LearnedWeights).where(LearnedWeights.name == "default")).scalar_one()
             initial_updates = lw0.n_updates
+            initial_fb_count = s.scalar(select(func.count()).select_from(UserFeedback)) or 0
             centroid_0 = get_positive_taste_centroid(s, anchor_dir=anchor_dir, cache_path=cache_path, engine=vis)
 
             # Pick 5 real products from the copied DB (with embeddings) to test Save, Owned, Pass(overpriced/fleece/too_slim/too_loud)
@@ -576,7 +577,7 @@ def _():
             assert owned_wi is not None
 
             fb_count = s.scalar(select(func.count()).select_from(UserFeedback))
-            assert fb_count == 6
+            assert fb_count == initial_fb_count + 6
 
             util_high = predict_vfm_utility(85.0, 80.0, lw_final)
             util_low = predict_vfm_utility(30.0, 25.0, lw_final)

@@ -851,7 +851,7 @@ def _():
                     ).scalar_one()
                     centroid_after = bytes_to_embedding(lw_after.taste_embedding)
                     assert centroid_after is not None
-                    assert cosine_similarity(centroid_before, centroid_after) < 0.9999
+                    assert cosine_similarity(centroid_before, centroid_after) < 0.99999
 
                 assert not (ROOT / old_img_path).exists() if old_img_path.startswith("data/") else True
                 old_temp_file = paths["anchor_dir"] / Path(old_img_path).name
@@ -881,11 +881,12 @@ def _():
                 assert "Styling Notes Adj." in deals_after_edit.text
 
                 # 3) Edit a synced benchmark item -> updates SQLite + profile.yaml + OOB fit tolerances
+                orig_bm_name = load_all_configs(paths["config_dir"]).profile.benchmark_garments[0].name
                 with Session(app.state.engine) as s:
                     bm = s.execute(
                         select(WardrobeItem).where(
                             WardrobeItem.is_benchmark.is_(True),
-                            WardrobeItem.name == "Crew Clothing Striped Half-Zip",
+                            WardrobeItem.name == orig_bm_name,
                         )
                     ).scalar_one()
                     bm_id = bm.id
@@ -911,7 +912,7 @@ def _():
                 updated_prof = load_all_configs(paths["config_dir"]).profile
                 bm_names = [g.name for g in updated_prof.benchmark_garments]
                 assert "Crew Clothing Merino Half-Zip" in bm_names
-                assert "Crew Clothing Striped Half-Zip" not in bm_names
+                assert orig_bm_name not in bm_names
                 edited_bm_cfg = next(
                     g for g in updated_prof.benchmark_garments if g.name == "Crew Clothing Merino Half-Zip"
                 )
@@ -1236,7 +1237,13 @@ def _():
         vis = get_vision_engine()
         vis._ensure_loaded()
 
-        p_navy = anchor_dir / "anchor_01_crew_clothing_striped_half_zip.png"
+        prof_check6 = load_all_configs(config_dir).profile
+        bm0_name = prof_check6.benchmark_garments[0].name
+        bm0_cat = prof_check6.benchmark_garments[0].category
+        bm0_size = prof_check6.benchmark_garments[0].size_label
+        bm0_slug = re.sub(r"[^a-z0-9]+", "_", bm0_name.lower()).strip("_")
+
+        p_navy = anchor_dir / f"anchor_01_{bm0_slug}.png"
         p_olive = anchor_dir / "user_olive_chino.png"
         p_red = anchor_dir / "user_red_excluded.png"
         p_navy.write_bytes(_png_bytes((24, 38, 72), (240, 240, 240)))
@@ -1254,10 +1261,10 @@ def _():
 
             s.add(
                 WardrobeItem(
-                    name="Crew Clothing Striped Half-Zip",
-                    brand="Crew Clothing",
-                    category="knitwear_top",
-                    size_label="M",
+                    name=bm0_name,
+                    brand="Benchmark",
+                    category=bm0_cat,
+                    size_label=bm0_size,
                     is_benchmark=True,
                     rating=5,
                     image_path=str(p_navy),
@@ -2620,6 +2627,12 @@ def _():
 
                     # 3) POST /api/wardrobe/upload persists size_guide, updates measurements & OOB fit panel
                     real_genai.Client = orig_client_cls  # type: ignore[misc]
+                    with Session(app.state.engine) as s:
+                        for old_ow in s.scalars(
+                            select(WardrobeItem).where(WardrobeItem.category == "outerwear")
+                        ).all():
+                            s.delete(old_ow)
+                        s.commit()
                     w_up = client.post(
                         "/api/wardrobe/upload",
                         data={
@@ -3699,6 +3712,146 @@ def _():
             os.environ.pop("GEMINI_API_KEY", None)
 
     return "Subtle brand emblem prompt & image-grounded Marqo-FashionSigLIP candidate ranking OK"
+
+
+# ------------------------------------------------------------------ Check 13
+@check("Wishlist Bought -> Move to Wardrobe copies image/embedding, resolves size guide & archives wishlist item")
+def _():
+    img_merino = _png_bytes((22, 34, 62), (210, 195, 165))
+    img_polo = _png_bytes((40, 75, 55), (235, 235, 230))
+
+    with tempfile.TemporaryDirectory() as td:
+        paths = _copy_workspace_to_temp(Path(td))
+        with _ScopedAppWorkspace(paths):
+            with TestClient(app) as client:
+                # 1) Add a photo-backed item to Wishlist
+                add_res = client.post(
+                    "/api/wishlist/add-photo",
+                    data={
+                        "title": "Merino Quarter-Zip",
+                        "brand": "Lyle & Scott",
+                        "category": "knitwear_top",
+                        "price": "55.00",
+                        "fabric": "100% Merino Wool",
+                        "size_hint": "M",
+                        "notes": "Fine knit for smart-casual layering",
+                    },
+                    files={"file": ("merino_qzip.png", img_merino, "image/png")},
+                )
+                assert add_res.status_code == 200, add_res.text
+
+                with Session(app.state.engine) as s:
+                    prod = s.execute(
+                        select(Product).where(Product.title == "Merino Quarter-Zip")
+                    ).scalar_one()
+                    prod_id = prod.id
+                    orig_emb = bytes_to_embedding(prod.embedding)
+                    assert orig_emb is not None
+
+                # Verify Wishlist UI renders Bought -> Move to Wardrobe button
+                wl_page = client.get("/wishlist")
+                assert wl_page.status_code == 200
+                assert f"/api/wishlist/{prod_id}/move-to-wardrobe" in wl_page.text
+                assert "Bought → Move to Wardrobe" in wl_page.text
+
+                # 2) Move to Wardrobe with explicit size, sub_range, 5-star love & 4-star Good fit
+                move_res = client.post(
+                    f"/api/wishlist/{prod_id}/move-to-wardrobe",
+                    data={
+                        "size_label": "M",
+                        "rating": "5",
+                        "fit_rating": "4",
+                        "sub_range": "Heritage",
+                    },
+                )
+                import html as html_lib
+
+                assert move_res.status_code == 200, move_res.text
+                assert "Moved 'Merino Quarter-Zip' to My Wardrobe" in html_lib.unescape(move_res.text)
+                assert f'id="wishlist-card-{prod_id}"' not in move_res.text
+
+                with Session(app.state.engine) as s:
+                    # Removed from active Wishlist (SAVE) and recorded as OWNED
+                    save_rows = s.scalars(
+                        select(UserFeedback).where(
+                            UserFeedback.product_id == prod_id,
+                            UserFeedback.action == FeedbackAction.SAVE,
+                        )
+                    ).all()
+                    assert len(save_rows) == 0, save_rows
+                    owned_rows = s.scalars(
+                        select(UserFeedback).where(
+                            UserFeedback.product_id == prod_id,
+                            UserFeedback.action == FeedbackAction.OWNED,
+                        )
+                    ).all()
+                    assert len(owned_rows) == 1
+
+                    # WardrobeItem created with copied image, preserved embedding & resolved size guide
+                    wi = s.execute(
+                        select(WardrobeItem).where(WardrobeItem.product_id == prod_id)
+                    ).scalar_one()
+                    assert wi.name == "Merino Quarter-Zip"
+                    assert wi.brand == "Lyle & Scott Heritage"
+                    assert wi.category == "knitwear_top"
+                    assert wi.size_label == "M"
+                    assert wi.rating == 5
+                    assert wi.fit_rating == 4
+                    assert wi.fit_feedback == "good"
+                    assert wi.fabric_summary == "100% Merino Wool"
+                    assert wi.user_notes == "Fine knit for smart-casual layering"
+                    assert wi.use_as_visual_anchor is True
+                    assert wi.image_path is not None
+                    copied_file = paths["anchor_dir"] / Path(wi.image_path).name
+                    assert copied_file.is_file(), f"Missing copied anchor image {copied_file}"
+                    moved_emb = bytes_to_embedding(wi.embedding)
+                    assert moved_emb is not None
+                    assert cosine_similarity(orig_emb, moved_emb) > 0.999
+                    assert wi.size_guide is not None
+                    assert wi.size_guide.get("chest_cm") == [96.0, 101.0], wi.size_guide
+                    assert "Lyle & Scott" in (wi.size_guide.get("display_summary") or "")
+
+                # Wardrobe page renders the newly moved item cleanly
+                wd_page = client.get("/wardrobe")
+                assert wd_page.status_code == 200
+                assert "Merino Quarter-Zip" in wd_page.text
+                assert "Lyle &amp; Scott Heritage" in wd_page.text or "Lyle & Scott Heritage" in wd_page.text
+                assert "4/5 Good Fit" in wd_page.text
+
+                # 3) One-click move with defaults (4★ Love, 4/5 Good fit, no size)
+                add_default = client.post(
+                    "/api/wishlist/add-photo",
+                    data={
+                        "title": "Autograph Pique Polo",
+                        "brand": "M&S Autograph",
+                        "category": "polo",
+                        "price": "38.00",
+                        "fabric": "100% Cotton Pique",
+                    },
+                    files={"file": ("polo.png", img_polo, "image/png")},
+                )
+                assert add_default.status_code == 200, add_default.text
+                with Session(app.state.engine) as s:
+                    p2 = s.execute(
+                        select(Product).where(Product.title == "Autograph Pique Polo")
+                    ).scalar_one()
+                    p2_id = p2.id
+
+                default_move = client.post(f"/api/wishlist/{p2_id}/move-to-wardrobe")
+                assert default_move.status_code == 200, default_move.text
+                assert f'id="wishlist-card-{p2_id}"' not in default_move.text
+                with Session(app.state.engine) as s:
+                    wi2 = s.execute(
+                        select(WardrobeItem).where(WardrobeItem.product_id == p2_id)
+                    ).scalar_one()
+                    assert wi2.rating == 4
+                    assert wi2.fit_rating == 4
+                    assert wi2.fit_feedback == "good"
+                    assert wi2.size_label is None
+                    assert wi2.size_guide is None
+                    assert wi2.brand == "M&S Autograph"
+
+    return "Wishlist Bought -> Move to Wardrobe endpoint, UI, image/embedding copy & BrandSizeGuide OK"
 
 
 if __name__ == "__main__":

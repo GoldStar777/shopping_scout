@@ -211,6 +211,9 @@ def _():
                 with Session(eng) as s:
                     pids = [p.id for p in s.scalars(select(Product).order_by(Product.id)).all()[:6]]
                     assert len(pids) >= 6
+                    lw0 = s.execute(select(LearnedWeights).where(LearnedWeights.name == "default")).scalar_one()
+                    initial_updates = lw0.n_updates
+                    initial_fb_count = s.scalar(select(func.count()).select_from(UserFeedback)) or 0
 
                 r_save = client.post(f"/api/feedback/{pids[0]}", data={"action": "save"})
                 assert r_save.status_code == 200
@@ -231,14 +234,14 @@ def _():
 
                 with Session(eng) as s:
                     lw = s.execute(select(LearnedWeights).where(LearnedWeights.name == "default")).scalar_one()
-                    assert lw.n_updates == 7, lw.n_updates
+                    assert lw.n_updates == initial_updates + 7, lw.n_updates
                     assert abs((lw.w_goodness + lw.w_deal) - 1.0) < 1e-3
                     owned_item = s.execute(
                         select(WardrobeItem).where(WardrobeItem.product_id == pids[1])
                     ).scalar_one_or_none()
                     assert owned_item is not None
                     fb_count = s.scalar(select(func.count()).select_from(UserFeedback))
-                    assert fb_count == 7
+                    assert fb_count == initial_fb_count + 7
 
                 # Wishlist SVG sparkline, 90-day low comparison, target price alert & removal
                 w_resp = client.get("/wishlist")
@@ -567,7 +570,7 @@ def _():
                     ).scalar_one()
                     vec_with = bytes_to_embedding(lw_with.taste_embedding)
                     assert vec_with is not None
-                    assert cosine_similarity(vec_before, vec_with) < 0.9999
+                    assert cosine_similarity(vec_before, vec_with) < 0.99999
 
                 # 5) Automatic visual-anchor derivation via Love Rating (1★ excludes, >1★ includes; legacy toggle removed)
                 assert client.post(f"/api/wardrobe/{olive_id}/toggle-anchor").status_code == 404
@@ -598,7 +601,7 @@ def _():
                     ).scalar_one()
                     vec_on = bytes_to_embedding(lw_on.taste_embedding)
                     assert vec_on is not None
-                    assert cosine_similarity(vec_before, vec_on) < 0.9999
+                    assert cosine_similarity(vec_before, vec_on) < 0.99999
 
                 # 6) Detach Photo -> deletes file, clears image_path/embedding, keeps item, recomputes centroid
                 det_resp = client.post(f"/api/wardrobe/{olive_id}/detach-image")

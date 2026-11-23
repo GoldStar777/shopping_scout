@@ -201,25 +201,104 @@
           {% include "partials/wishlist_target_status.html" %}
         </div>
 
-        <div class="flex items-center gap-2 pt-1">
-          <button
-            type="button"
-            hx-get="/api/dupes/{{ p.id }}"
-            hx-target="#dupe-modal-root"
+        <div class="space-y-2 pt-1">
+          {% set default_move_size = entry.matching_sizes[0] if entry.matching_sizes else (p.sizes_available[0] if p.sizes_available else '') %}
+          <form
+            hx-post="/api/wishlist/{{ p.id }}/move-to-wardrobe"
+            hx-target="#wishlist-items-section"
             hx-swap="innerHTML"
-            class="flex-1 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            class="space-y-1.5"
           >
-            🔍 Find Cheaper Dupe
-          </button>
-          <button
-            type="button"
-            hx-post="/api/wishlist/{{ p.id }}/remove"
-            hx-target="#wishlist-card-{{ p.id }}"
-            hx-swap="outerHTML"
-            class="px-3 py-1.5 rounded-lg border border-rose-200 text-xs font-medium text-rose-700 hover:bg-rose-50 cursor-pointer"
-          >
-            Remove
-          </button>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="submit"
+                class="flex-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium cursor-pointer transition"
+                title="Bought this — move to My Wardrobe (defaults: 4★ Love, 4/5 Good Fit)"
+              >
+                🛍️ Bought → Move to Wardrobe
+              </button>
+              <button
+                type="button"
+                aria-expanded="false"
+                aria-controls="move-opts-{{ p.id }}"
+                onclick="var el = document.getElementById('move-opts-{{ p.id }}'); el.classList.toggle('hidden'); this.setAttribute('aria-expanded', String(!el.classList.contains('hidden')));"
+                class="px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[11px] font-medium cursor-pointer shrink-0 transition"
+                title="Pick size, love rating, and fit rating before moving"
+              >
+                Size / ★ ▾
+              </button>
+            </div>
+            <div
+              id="move-opts-{{ p.id }}"
+              class="hidden rounded-xl border border-emerald-200 bg-emerald-50/60 p-2.5 space-y-2"
+            >
+              <div class="grid grid-cols-3 gap-1.5">
+                <div>
+                  <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Size</label>
+                  <input
+                    type="text"
+                    name="size_label"
+                    value="{{ default_move_size }}"
+                    placeholder="e.g. M, 32x30"
+                    class="w-full px-2 py-1 rounded-md border border-slate-200 bg-white text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Love ★</label>
+                  <select
+                    name="rating"
+                    class="w-full px-1.5 py-1 rounded-md border border-slate-200 bg-white text-[11px]"
+                  >
+                    <option value="5">5 ★ Grail</option>
+                    <option value="4" selected>4 ★ Love</option>
+                    <option value="3">3 ★ Like</option>
+                    <option value="2">2 ★ Meh</option>
+                    <option value="1">1 ★ Exclude</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Fit</label>
+                  <select
+                    name="fit_rating"
+                    class="w-full px-1.5 py-1 rounded-md border border-slate-200 bg-white text-[11px]"
+                  >
+                    <option value="5">5 Ideal</option>
+                    <option value="4" selected>4 Good</option>
+                    <option value="3">3 Relaxed</option>
+                    <option value="2">2 Tight</option>
+                    <option value="1">1 Poor</option>
+                  </select>
+                </div>
+              </div>
+              <button
+                type="submit"
+                class="w-full px-2.5 py-1 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-medium cursor-pointer transition"
+              >
+                Confirm Move to Wardrobe
+              </button>
+            </div>
+          </form>
+
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              hx-get="/api/dupes/{{ p.id }}"
+              hx-target="#dupe-modal-root"
+              hx-swap="innerHTML"
+              class="flex-1 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              🔍 Find Cheaper Dupe
+            </button>
+            <button
+              type="button"
+              hx-post="/api/wishlist/{{ p.id }}/remove"
+              hx-target="#wishlist-card-{{ p.id }}"
+              hx-swap="outerHTML"
+              class="px-3 py-1.5 rounded-lg border border-rose-200 text-xs font-medium text-rose-700 hover:bg-rose-50 cursor-pointer"
+            >
+              Remove
+            </button>
+          </div>
         </div>
       </div>
     </article>
