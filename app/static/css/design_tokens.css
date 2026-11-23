@@ -1,0 +1,348 @@
+/* Wardrobe Scout Design System Tokens — Light Mode Only
+   Source of truth: DESIGN_SYSTEM.md & .agents/skills/wardrobe-design-system/SKILL.md */
+
+:root {
+  color-scheme: light;
+
+  /* Surfaces, Hairlines & Ink */
+  --ws-bg-canvas: #FAF8F5;
+  --ws-bg-surface: #FFFFFF;
+  --ws-bg-subtle: #F3EFEA;
+  --ws-border: #E5E0D8;
+  --ws-border-strong: #D6CFC4;
+  --ws-ink-primary: #18181B;
+  --ws-ink-secondary: #57534E;
+  --ws-ink-muted: #78716C;
+
+  /* Single Action Accent — Savile Navy */
+  --ws-accent: #1B2A4A;
+  --ws-accent-hover: #111C33;
+  --ws-accent-soft: #EEF1F6;
+  --ws-accent-ink: #FFFFFF;
+
+  /* Semantic Muted Status Badge Tokens */
+  --ws-badge-unicorn-bg: #EEF6F2;
+  --ws-badge-unicorn-ink: #1E4D3B;
+  --ws-badge-unicorn-border: #C8DFD4;
+
+  --ws-badge-grail-bg: #EEF1F6;
+  --ws-badge-grail-ink: #1B2A4A;
+  --ws-badge-grail-border: #C9D3E3;
+
+  --ws-badge-steal-bg: #FAF3E3;
+  --ws-badge-steal-ink: #7C4A03;
+  --ws-badge-steal-border: #E7D5AE;
+
+  --ws-badge-danger-bg: #FDF2F4;
+  --ws-badge-danger-ink: #881337;
+  --ws-badge-danger-border: #F2CDD5;
+
+  --ws-badge-neutral-bg: #F3EFEA;
+  --ws-badge-neutral-ink: #57534E;
+  --ws-badge-neutral-border: #E5E0D8;
+
+  /* Typography (2 Fonts Max) */
+  --ws-font-display: 'Newsreader', Georgia, serif;
+  --ws-font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+
+  /* 7-Step Type Ramp */
+  --ws-text-12: 12px;
+  --ws-leading-12: 16px;
+  --ws-text-13: 13px;
+  --ws-leading-13: 18px;
+  --ws-text-14: 14px;
+  --ws-leading-14: 20px;
+  --ws-text-16: 16px;
+  --ws-leading-16: 24px;
+  --ws-text-20: 20px;
+  --ws-leading-20: 28px;
+  --ws-text-28: 28px;
+  --ws-leading-28: 34px;
+  --ws-text-36: 36px;
+  --ws-leading-36: 42px;
+
+  /* 3 Corner Radii */
+  --ws-radius-control: 6px;
+  --ws-radius-card: 12px;
+  --ws-radius-pill: 9999px;
+
+  /* 1 Shadow Rule */
+  --ws-shadow-none: none;
+  --ws-shadow-float: 0 12px 32px -8px rgba(24, 24, 27, 0.12);
+
+  /* 7-Step Spacing Scale */
+  --ws-space-4: 4px;
+  --ws-space-8: 8px;
+  --ws-space-16: 16px;
+  --ws-space-24: 24px;
+  --ws-space-32: 32px;
+  --ws-space-48: 48px;
+  --ws-space-64: 64px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html.ws-light-only {
+  color-scheme: light;
+  background-color: var(--ws-bg-canvas);
+  color: var(--ws-ink-primary);
+  font-family: var(--ws-font-sans);
+  font-size: var(--ws-text-14);
+  line-height: var(--ws-leading-14);
+  -webkit-font-smoothing: antialiased;
+}
+
+body.ws-page {
+  margin: 0;
+  min-height: 100vh;
+  background-color: var(--ws-bg-canvas);
+  color: var(--ws-ink-primary);
+  font-family: var(--ws-font-sans);
+  font-size: var(--ws-text-14);
+  line-height: var(--ws-leading-14);
+}
+
+/* Typography Helpers */
+.ws-display {
+  font-family: var(--ws-font-display);
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  color: var(--ws-ink-primary);
+}
+
+.ws-heading-36 {
+  font-family: var(--ws-font-display);
+  font-size: var(--ws-text-36);
+  line-height: var(--ws-leading-36);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+
+.ws-heading-28 {
+  font-family: var(--ws-font-display);
+  font-size: var(--ws-text-28);
+  line-height: var(--ws-leading-28);
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  margin: 0;
+}
+
+.ws-heading-20 {
+  font-family: var(--ws-font-display);
+  font-size: var(--ws-text-20);
+  line-height: var(--ws-leading-20);
+  font-weight: 500;
+  margin: 0;
+}
+
+.ws-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Focus Accessibility */
+.ws-page a:focus-visible,
+.ws-page button:focus-visible,
+.ws-page input:focus-visible,
+.ws-page select:focus-visible,
+.ws-page textarea:focus-visible,
+.ws-page [tabindex]:focus-visible {
+  outline: 2px solid var(--ws-accent);
+  outline-offset: 2px;
+}
+
+/* Surfaces & Elevation */
+.ws-card {
+  background-color: var(--ws-bg-surface);
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius-card);
+  box-shadow: var(--ws-shadow-none);
+}
+
+.ws-card-interactive {
+  transition: border-color 150ms ease;
+}
+
+.ws-card-interactive:hover {
+  border-color: var(--ws-border-strong);
+}
+
+.ws-panel {
+  background-color: var(--ws-bg-subtle);
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius-card);
+  box-shadow: var(--ws-shadow-none);
+}
+
+.ws-float {
+  background-color: var(--ws-bg-surface);
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius-card);
+  box-shadow: var(--ws-shadow-float);
+}
+
+/* Controls (6px radius) */
+.ws-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ws-space-8);
+  min-height: 36px;
+  padding: var(--ws-space-8) var(--ws-space-16);
+  border-radius: var(--ws-radius-control);
+  font-family: var(--ws-font-sans);
+  font-size: var(--ws-text-13);
+  line-height: var(--ws-leading-13);
+  font-weight: 600;
+  border: 1px solid transparent;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.ws-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.ws-btn-primary {
+  background-color: var(--ws-accent);
+  border-color: var(--ws-accent);
+  color: var(--ws-accent-ink);
+}
+
+.ws-btn-primary:hover:not(:disabled) {
+  background-color: var(--ws-accent-hover);
+  border-color: var(--ws-accent-hover);
+}
+
+.ws-btn-secondary {
+  background-color: var(--ws-bg-surface);
+  border-color: var(--ws-border);
+  color: var(--ws-ink-primary);
+}
+
+.ws-btn-secondary:hover:not(:disabled) {
+  background-color: var(--ws-bg-subtle);
+  border-color: var(--ws-border-strong);
+}
+
+.ws-btn-subtle {
+  background-color: var(--ws-bg-subtle);
+  border-color: var(--ws-border);
+  color: var(--ws-ink-primary);
+}
+
+.ws-btn-subtle:hover:not(:disabled) {
+  border-color: var(--ws-border-strong);
+}
+
+.ws-btn-danger {
+  background-color: var(--ws-badge-danger-bg);
+  border-color: var(--ws-badge-danger-border);
+  color: var(--ws-badge-danger-ink);
+}
+
+.ws-btn-danger:hover:not(:disabled) {
+  border-color: var(--ws-badge-danger-ink);
+}
+
+.ws-input,
+.ws-select {
+  width: 100%;
+  min-height: 38px;
+  padding: var(--ws-space-8) var(--ws-space-16);
+  background-color: var(--ws-bg-surface);
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius-control);
+  color: var(--ws-ink-primary);
+  font-family: var(--ws-font-sans);
+  font-size: var(--ws-text-14);
+  line-height: var(--ws-leading-14);
+  transition: border-color 150ms ease;
+}
+
+.ws-input::placeholder {
+  color: var(--ws-ink-muted);
+}
+
+.ws-input:hover,
+.ws-select:hover {
+  border-color: var(--ws-border-strong);
+}
+
+.ws-input:focus,
+.ws-select:focus {
+  border-color: var(--ws-accent);
+  outline: 2px solid var(--ws-accent);
+  outline-offset: 1px;
+}
+
+.ws-checkbox {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--ws-radius-control);
+  accent-color: var(--ws-accent);
+  cursor: pointer;
+}
+
+/* Status Pills & Badges (9999px radius) */
+.ws-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ws-space-4);
+  padding: var(--ws-space-4) 10px;
+  border-radius: var(--ws-radius-pill);
+  border: 1px solid var(--ws-badge-neutral-border);
+  background-color: var(--ws-badge-neutral-bg);
+  color: var(--ws-badge-neutral-ink);
+  font-family: var(--ws-font-sans);
+  font-size: var(--ws-text-12);
+  line-height: var(--ws-leading-12);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ws-pill-unicorn {
+  background-color: var(--ws-badge-unicorn-bg);
+  color: var(--ws-badge-unicorn-ink);
+  border-color: var(--ws-badge-unicorn-border);
+}
+
+.ws-pill-grail {
+  background-color: var(--ws-badge-grail-bg);
+  color: var(--ws-badge-grail-ink);
+  border-color: var(--ws-badge-grail-border);
+}
+
+.ws-pill-steal {
+  background-color: var(--ws-badge-steal-bg);
+  color: var(--ws-badge-steal-ink);
+  border-color: var(--ws-badge-steal-border);
+}
+
+.ws-pill-danger {
+  background-color: var(--ws-badge-danger-bg);
+  color: var(--ws-badge-danger-ink);
+  border-color: var(--ws-badge-danger-border);
+}
+
+.ws-pill-neutral {
+  background-color: var(--ws-badge-neutral-bg);
+  color: var(--ws-badge-neutral-ink);
+  border-color: var(--ws-badge-neutral-border);
+}
+
+/* HTMX Swap Helpers */
+.htmx-indicator {
+  display: none;
+}
+
+.htmx-request .htmx-indicator,
+.htmx-request.htmx-indicator {
+  display: inline-flex;
+}

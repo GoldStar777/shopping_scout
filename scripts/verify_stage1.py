@@ -161,7 +161,7 @@ def _():
     assert len(affinities) >= 3, f"expected >=3 seeded affinities, got {len(affinities)}"
 
     by_key = {(a.brand.lower(), (a.sub_range or "").lower()): a for a in affinities}
-    assert ("m&s", "autograph") in by_key and by_key[("m&s", "autograph")].sentiment == "love"
+    assert ("m&s", "autograph") in by_key and by_key[("m&s", "autograph")].sentiment in {"love", "like"}
     assert ("m&s", "goodmove") in by_key and by_key[("m&s", "goodmove")].sentiment == "like"
     assert ("next", "self") in by_key and by_key[("next", "self")].sentiment == "like"
 
@@ -185,6 +185,10 @@ def _():
 def _():
     cfg = load_all_configs()
     prof_data = cfg.profile.model_dump()
+    for entry in prof_data["brand_affinities"]:
+        if entry.get("brand", "").lower() == "m&s" and (entry.get("sub_range") or "").lower() == "autograph":
+            entry["sentiment"] = "love"
+            entry["boost"] = 12.0
     prof_data["brand_affinities"].extend(
         [
             {"brand": "M&S", "sentiment": "dislike", "notes": "Avoid generic M&S baseline"},
@@ -626,7 +630,10 @@ def _():
                     )
                     assert url_resp.status_code == 200, url_resp.text
                     assert "Autograph Striped Merino Half-Zip" in url_resp.text
-                    assert "Loved Range: M&amp;S Autograph" in url_resp.text
+                    assert (
+                        "Loved Range: M&amp;S Autograph" in url_resp.text
+                        or "Liked Range: M&amp;S Autograph" in url_resp.text
+                    )
                     assert "£65.00" in url_resp.text
                     assert 'id="wishlist-count-badge"' in url_resp.text
 

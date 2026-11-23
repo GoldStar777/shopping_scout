@@ -1,0 +1,1033 @@
+<!DOCTYPE html>
+<html lang="en" class="ws-light-only">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Design System Specimen — Wardrobe Scout</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/css/design_tokens.css" />
+  <style>
+    .ws-shell {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 0 var(--ws-space-24);
+    }
+
+    .ws-topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background-color: var(--ws-bg-surface);
+      border-bottom: 1px solid var(--ws-border);
+    }
+
+    .ws-topbar-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--ws-space-16);
+      padding: var(--ws-space-16) 0;
+    }
+
+    .ws-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--ws-space-16);
+      text-decoration: none;
+      color: var(--ws-ink-primary);
+    }
+
+    .ws-monogram {
+      width: 36px;
+      height: 36px;
+      border-radius: var(--ws-radius-control);
+      background-color: var(--ws-accent);
+      color: var(--ws-accent-ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--ws-font-display);
+      font-size: var(--ws-text-16);
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    .ws-nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--ws-space-8);
+    }
+
+    .ws-nav-link {
+      padding: var(--ws-space-8) var(--ws-space-16);
+      border-radius: var(--ws-radius-control);
+      font-size: var(--ws-text-13);
+      line-height: var(--ws-leading-13);
+      font-weight: 500;
+      color: var(--ws-ink-secondary);
+      text-decoration: none;
+      transition: background-color 150ms ease, color 150ms ease;
+    }
+
+    .ws-nav-link:hover {
+      background-color: var(--ws-bg-subtle);
+      color: var(--ws-ink-primary);
+    }
+
+    .ws-hero {
+      padding: var(--ws-space-48) 0 var(--ws-space-32);
+      border-bottom: 1px solid var(--ws-border);
+    }
+
+    .ws-hero-sub {
+      margin: var(--ws-space-16) 0 0;
+      max-width: 68ch;
+      font-size: var(--ws-text-16);
+      line-height: var(--ws-leading-16);
+      color: var(--ws-ink-secondary);
+    }
+
+    .ws-spec-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: var(--ws-space-16);
+      margin-top: var(--ws-space-24);
+    }
+
+    .ws-spec-cell {
+      padding: var(--ws-space-16);
+    }
+
+    .ws-spec-label {
+      font-size: var(--ws-text-12);
+      line-height: var(--ws-leading-12);
+      color: var(--ws-ink-secondary);
+      margin-bottom: var(--ws-space-4);
+    }
+
+    .ws-spec-value {
+      font-size: var(--ws-text-14);
+      line-height: var(--ws-leading-14);
+      font-weight: 600;
+      color: var(--ws-ink-primary);
+    }
+
+    .ws-section {
+      padding: var(--ws-space-48) 0;
+      border-bottom: 1px solid var(--ws-border);
+    }
+
+    .ws-section:last-of-type {
+      border-bottom: none;
+    }
+
+    .ws-section-head {
+      margin-bottom: var(--ws-space-24);
+    }
+
+    .ws-section-desc {
+      margin: var(--ws-space-8) 0 0;
+      font-size: var(--ws-text-14);
+      line-height: var(--ws-leading-14);
+      color: var(--ws-ink-secondary);
+      max-width: 68ch;
+    }
+
+    /* Swatch Grid */
+    .ws-swatch-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: var(--ws-space-16);
+    }
+
+    .ws-swatch-btn {
+      width: 100%;
+      text-align: left;
+      padding: var(--ws-space-16);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: var(--ws-space-16);
+      font-family: var(--ws-font-sans);
+    }
+
+    .ws-swatch-chip {
+      height: 64px;
+      border-radius: var(--ws-radius-control);
+      border: 1px solid var(--ws-border);
+      width: 100%;
+    }
+
+    .ws-swatch-meta {
+      display: flex;
+      flex-direction: column;
+      gap: var(--ws-space-4);
+    }
+
+    .ws-swatch-name {
+      font-size: var(--ws-text-14);
+      line-height: var(--ws-leading-14);
+      font-weight: 600;
+      color: var(--ws-ink-primary);
+    }
+
+    .ws-swatch-token {
+      font-size: var(--ws-text-12);
+      line-height: var(--ws-leading-12);
+      color: var(--ws-ink-secondary);
+    }
+
+    .ws-swatch-hex {
+      font-size: var(--ws-text-12);
+      line-height: var(--ws-leading-12);
+      color: var(--ws-ink-muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: var(--ws-space-8);
+    }
+
+    /* Typography Table */
+    .ws-ramp-list {
+      display: flex;
+      flex-direction: column;
+      gap: var(--ws-space-16);
+    }
+
+    .ws-ramp-row {
+      padding: var(--ws-space-24);
+      display: grid;
+      grid-template-columns: 220px 1fr;
+      gap: var(--ws-space-24);
+      align-items: baseline;
+    }
+
+    @media (max-width: 720px) {
+      .ws-ramp-row {
+        grid-template-columns: 1fr;
+        gap: var(--ws-space-8);
+      }
+    }
+
+    .ws-ramp-meta {
+      display: flex;
+      flex-direction: column;
+      gap: var(--ws-space-4);
+      font-size: var(--ws-text-12);
+      line-height: var(--ws-leading-12);
+      color: var(--ws-ink-secondary);
+    }
+
+    .ws-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: var(--ws-text-13);
+      line-height: var(--ws-leading-13);
+    }
+
+    .ws-table th,
+    .ws-table td {
+      padding: var(--ws-space-16);
+      text-align: left;
+      border-bottom: 1px solid var(--ws-border);
+    }
+
+    .ws-table th {
+      font-size: var(--ws-text-12);
+      line-height: var(--ws-leading-12);
+      font-weight: 600;
+      color: var(--ws-ink-secondary);
+      background-color: var(--ws-bg-subtle);
+    }
+
+    .ws-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .ws-num-col {
+      text-align: right;
+    }
+
+    /* Controls Grid */
+    .ws-two-col {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: var(--ws-space-24);
+    }
+
+    .ws-box {
+      padding: var(--ws-space-24);
+      display: flex;
+      flex-direction: column;
+      gap: var(--ws-space-16);
+    }
+
+    .ws-btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--ws-space-8);
+    }
+
+    .ws-field {
+      display: flex;
+      flex-direction: column;
+      gap: var(--ws-space-8);
+    }
+
+    .ws-label {
+      font-size: var(--ws-text-13);
+      line-height: var(--ws-leading-13);
+      font-weight: 600;
+      color: var(--ws-ink-primary);
+    }
+
+    /* Garment Cards */
+    .ws-card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: var(--ws-space-24);
+    }
+
+    .ws-garment-card {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .ws-garment-media {
+      position: relative;
+      aspect-ratio: 4 / 3;
+      background-color: var(--ws-bg-subtle);
+      border-bottom: 1px solid var(--ws-border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: var(--ws-space-24);
+    }
+
+    .ws-media-top-left {
+      position: absolute;
+      top: var(--ws-space-16);
+      left: var(--ws-space-16);
+      display: flex;
+      align-items: center;
+      gap: var(--ws-space-8);
+    }
+
+    .ws-media-top-right {
+      position: absolute;
+      top: var(--ws-space-16);
+      right: var(--ws-space-16);
+      display: flex;
+      align-items: center;
+      gap: var(--ws-space-4);
+    }
+
+    .ws-score-chip {
+      background-color: var(--ws-bg-surface);
+      border: 1px solid var(--ws-border);
+      border-radius: var(--ws-radius-pill);
+      padding: var(--ws-space-4) 10px;
+      font-size: var(--ws-text-12);
+      line-height: var(--ws-leading-12);
+      font-weight: 600;
+      color: var(--ws-ink-primary);
+    }
+
+    .ws-garment-body {
+      padding: var(--ws-space-24);
+      display: flex;
+      flex-direction: column;
+      gap: var(--ws-space-16);
+      flex: 1;
+      justify-content: space-between;
+    }
+
+    .ws-garment-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: var(--ws-space-8);
+      font-size: var(--ws-text-12);
+      line-height: var(--ws-leading-12);
+      color: var(--ws-ink-secondary);
+    }
+
+    .ws-garment-title {
+      margin: var(--ws-space-4) 0 0;
+      font-size: var(--ws-text-16);
+      line-height: var(--ws-leading-16);
+      font-weight: 600;
+      color: var(--ws-ink-primary);
+    }
+
+    .ws-match-note {
+      padding: var(--ws-space-8) var(--ws-space-16);
+      border-radius: var(--ws-radius-control);
+      background-color: var(--ws-bg-subtle);
+      border: 1px solid var(--ws-border);
+      font-size: var(--ws-text-13);
+      line-height: var(--ws-leading-13);
+      color: var(--ws-ink-secondary);
+    }
+
+    .ws-price-row {
+      display: flex;
+      align-items: baseline;
+      gap: var(--ws-space-8);
+      flex-wrap: wrap;
+    }
+
+    .ws-price-now {
+      font-size: var(--ws-text-20);
+      line-height: var(--ws-leading-20);
+      font-weight: 700;
+      color: var(--ws-ink-primary);
+    }
+
+    .ws-price-rrp {
+      font-size: var(--ws-text-13);
+      line-height: var(--ws-leading-13);
+      color: var(--ws-ink-muted);
+      text-decoration: line-through;
+    }
+
+    .ws-card-actions {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: var(--ws-space-8);
+      padding-top: var(--ws-space-16);
+      border-top: 1px solid var(--ws-border);
+    }
+
+    /* Scales & Elevation */
+    .ws-space-row {
+      display: flex;
+      align-items: center;
+      gap: var(--ws-space-16);
+    }
+
+    .ws-space-bar {
+      height: 16px;
+      background-color: var(--ws-accent);
+      border-radius: var(--ws-radius-control);
+    }
+
+    .ws-popover-anchor {
+      position: relative;
+      display: inline-block;
+    }
+
+    .ws-popover-panel {
+      position: absolute;
+      left: 0;
+      top: calc(100% + var(--ws-space-8));
+      width: 280px;
+      padding: var(--ws-space-16);
+      z-index: 30;
+    }
+
+    .ws-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background-color: rgba(24, 24, 27, 0.36);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: var(--ws-space-24);
+      z-index: 50;
+    }
+
+    .ws-modal-dialog {
+      width: 100%;
+      max-width: 480px;
+      padding: var(--ws-space-24);
+    }
+
+    .ws-hidden {
+      display: none;
+    }
+
+    .ws-toast {
+      position: fixed;
+      bottom: var(--ws-space-24);
+      right: var(--ws-space-24);
+      padding: var(--ws-space-8) var(--ws-space-16);
+      z-index: 60;
+      font-size: var(--ws-text-13);
+      line-height: var(--ws-leading-13);
+      font-weight: 600;
+      color: var(--ws-ink-primary);
+    }
+  </style>
+</head>
+<body class="ws-page">
+  <header class="ws-topbar">
+    <div class="ws-shell ws-topbar-inner">
+      <a href="/design-system" class="ws-brand">
+        <span class="ws-monogram" aria-hidden="true">WS</span>
+        <span>
+          <strong style="display:block; font-size: var(--ws-text-14); line-height: var(--ws-leading-14);">Wardrobe Scout</strong>
+          <span style="display:block; font-size: var(--ws-text-12); line-height: var(--ws-leading-12); color: var(--ws-ink-secondary);">Design System Specimen</span>
+        </span>
+      </a>
+
+      <nav class="ws-nav-links" aria-label="Specimen sections">
+        <a href="#palette" class="ws-nav-link">Palette</a>
+        <a href="#typography" class="ws-nav-link">Typography</a>
+        <a href="#controls" class="ws-nav-link">Controls</a>
+        <a href="#badges" class="ws-nav-link">Pills</a>
+        <a href="#cards" class="ws-nav-link">Card Anatomy</a>
+        <a href="#elevation" class="ws-nav-link">Scales &amp; Elevation</a>
+      </nav>
+
+      <a href="/deals" class="ws-btn ws-btn-secondary">Back to Daily Deals</a>
+    </div>
+  </header>
+
+  <main class="ws-shell">
+    <!-- Single Editorial Anchor Hero -->
+    <section class="ws-hero">
+      <h1 class="ws-heading-36">Wardrobe Scout Design System</h1>
+      <p class="ws-hero-sub">
+        Contemporary menswear editorial meets high-craft utility. Every colour, surface, font step, corner radius, and floating shadow below is driven by CSS tokens in <code>app/static/css/design_tokens.css</code>.
+      </p>
+
+      <div class="ws-spec-strip">
+        <div class="ws-card ws-spec-cell">
+          <div class="ws-spec-label">Mode</div>
+          <div class="ws-spec-value">Light Mode Only (#FAF8F5)</div>
+        </div>
+        <div class="ws-card ws-spec-cell">
+          <div class="ws-spec-label">Action Accent</div>
+          <div class="ws-spec-value">Savile Navy (#1B2A4A)</div>
+        </div>
+        <div class="ws-card ws-spec-cell">
+          <div class="ws-spec-label">Type Pairing</div>
+          <div class="ws-spec-value">Newsreader + Plus Jakarta Sans</div>
+        </div>
+        <div class="ws-card ws-spec-cell">
+          <div class="ws-spec-label">Radii &amp; Shadow</div>
+          <div class="ws-spec-value ws-tabular">6 / 12 / 9999px &amp; 1 Float Rule</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1. Palette & Tokens -->
+    <section id="palette" class="ws-section">
+      <div class="ws-section-head">
+        <h2 class="ws-heading-28">Archival Paper &amp; Savile Navy Palette</h2>
+        <p class="ws-section-desc">
+          Click any swatch to copy its CSS variable or hex code. Resting surfaces stay crisp with 1px hairlines; Savile Navy serves as the sole action accent.
+        </p>
+      </div>
+
+      <div class="ws-swatch-grid">
+        {% set swatches = [
+          ('Archival Canvas', '--ws-bg-canvas', '#FAF8F5', 'Page background'),
+          ('Card Surface', '--ws-bg-surface', '#FFFFFF', 'Cards, modals, inputs'),
+          ('Stone Panel', '--ws-bg-subtle', '#F3EFEA', 'Filter strips & media frames'),
+          ('Hairline Border', '--ws-border', '#E5E0D8', '1px structural divider'),
+          ('Charcoal Ink', '--ws-ink-primary', '#18181B', 'Headings & prices (16.9:1)'),
+          ('Slate-Taupe Ink', '--ws-ink-secondary', '#57534E', 'Secondary copy (7.2:1)'),
+          ('Muted Caption Ink', '--ws-ink-muted', '#78716C', 'Subtle notes (4.7:1)'),
+          ('Savile Navy Accent', '--ws-accent', '#1B2A4A', 'Primary action CTA (13.6:1)'),
+          ('Savile Navy Hover', '--ws-accent-hover', '#111C33', 'Active / hover state'),
+          ('Savile Soft Tint', '--ws-accent-soft', '#EEF1F6', 'Selected chip tint')
+        ] %}
+        {% for name, token, hexval, note in swatches %}
+        <button
+          type="button"
+          class="ws-card ws-card-interactive ws-swatch-btn"
+          data-copy-value="var({{ token }})"
+          data-copy-label="{{ name }} ({{ hexval }})"
+        >
+          <span class="ws-swatch-chip" style="background-color: {{ hexval }};"></span>
+          <span class="ws-swatch-meta">
+            <span class="ws-swatch-name">{{ name }}</span>
+            <span class="ws-swatch-token"><code>{{ token }}</code></span>
+            <span class="ws-swatch-hex ws-tabular">
+              <span>{{ hexval }}</span>
+              <span>{{ note }}</span>
+            </span>
+          </span>
+        </button>
+        {% endfor %}
+      </div>
+    </section>
+
+    <!-- 2. Typography Scale -->
+    <section id="typography" class="ws-section">
+      <div class="ws-section-head">
+        <h2 class="ws-heading-28">7-Step Typography Ramp</h2>
+        <p class="ws-section-desc">
+          Two typefaces only: Newsreader for editorial headings and Plus Jakarta Sans with tabular numerals for controls, badges, scores, and prices.
+        </p>
+      </div>
+
+      <div class="ws-ramp-list">
+        {% set ramp = [
+          ('36px / 42px', '--ws-text-36', 'Newsreader', 'var(--ws-font-display)', '500', 'Autumn Menswear Edit & Fit Intelligence'),
+          ('28px / 34px', '--ws-text-28', 'Newsreader', 'var(--ws-font-display)', '500', 'Curated Daily Deals & 90-Day Price Lows'),
+          ('20px / 28px', '--ws-text-20', 'Newsreader', 'var(--ws-font-display)', '500', 'Fine Merino Quarter-Zip — £68.00'),
+          ('16px / 24px', '--ws-text-16', 'Plus Jakarta Sans', 'var(--ws-font-sans)', '600', 'Reiss Wool-Silk Polo Shirt in Deep Navy'),
+          ('14px / 20px', '--ws-text-14', 'Plus Jakarta Sans', 'var(--ws-font-sans)', '400', 'Matched against your ideal M chest profile and breathable merino wardrobe anchors.'),
+          ('13px / 18px', '--ws-text-13', 'Plus Jakarta Sans', 'var(--ws-font-sans)', '500', 'Applies verified UNiDAYS 15% student code at checkout.'),
+          ('12px / 16px', '--ws-text-12', 'Plus Jakarta Sans', 'var(--ws-font-sans)', '600', 'At 90-Day Low, In Stock: M, L (Observed 07:30)')
+        ] %}
+        {% for dims, token, fontlabel, family, weight, sample in ramp %}
+        <div class="ws-card ws-ramp-row">
+          <div class="ws-ramp-meta ws-tabular">
+            <strong style="color: var(--ws-ink-primary); font-size: var(--ws-text-13);">{{ dims }}</strong>
+            <span><code>{{ token }}</code></span>
+            <span>{{ fontlabel }}</span>
+          </div>
+          <div style="font-family: {{ family }}; font-size: var({{ token }}); font-weight: {{ weight }}; line-height: 1.3;">
+            {{ sample }}
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+
+      <div class="ws-card" style="margin-top: var(--ws-space-24); overflow-x: auto;">
+        <table class="ws-table">
+          <thead>
+            <tr>
+              <th>Garment</th>
+              <th>Bucket</th>
+              <th class="ws-num-col">Goodness (G)</th>
+              <th class="ws-num-col">Deal (D)</th>
+              <th class="ws-num-col">Effective</th>
+              <th class="ws-num-col">RRP</th>
+            </tr>
+          </thead>
+          <tbody class="ws-tabular">
+            <tr>
+              <td>Reiss Fine Merino Zip Polo</td>
+              <td><span class="ws-pill ws-pill-unicorn">Unicorn</span></td>
+              <td class="ws-num-col">88.4</td>
+              <td class="ws-num-col">82.0</td>
+              <td class="ws-num-col"><strong>£68.00</strong></td>
+              <td class="ws-num-col" style="color: var(--ws-ink-muted);">£145.00</td>
+            </tr>
+            <tr>
+              <td>Percival Brushed Wool Overshirt</td>
+              <td><span class="ws-pill ws-pill-grail">Grail</span></td>
+              <td class="ws-num-col">84.2</td>
+              <td class="ws-num-col">61.5</td>
+              <td class="ws-num-col"><strong>£119.00</strong></td>
+              <td class="ws-num-col" style="color: var(--ws-ink-muted);">£189.00</td>
+            </tr>
+            <tr>
+              <td>Uniqlo Supima Cotton Crew</td>
+              <td><span class="ws-pill ws-pill-steal">Steal</span></td>
+              <td class="ws-num-col">66.0</td>
+              <td class="ws-num-col">79.4</td>
+              <td class="ws-num-col"><strong>£12.90</strong></td>
+              <td class="ws-num-col" style="color: var(--ws-ink-muted);">£24.90</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 3. Controls & Inputs -->
+    <section id="controls" class="ws-section">
+      <div class="ws-section-head">
+        <h2 class="ws-heading-28">Buttons &amp; Form Controls (6px Radius)</h2>
+        <p class="ws-section-desc">
+          Interactive controls share a crisp 6px radius and high-contrast Savile Navy focus ring.
+        </p>
+      </div>
+
+      <div class="ws-two-col">
+        <div class="ws-card ws-box">
+          <h3 class="ws-heading-20">Action Hierarchy</h3>
+          <div class="ws-btn-row">
+            <button type="button" class="ws-btn ws-btn-primary" id="specimen-primary-btn">Save to Wishlist</button>
+            <button type="button" class="ws-btn ws-btn-secondary">Mark Owned</button>
+            <button type="button" class="ws-btn ws-btn-subtle">Find Dupes</button>
+            <button type="button" class="ws-btn ws-btn-danger">Pass Item</button>
+            <button type="button" class="ws-btn ws-btn-primary" disabled>Unavailable</button>
+          </div>
+          <p id="specimen-btn-status" style="margin: 0; font-size: var(--ws-text-13); color: var(--ws-ink-secondary);">
+            Click “Save to Wishlist” to test live button state feedback.
+          </p>
+        </div>
+
+        <div class="ws-card ws-box">
+          <h3 class="ws-heading-20">Inputs &amp; Selection</h3>
+          <div class="ws-field">
+            <label class="ws-label" for="specimen-search">Search wardrobe or deal feed</label>
+            <input id="specimen-search" type="text" class="ws-input" placeholder="e.g. merino, overshirt, 32x30" />
+          </div>
+          <div class="ws-field">
+            <label class="ws-label" for="specimen-sort">Sort ranking</label>
+            <select id="specimen-sort" class="ws-select">
+              <option>Value for Money (VfM)</option>
+              <option>Highest Goodness (G)</option>
+              <option>Highest Deal Value (D)</option>
+            </select>
+          </div>
+          <label style="display: inline-flex; align-items: center; gap: var(--ws-space-8); font-size: var(--ws-text-13); color: var(--ws-ink-secondary); cursor: pointer;">
+            <input type="checkbox" class="ws-checkbox" checked />
+            <span>Only show items matching deduced fit tolerances</span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Bucket Pills & Soft Context Badges -->
+    <section id="badges" class="ws-section">
+      <div class="ws-section-head">
+        <h2 class="ws-heading-28">Bucket Pills &amp; Soft Context Badges (9999px Radius)</h2>
+        <p class="ws-section-desc">
+          Semantic colour tones are muted and restricted exclusively to small 9999px pills for bucket tiers and soft context flags.
+        </p>
+      </div>
+
+      <div class="ws-card ws-box">
+        <div class="ws-btn-row" role="group" aria-label="Interactive bucket filter specimen">
+          <button type="button" class="ws-pill ws-pill-unicorn" data-bucket-filter="Unicorn">Unicorn (High G + High D)</button>
+          <button type="button" class="ws-pill ws-pill-grail" data-bucket-filter="Grail">Grail (High G)</button>
+          <button type="button" class="ws-pill ws-pill-steal" data-bucket-filter="Steal">Steal (High D)</button>
+          <span class="ws-pill ws-pill-neutral">Standard</span>
+          <span class="ws-pill ws-pill-unicorn">At 90-Day Low</span>
+          <span class="ws-pill ws-pill-grail">Breathable Merino</span>
+          <span class="ws-pill ws-pill-steal">Warm / Loungewear Only</span>
+          <span class="ws-pill ws-pill-danger">Out of Stock</span>
+        </div>
+        <p id="specimen-bucket-readout" style="margin: 0; font-size: var(--ws-text-13); color: var(--ws-ink-secondary);">
+          Select any bucket pill above to preview filter state feedback.
+        </p>
+      </div>
+    </section>
+
+    <!-- 5. Garment Card Anatomy -->
+    <section id="cards" class="ws-section">
+      <div class="ws-section-head">
+        <h2 class="ws-heading-28">Garment Card Anatomy (12px Radius, Flat 1px Border)</h2>
+        <p class="ws-section-desc">
+          Resting cards stay strictly flat on pure white with 1px borders, tabular scores, transparent match reasoning, and Savile Navy primary actions.
+        </p>
+      </div>
+
+      <div class="ws-card-grid">
+        {% set specimen_cards = [
+          {
+            'id': '1',
+            'bucket': 'Unicorn',
+            'pill_class': 'ws-pill-unicorn',
+            'brand': 'Reiss',
+            'category': 'knitwear top',
+            'title': 'Fine Merino Zip-Neck Polo — Deep Navy',
+            'g': '88',
+            'd': '82',
+            'vfm': '85.4',
+            'price': '£68.00',
+            'rrp': '£145.00',
+            'badge': 'At 90-Day Low',
+            'badge_class': 'ws-pill-unicorn',
+            'match': 'Closely matches your navy merino polo anchor and fits M chest ease.'
+          },
+          {
+            'id': '2',
+            'bucket': 'Grail',
+            'pill_class': 'ws-pill-grail',
+            'brand': 'Percival',
+            'category': 'outerwear',
+            'title': 'Workwear Wool-Twill Overshirt — Olive',
+            'g': '84',
+            'd': '61',
+            'vfm': '75.8',
+            'price': '£119.00',
+            'rrp': '£189.00',
+            'badge': 'Preferred Brand (+12)',
+            'badge_class': 'ws-pill-grail',
+            'match': 'Aligns with your overshirt layering preference and natural twill fabric note.'
+          },
+          {
+            'id': '3',
+            'bucket': 'Steal',
+            'pill_class': 'ws-pill-steal',
+            'brand': 'Uniqlo',
+            'category': 'tshirt',
+            'title': 'Supima Cotton Crew Tee — Chalk White',
+            'g': '66',
+            'd': '79',
+            'vfm': '71.2',
+            'price': '£12.90',
+            'rrp': '£24.90',
+            'badge': 'Student Promo Eligible',
+            'badge_class': 'ws-pill-steal',
+            'match': '100% breathable cotton staple at lowest observed 90-day price.'
+          }
+        ] %}
+        {% for item in specimen_cards %}
+        <article class="ws-card ws-card-interactive ws-garment-card">
+          <div class="ws-garment-media">
+            <div class="ws-media-top-left">
+              <span class="ws-pill {{ item.pill_class }}">{{ item.bucket }}</span>
+              <span class="ws-score-chip ws-tabular">VfM {{ item.vfm }}</span>
+            </div>
+            <div class="ws-media-top-right ws-tabular">
+              <span class="ws-score-chip">G {{ item.g }}</span>
+              <span class="ws-score-chip">D {{ item.d }}</span>
+            </div>
+
+            <svg width="96" height="96" viewBox="0 0 96 96" fill="none" aria-hidden="true">
+              <path
+                d="M32 18L40 24H56L64 18L80 28L72 44L64 40V78H32V40L24 44L16 28L32 18Z"
+                fill="#FFFFFF"
+                stroke="#1B2A4A"
+                stroke-width="1.75"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </div>
+
+          <div class="ws-garment-body">
+            <div>
+              <div class="ws-garment-meta">
+                <strong style="color: var(--ws-ink-primary);">{{ item.brand }}</strong>
+                <span>{{ item.category }}</span>
+              </div>
+              <h3 class="ws-garment-title">{{ item.title }}</h3>
+            </div>
+
+            <div class="ws-match-note">{{ item.match }}</div>
+
+            <div>
+              <div class="ws-price-row ws-tabular">
+                <span class="ws-price-now">{{ item.price }}</span>
+                <span class="ws-price-rrp">{{ item.rrp }}</span>
+                <span class="ws-pill {{ item.badge_class }}">{{ item.badge }}</span>
+              </div>
+            </div>
+
+            <div class="ws-card-actions">
+              <button
+                type="button"
+                class="ws-btn ws-btn-primary"
+                data-card-action="Saved"
+                data-card-title="{{ item.title }}"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                class="ws-btn ws-btn-secondary"
+                data-card-action="Marked Owned"
+                data-card-title="{{ item.title }}"
+              >
+                Owned
+              </button>
+              <button
+                type="button"
+                class="ws-btn ws-btn-subtle"
+                data-card-action="Passed"
+                data-card-title="{{ item.title }}"
+              >
+                Pass
+              </button>
+            </div>
+          </div>
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+
+    <!-- 6. Scales & Floating Elevation -->
+    <section id="elevation" class="ws-section">
+      <div class="ws-section-head">
+        <h2 class="ws-heading-28">Spacing Scale, Radii &amp; Floating Elevation</h2>
+        <p class="ws-section-desc">
+          Spacing is constrained to 7 steps (4–64px), radii to 3 values (6px, 12px, 9999px), and elevation shadow strictly to floating popovers and modals.
+        </p>
+      </div>
+
+      <div class="ws-two-col">
+        <div class="ws-card ws-box">
+          <h3 class="ws-heading-20">7-Step Spacing Scale</h3>
+          {% for px in [4, 8, 16, 24, 32, 48, 64] %}
+          <div class="ws-space-row ws-tabular">
+            <span style="width: 56px; font-size: var(--ws-text-12); color: var(--ws-ink-secondary);">{{ px }}px</span>
+            <span class="ws-space-bar" style="width: {{ px * 3 }}px;"></span>
+            <span style="font-size: var(--ws-text-12); color: var(--ws-ink-muted);"><code>--ws-space-{{ px }}</code></span>
+          </div>
+          {% endfor %}
+
+          <div style="margin-top: var(--ws-space-16); display: flex; flex-wrap: wrap; gap: var(--ws-space-16);">
+            <div class="ws-panel" style="padding: var(--ws-space-16); border-radius: var(--ws-radius-control); font-size: var(--ws-text-12);">6px Controls</div>
+            <div class="ws-panel" style="padding: var(--ws-space-16); border-radius: var(--ws-radius-card); font-size: var(--ws-text-12);">12px Cards</div>
+            <div class="ws-panel" style="padding: var(--ws-space-8) var(--ws-space-16); border-radius: var(--ws-radius-pill); font-size: var(--ws-text-12);">9999px Pills</div>
+          </div>
+        </div>
+
+        <div class="ws-card ws-box">
+          <h3 class="ws-heading-20">Single Shadow Rule: Popovers &amp; Modals</h3>
+          <p style="margin: 0; font-size: var(--ws-text-14); color: var(--ws-ink-secondary);">
+            Floating surfaces lift cleanly using <code>var(--ws-shadow-float)</code> (<code>0 12px 32px -8px rgba(24, 24, 27, 0.12)</code>) while resting cards remain flat.
+          </p>
+
+          <div class="ws-btn-row">
+            <div class="ws-popover-anchor">
+              <button type="button" class="ws-btn ws-btn-secondary" id="toggle-popover-btn" aria-expanded="false">
+                Toggle Floating Popover
+              </button>
+              <div id="specimen-popover" class="ws-float ws-popover-panel ws-hidden" role="dialog" aria-label="Score breakdown popover">
+                <div style="font-size: var(--ws-text-13); font-weight: 600; color: var(--ws-ink-primary); margin-bottom: var(--ws-space-8);">
+                  Goodness Breakdown (88.4)
+                </div>
+                <div class="ws-tabular" style="display: flex; flex-direction: column; gap: var(--ws-space-4); font-size: var(--ws-text-12); color: var(--ws-ink-secondary);">
+                  <div style="display: flex; justify-content: space-between;"><span>Visual Anchor Similarity</span><strong>84.0</strong></div>
+                  <div style="display: flex; justify-content: space-between;"><span>Fabric Breathability</span><strong>92.0</strong></div>
+                  <div style="display: flex; justify-content: space-between;"><span>Fit Tolerance Match</span><strong>90.0</strong></div>
+                </div>
+              </div>
+            </div>
+
+            <button type="button" class="ws-btn ws-btn-primary" id="open-modal-btn">
+              Open Specimen Modal
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Interactive Modal Specimen -->
+  <div id="specimen-modal" class="ws-modal-backdrop ws-hidden" role="dialog" aria-modal="true" aria-labelledby="specimen-modal-title">
+    <div class="ws-float ws-modal-dialog">
+      <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: var(--ws-space-16);">
+        <div>
+          <h2 id="specimen-modal-title" class="ws-heading-20">Floating Modal Elevation</h2>
+          <p style="margin: var(--ws-space-8) 0 0; font-size: var(--ws-text-14); color: var(--ws-ink-secondary);">
+            Uses 12px corner radius, 1px hairline border, and the single allowed floating shadow token. Press Escape or click Close to dismiss.
+          </p>
+        </div>
+        <button type="button" class="ws-btn ws-btn-secondary" id="close-modal-x" aria-label="Close modal">Close</button>
+      </div>
+      <div style="margin-top: var(--ws-space-24); display: flex; justify-content: flex-end; gap: var(--ws-space-8);">
+        <button type="button" class="ws-btn ws-btn-secondary" id="close-modal-btn">Dismiss</button>
+        <button type="button" class="ws-btn ws-btn-primary" id="confirm-modal-btn">Approve Spec</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="specimen-toast" class="ws-float ws-toast ws-hidden" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      var toast = document.getElementById("specimen-toast");
+      var toastTimer = null;
+
+      function showToast(msg) {
+        toast.textContent = msg;
+        toast.classList.remove("ws-hidden");
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          toast.classList.add("ws-hidden");
+        }, 2200);
+      }
+
+      document.querySelectorAll("[data-copy-value]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var val = btn.getAttribute("data-copy-value");
+          var label = btn.getAttribute("data-copy-label");
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(val).catch(function () {});
+          }
+          showToast("Copied " + val + " — " + label);
+        });
+      });
+
+      var primaryClicks = 0;
+      var primaryBtn = document.getElementById("specimen-primary-btn");
+      var btnStatus = document.getElementById("specimen-btn-status");
+      primaryBtn.addEventListener("click", function () {
+        primaryClicks += 1;
+        btnStatus.textContent = "Primary Savile Navy button clicked (" + primaryClicks + ").";
+        showToast("Saved specimen item to preview state");
+      });
+
+      var bucketReadout = document.getElementById("specimen-bucket-readout");
+      document.querySelectorAll("[data-bucket-filter]").forEach(function (pill) {
+        pill.addEventListener("click", function () {
+          var bucket = pill.getAttribute("data-bucket-filter");
+          bucketReadout.textContent = "Active specimen filter: " + bucket + " tier.";
+          showToast("Filtered preview: " + bucket);
+        });
+      });
+
+      document.querySelectorAll("[data-card-action]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var act = btn.getAttribute("data-card-action");
+          var title = btn.getAttribute("data-card-title");
+          showToast(act + ": " + title);
+        });
+      });
+
+      var popBtn = document.getElementById("toggle-popover-btn");
+      var popPanel = document.getElementById("specimen-popover");
+      popBtn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        var hidden = popPanel.classList.toggle("ws-hidden");
+        popBtn.setAttribute("aria-expanded", String(!hidden));
+      });
+
+      var modal = document.getElementById("specimen-modal");
+      var openModalBtn = document.getElementById("open-modal-btn");
+      var closeBtns = [
+        document.getElementById("close-modal-x"),
+        document.getElementById("close-modal-btn"),
+        document.getElementById("confirm-modal-btn")
+      ];
+
+      function closeModal() {
+        modal.classList.add("ws-hidden");
+      }
+
+      openModalBtn.addEventListener("click", function () {
+        modal.classList.remove("ws-hidden");
+      });
+
+      closeBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          if (btn.id === "confirm-modal-btn") {
+            showToast("Design system specimen verified");
+          }
+          closeModal();
+        });
+      });
+
+      modal.addEventListener("click", function (e) {
+        if (e.target === modal) closeModal();
+      });
+
+      document.addEventListener("click", function (e) {
+        if (!popPanel.classList.contains("ws-hidden") && !popPanel.contains(e.target) && e.target !== popBtn) {
+          popPanel.classList.add("ws-hidden");
+          popBtn.setAttribute("aria-expanded", "false");
+        }
+      });
+
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape") {
+          closeModal();
+          popPanel.classList.add("ws-hidden");
+          popBtn.setAttribute("aria-expanded", "false");
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

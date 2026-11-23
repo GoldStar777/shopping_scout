@@ -5358,6 +5358,103 @@ def _():
     return "resolve_brand_and_subrange, POST /api/brands/add, DELETE /api/brands/affinity, DELETE /api/learned-rules/{id} & GET /sources Studio OK"
 
 
+# ------------------------------------------------------------------ Check 19
+@check("Design System specification, workspace skill, CSS tokens & GET /design-system specimen")
+def _():
+    ds_md = ROOT / "DESIGN_SYSTEM.md"
+    assert ds_md.is_file(), "Missing DESIGN_SYSTEM.md"
+    ds_text = ds_md.read_text(encoding="utf-8")
+    for required in (
+        "#FAF8F5",
+        "#FFFFFF",
+        "#F3EFEA",
+        "#E5E0D8",
+        "#18181B",
+        "#57534E",
+        "#1B2A4A",
+        "#111C33",
+        "Newsreader",
+        "Plus Jakarta Sans",
+        "0 12px 32px -8px rgba(24, 24, 27, 0.12)",
+        "hx-*",
+    ):
+        assert required in ds_text, f"DESIGN_SYSTEM.md missing {required}"
+
+    skill_md = ROOT / ".agents" / "skills" / "wardrobe-design-system" / "SKILL.md"
+    assert skill_md.is_file(), "Missing .agents/skills/wardrobe-design-system/SKILL.md"
+    skill_text = skill_md.read_text(encoding="utf-8")
+    assert skill_text.startswith("---\n"), "SKILL.md missing YAML frontmatter"
+    assert "name: wardrobe-design-system" in skill_text
+    assert "description:" in skill_text
+
+    rules_text = (ROOT / "AGENT_RULES.md").read_text(encoding="utf-8")
+    assert "DESIGN_SYSTEM.md" in rules_text
+    assert ".agents/skills/wardrobe-design-system/SKILL.md" in rules_text
+
+    tokens_css = ROOT / "app" / "static" / "css" / "design_tokens.css"
+    assert tokens_css.is_file(), "Missing app/static/css/design_tokens.css"
+    css_text = tokens_css.read_text(encoding="utf-8")
+    for required_tok in (
+        "--ws-bg-canvas: #FAF8F5",
+        "--ws-bg-surface: #FFFFFF",
+        "--ws-bg-subtle: #F3EFEA",
+        "--ws-border: #E5E0D8",
+        "--ws-ink-primary: #18181B",
+        "--ws-ink-secondary: #57534E",
+        "--ws-accent: #1B2A4A",
+        "--ws-accent-hover: #111C33",
+        "--ws-font-display:",
+        "Newsreader",
+        "--ws-font-sans:",
+        "Plus Jakarta Sans",
+        "--ws-radius-control: 6px",
+        "--ws-radius-card: 12px",
+        "--ws-radius-pill: 9999px",
+        "--ws-shadow-float: 0 12px 32px -8px rgba(24, 24, 27, 0.12)",
+        "--ws-space-4: 4px",
+        "--ws-space-64: 64px",
+        "--ws-text-12: 12px",
+        "--ws-text-36: 36px",
+    ):
+        assert required_tok in css_text, f"design_tokens.css missing {required_tok}"
+    assert "prefers-color-scheme: dark" not in css_text.lower()
+    assert re.search(r"\b(Inter|Roboto|Arial|Space Grotesk)\b", css_text, re.I) is None, (
+        "Banned font reference found in design_tokens.css"
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        paths = _copy_workspace_to_temp(Path(td))
+        with _ScopedAppWorkspace(paths):
+            with TestClient(app) as client:
+                css_resp = client.get("/static/css/design_tokens.css")
+                assert css_resp.status_code == 200
+                assert "--ws-accent" in css_resp.text and "#1B2A4A" in css_resp.text
+
+                ds_resp = client.get("/design-system")
+                assert ds_resp.status_code == 200
+                html_text = ds_resp.text
+                assert "/static/css/design_tokens.css" in html_text
+                for expected in (
+                    "Newsreader",
+                    "Plus Jakarta Sans",
+                    "#1B2A4A",
+                    "Unicorn",
+                    "Grail",
+                    "Steal",
+                    "Open Specimen Modal",
+                    "Toggle Floating Popover",
+                ):
+                    assert expected in html_text, f"/design-system missing {expected}"
+                assert re.search(
+                    r"font-family\s*:[^;\"'\n]*(?:Inter|Roboto|Arial|Space Grotesk)",
+                    html_text,
+                    re.I,
+                ) is None, "Banned font declaration found in /design-system HTML"
+                assert "prefers-color-scheme: dark" not in html_text.lower()
+
+    return "DESIGN_SYSTEM.md, SKILL.md, AGENT_RULES.md, design_tokens.css & GET /design-system OK"
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.ERROR, format="%(levelname)s %(name)s: %(message)s")
 

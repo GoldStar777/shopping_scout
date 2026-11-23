@@ -24,6 +24,7 @@ from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
@@ -154,6 +155,7 @@ log = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_WISHLIST_DIR = PROJECT_ROOT / "data" / "wishlist_images"
 INSPECT_ENDPOINT_TIMEOUT_SECONDS = 45.0
 
@@ -303,6 +305,8 @@ app = FastAPI(
     version="0.4.0",
     lifespan=lifespan,
 )
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.state.db_path = DEFAULT_DB_PATH
 app.state.config_dir = CONFIG_DIR
 app.state.anchor_dir = DEFAULT_ANCHOR_DIR
@@ -1237,6 +1241,15 @@ def deals_page(
             context=ctx,
         )
     return templates.TemplateResponse(request=request, name="deals.html", context=ctx)
+
+
+@app.get("/design-system", response_class=HTMLResponse)
+def design_system_specimen(request: Request):
+    return templates.TemplateResponse(
+        request=request,
+        name="design_system.html",
+        context={"request": request},
+    )
 
 
 @app.post("/api/sync", response_class=HTMLResponse)

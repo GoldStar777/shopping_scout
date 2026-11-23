@@ -85,8 +85,10 @@ style_preferences:
 brand_affinities:
 - brand: M&S
   sub_range: Autograph
-  sentiment: love
-  notes: Quiet luxury fabrics and tailored cuts
+  sentiment: like
+  boost: 6.0
+  notes: Elevated quiet-luxury UK tailoring, merino knitwear, and structured smart-casual
+    staples from M&S Autograph.
 - brand: M&S
   sub_range: GoodMove
   sentiment: like
@@ -95,3 +97,18 @@ brand_affinities:
   sub_range: Self
   sentiment: like
   notes: Elevated minimalist everyday essentials
+- brand: Alvaro Moreno
+  sentiment: love
+  boost: 12.0
+  notes: Alvaro Moreno offers contemporary smart-casual menswear focusing on sharp
+    tailoring, accessible pricing, and versatile everyday fits.
+- brand: Castore
+  sentiment: love
+  boost: 12.0
+  notes: Castore offers premium technical sportswear engineered with high-performance
+    fabrics and an athletic, tailored fit.
+- brand: McLaren
+  sentiment: like
+  boost: 6.0
+  notes: McLaren offers high-performance motorsport-inspired apparel and technical
+    streetwear featuring advanced moisture-wicking fabrics and sleek athletic tailoring.
