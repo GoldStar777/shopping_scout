@@ -1,47 +1,47 @@
 <div
   id="fit-tolerances-panel"
   {% if hx_swap_oob is defined and hx_swap_oob %}hx-swap-oob="outerHTML"{% endif %}
-  class="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4"
+  class="lg:col-span-2 ws-card p-6 space-y-4"
 >
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div>
-      <h1 class="text-lg font-semibold text-slate-900">Deduced Fit Tolerances (<code>fit_engine.py</code>)</h1>
-      <p class="text-xs text-slate-500">
-        Automatically inferred from your owned wardrobe sizes &amp; <code>config/profile.yaml</code> without needing a tape measure.
+      <h1 class="ws-heading-28">Deduced Fit Tolerances (<code class="ws-inline-code">fit_engine.py</code>)</h1>
+      <p class="ws-text-13 ws-ink-secondary mt-1">
+        Automatically inferred from your owned wardrobe sizes &amp; <code class="ws-inline-code">config/profile.yaml</code> without needing a tape measure.
       </p>
     </div>
-    <span class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-medium tabular-nums">
+    <span class="ws-pill ws-pill-neutral ws-tabular">
       {{ fit_profile.targets|length }} categories · {{ fit_profile.conflicts|length }} conflicts
     </span>
   </div>
 
   <!-- Category Targets Grid -->
-  <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+  <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
     {% for cat, tgt in fit_profile.targets.items()|sort %}
-    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+    <div class="ws-panel p-4 space-y-2">
       <div class="flex items-center justify-between gap-2">
-        <span class="text-xs font-semibold text-slate-900 uppercase tracking-wide">{{ cat.replace('_', ' ') }}</span>
-        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium tabular-nums {% if tgt.extrapolated_from %}bg-amber-50 text-amber-700 border border-amber-200{% else %}bg-emerald-50 text-emerald-700 border border-emerald-200{% endif %}">
+        <span class="ws-text-13 font-semibold ws-ink-primary">{{ cat.replace('_', ' ').title() }}</span>
+        <span class="ws-pill ws-tabular {% if tgt.extrapolated_from %}ws-pill-steal{% else %}ws-pill-unicorn{% endif %}">
           {{ "%.0f"|format(tgt.confidence * 100) }}% conf{% if tgt.extrapolated_from %} · from {{ tgt.extrapolated_from }}{% endif %}
         </span>
       </div>
-      <div class="text-[11px] text-slate-600">
-        <span class="font-medium text-slate-700">Sizes:</span>
+      <div class="ws-text-12 ws-ink-secondary">
+        <span class="font-medium ws-ink-primary">Sizes:</span>
         {{ tgt.recommended_sizes|join(', ') if tgt.recommended_sizes else '—' }}
       </div>
-      <div class="flex flex-wrap gap-1.5">
+      <div class="flex flex-wrap gap-1">
         {% for m_name, rng in tgt.measurements.items() %}
-        <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] text-slate-700 tabular-nums">
+        <span class="ws-pill ws-bg-surface ws-ink-primary ws-tabular">
           {{ m_name.replace('_', ' ') }}:
           <strong>{{ "%g"|format(rng.min) }}–{{ "%g"|format(rng.max) }} {{ rng.unit }}</strong>
           {% if rng.hard_min is not none %}
-          <span class="text-amber-700 font-medium">(min {{ "%g"|format(rng.hard_min) }})</span>
+          <span class="ws-ink-steal font-medium">(min {{ "%g"|format(rng.hard_min) }})</span>
           {% endif %}
         </span>
         {% endfor %}
       </div>
       {% if tgt.brand_guides %}
-      <div class="text-[10px] text-indigo-700 leading-snug pt-0.5" data-fit-brand-guides>
+      <div class="ws-text-12 ws-ink-accent pt-1" data-fit-brand-guides>
         <span class="font-semibold">Brand guide:</span> {{ tgt.brand_guides|join(' · ') }}
       </div>
       {% endif %}
@@ -51,12 +51,12 @@
 
   <!-- Fit Flags -->
   {% if fit_profile.flags %}
-  <div class="pt-2 border-t border-slate-100 space-y-1.5">
-    <div class="text-xs font-semibold text-slate-700">Fit Notes &amp; Flags</div>
-    <div class="space-y-1">
+  <div class="pt-4 border-t ws-divider space-y-2">
+    <div class="ws-text-13 font-semibold ws-ink-primary">Fit Notes &amp; Flags</div>
+    <div class="space-y-2">
       {% for flag in fit_profile.flags %}
-      <div class="px-3 py-1.5 rounded-lg text-xs border {% if flag.severity == 'conflict' %}bg-rose-50 border-rose-200 text-rose-800{% elif flag.severity == 'warning' %}bg-amber-50 border-amber-200 text-amber-800{% else %}bg-slate-50 border-slate-200 text-slate-600{% endif %}">
-        <span class="font-semibold uppercase text-[10px] mr-1">{{ flag.severity }}</span>
+      <div class="ws-alert ws-text-12 {% if flag.severity == 'conflict' %}ws-alert-danger{% elif flag.severity == 'warning' %}ws-alert-warning{% else %}ws-alert-info{% endif %}">
+        <span class="font-semibold mr-1">{{ flag.severity|title }}</span>
         <span class="font-medium">{{ flag.category }}:</span> {{ flag.message }}
       </div>
       {% endfor %}

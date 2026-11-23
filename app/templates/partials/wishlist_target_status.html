@@ -1,5 +1,5 @@
 {% if target_price is not none %}
-<div class="px-2.5 py-1.5 rounded-lg text-[11px] border tabular-nums {% if target_hit %}bg-emerald-50 border-emerald-200 text-emerald-800 font-semibold{% else %}bg-indigo-50 border-indigo-200 text-indigo-800{% endif %}">
+<div class="ws-alert ws-text-12 ws-tabular p-2 {% if target_hit %}ws-alert-success font-semibold{% else %}ws-alert-info{% endif %}">
   {% if target_hit %}
   Alert Triggered: Effective £{{ "%.2f"|format(pb.effective_price) }} ≤ Target £{{ "%.2f"|format(target_price) }}
   {% else %}
@@ -7,5 +7,5 @@
   {% endif %}
 </div>
 {% else %}
-<div class="text-[11px] text-slate-400">No target price alert set yet.</div>
+<div class="ws-text-12 ws-ink-muted">No target price alert set yet.</div>
 {% endif %}

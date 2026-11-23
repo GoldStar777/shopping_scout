@@ -5455,6 +5455,53 @@ def _():
     return "DESIGN_SYSTEM.md, SKILL.md, AGENT_RULES.md, design_tokens.css & GET /design-system OK"
 
 
+# ------------------------------------------------------------------ Check 20
+@check("Design System rollout across all app routes (tokens, zero banned fonts/gradients/dark-mode, HTMX hooks intact)")
+def _():
+    banned_fonts_re = re.compile(r"\b(Inter|Roboto|Arial|Space Grotesk)\b", re.I)
+    legacy_gradient_re = re.compile(
+        r"(bg-gradient-|linear-gradient|radial-gradient|<linearGradient|background-clip\s*:\s*text)",
+        re.I,
+    )
+    dark_utility_re = re.compile(r'(?:^|[\s"\'])dark:')
+
+    with tempfile.TemporaryDirectory() as td:
+        paths = _copy_workspace_to_temp(Path(td))
+        with _ScopedAppWorkspace(paths):
+            with TestClient(app) as client:
+                for route in ("/deals", "/wardrobe", "/wishlist", "/sources", "/profile", "/scout"):
+                    resp = client.get(route)
+                    assert resp.status_code == 200, f"{route} returned {resp.status_code}"
+                    html_text = resp.text
+
+                    assert "/static/css/design_tokens.css" in html_text, f"{route} missing design_tokens.css"
+                    assert "Newsreader" in html_text, f"{route} missing Newsreader font"
+                    assert "Plus+Jakarta+Sans" in html_text or "Plus Jakarta Sans" in html_text, (
+                        f"{route} missing Plus Jakarta Sans font"
+                    )
+                    assert "ws-light-only" in html_text, f"{route} missing ws-light-only"
+                    assert "ws-page" in html_text, f"{route} missing ws-page"
+
+                    m_font = banned_fonts_re.search(html_text)
+                    assert m_font is None, f"{route} contains banned font name: {m_font.group(0)!r}"
+
+                    m_grad = legacy_gradient_re.search(html_text)
+                    assert m_grad is None, f"{route} contains legacy gradient: {m_grad.group(0)!r}"
+
+                    assert "prefers-color-scheme: dark" not in html_text.lower(), (
+                        f"{route} contains prefers-color-scheme: dark"
+                    )
+                    m_dark = dark_utility_re.search(html_text)
+                    assert m_dark is None, f"{route} contains dark: utility class: {m_dark.group(0)!r}"
+
+                    assert 'id="nav-vfm-weights"' in html_text, f"{route} missing #nav-vfm-weights"
+                    assert 'hx-post="/api/sync"' in html_text, f"{route} missing Sync & Rescore hx-post"
+                    if route == "/wishlist":
+                        assert 'id="wishlist-count-badge"' in html_text, "/wishlist missing #wishlist-count-badge"
+
+    return "/deals, /wardrobe, /wishlist, /sources, /profile & /scout Design System rollout OK"
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.ERROR, format="%(levelname)s %(name)s: %(message)s")
 

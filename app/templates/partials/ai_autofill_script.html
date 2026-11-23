@@ -13,16 +13,15 @@
       return;
     }
     const pct = Math.max(0, Math.min(100, Math.round(Number(rawConf))));
-    const base =
-      "inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-medium border tabular-nums ";
+    const base = "ws-pill ws-tabular ";
     if (pct >= 80) {
-      badgeEl.className = base + "bg-emerald-50 text-emerald-700 border-emerald-200";
+      badgeEl.className = base + "ws-pill-unicorn";
       badgeEl.textContent = pct + "%";
     } else if (pct >= 55) {
-      badgeEl.className = base + "bg-amber-50 text-amber-800 border-amber-200";
+      badgeEl.className = base + "ws-pill-steal";
       badgeEl.textContent = pct + "% — please verify";
     } else {
-      badgeEl.className = base + "bg-rose-50 text-rose-700 border-rose-200";
+      badgeEl.className = base + "ws-pill-danger";
       badgeEl.textContent = pct === 0 && zeroHint ? zeroHint : pct + "% — please verify";
     }
   }
@@ -109,8 +108,8 @@
       form._sizeGuideSeq = (form._sizeGuideSeq || 0) + 1;
     }
     previewEl.textContent = displayText;
-    previewEl.classList.remove("text-slate-500");
-    previewEl.classList.add("text-indigo-700", "font-medium");
+    previewEl.classList.remove("ws-ink-muted");
+    previewEl.classList.add("ws-ink-accent", "font-medium");
   }
 
   function updateSizePreview(form, opts) {
@@ -133,15 +132,15 @@
 
     if (!sizeVal) {
       previewEl.textContent = "";
-      previewEl.classList.remove("text-indigo-700", "font-medium");
-      previewEl.classList.add("text-slate-500");
+      previewEl.classList.remove("ws-ink-accent", "font-medium");
+      previewEl.classList.add("ws-ink-muted");
       return;
     }
 
     const interpreted = interpretSizeLabel(sizeVal, catVal);
     previewEl.textContent = interpreted ? "Interpreted as: " + interpreted : "";
-    previewEl.classList.remove("text-indigo-700", "font-medium");
-    previewEl.classList.add("text-slate-500");
+    previewEl.classList.remove("ws-ink-accent", "font-medium");
+    previewEl.classList.add("ws-ink-muted");
 
     if (opts && opts.skipRemote) return;
 
@@ -165,8 +164,8 @@
         if (form._sizeGuideSeq !== reqSeq) return;
         if (payload && payload.resolved && payload.display) {
           previewEl.textContent = payload.display;
-          previewEl.classList.remove("text-slate-500");
-          previewEl.classList.add("text-indigo-700", "font-medium");
+          previewEl.classList.remove("ws-ink-muted");
+          previewEl.classList.add("ws-ink-accent", "font-medium");
         }
       } catch (_err) {
         // Keep plain-English interpretation on network errors
@@ -206,12 +205,11 @@
     if (!form) return;
     const box = form.querySelector("[data-form-validation-box]");
     if (box) {
-      box.className = "hidden rounded-xl border px-3 py-2 text-[11px] leading-snug";
+      box.className = "hidden ws-alert";
       box.textContent = "";
     }
-    form.querySelectorAll(".border-rose-400").forEach(function (el) {
-      el.classList.remove("border-rose-400");
-      el.classList.add("border-slate-200");
+    form.querySelectorAll(".ws-input-error").forEach(function (el) {
+      el.classList.remove("ws-input-error");
     });
   }
 
@@ -220,8 +218,8 @@
     if (!box) return;
     const isWarn = tone === "warning";
     box.className = isWarn
-      ? "rounded-xl border px-3 py-2 text-[11px] leading-snug bg-amber-50 border-amber-200 text-amber-900"
-      : "rounded-xl border px-3 py-2 text-[11px] leading-snug bg-rose-50 border-rose-200 text-rose-900";
+      ? "ws-alert ws-alert-warning"
+      : "ws-alert ws-alert-danger";
     box.textContent = msg;
     updateClearAllVisibility(form);
   }
@@ -318,20 +316,16 @@
 
     banner.classList.remove(
       "hidden",
-      "bg-rose-50",
-      "border-rose-200",
-      "bg-indigo-50/70",
-      "border-indigo-200",
-      "bg-sky-50/70",
-      "border-sky-200",
-      "bg-slate-50",
-      "border-slate-200"
+      "ws-alert",
+      "ws-alert-danger",
+      "ws-alert-info",
+      "ws-panel"
     );
 
     if (options.error) {
-      banner.classList.add("bg-rose-50", "border-rose-200");
+      banner.className = "ws-alert ws-alert-danger space-y-2";
       if (sourceBadge) {
-        sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-800 border border-rose-200";
+        sourceBadge.className = "ws-pill ws-pill-danger";
         sourceBadge.textContent = "Inspector Notice";
         sourceBadge.removeAttribute("title");
       }
@@ -353,27 +347,25 @@
       ? " · Photo Match " + Math.max(0, Math.min(100, Math.round(Number(options.visualMatchScore) * 100))) + "%"
       : "";
 
-    if (isGemini) {
-      banner.classList.add("bg-indigo-50/70", "border-indigo-200");
-    } else if (isLocalVlm) {
-      banner.classList.add("bg-sky-50/70", "border-sky-200");
+    if (isGemini || isLocalVlm) {
+      banner.className = "ws-alert ws-alert-info space-y-2";
     } else {
-      banner.classList.add("bg-slate-50", "border-slate-200");
+      banner.className = "ws-panel p-4 ws-text-13 space-y-2";
     }
 
     if (sourceBadge) {
       if (isGemini) {
-        sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white";
+        sourceBadge.className = "ws-pill ws-pill-accent";
         sourceBadge.textContent = (options.grounded
           ? "☁️ Gemini Flash (Free Tier) · Web Verified"
           : "☁️ Gemini Flash (Free Tier)") + visualMatchSuffix;
         sourceBadge.title = options.modelUsed || "";
       } else if (isLocalVlm) {
-        sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-700 text-white";
+        sourceBadge.className = "ws-pill ws-pill-grail";
         sourceBadge.textContent = (options.engineBadge || "🖥️ Local M3 VLM (Qwen2.5-VL-3B)") + visualMatchSuffix;
         sourceBadge.title = options.modelUsed || "";
       } else {
-        sourceBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-200";
+        sourceBadge.className = "ws-pill ws-pill-steal";
         sourceBadge.textContent = (options.engineBadge || "🧭 Local FashionSigLIP") + visualMatchSuffix;
         sourceBadge.removeAttribute("title");
       }
@@ -480,8 +472,7 @@
         });
         if (hasOption) {
           categorySelect.value = data.category;
-          categorySelect.classList.remove("border-rose-400");
-          categorySelect.classList.add("border-slate-200");
+          categorySelect.classList.remove("ws-input-error");
         }
       }
     }
@@ -718,7 +709,7 @@
     if (!brandVal && !titleVal) {
       if (statusEl) {
         statusEl.textContent = "Enter a Brand or Title first.";
-        statusEl.className = "text-[10px] text-rose-700";
+        statusEl.className = "ws-text-12 ws-ink-danger";
       }
       return;
     }
@@ -731,7 +722,7 @@
         selectedFile || itemId
           ? "Matching photo & product listings…"
           : "Searching product listing…";
-      statusEl.className = "text-[10px] text-indigo-700 animate-pulse";
+      statusEl.className = "ws-text-12 ws-ink-accent animate-pulse";
     }
 
     const controller = new AbortController();
@@ -761,7 +752,7 @@
       if (!resp.ok) {
         if (statusEl) {
           statusEl.textContent = payload.detail || "Lookup failed.";
-          statusEl.className = "text-[10px] text-rose-700";
+          statusEl.className = "ws-text-12 ws-ink-danger";
         }
         return;
       }
@@ -853,17 +844,17 @@
           statusEl.textContent = (payload.grounded
             ? "✓ Verified via Web + ☁️ Gemini Flash (Free Tier)"
             : "✓ Enriched via ☁️ Gemini Flash (Free Tier)") + editMatchSuffix;
-          statusEl.className = "text-[10px] text-emerald-700 font-medium";
+          statusEl.className = "ws-text-12 ws-ink-unicorn font-medium";
         } else if (payload.source === "local_vlm") {
           statusEl.textContent = (payload.engine_badge || "✓ 🖥️ Local M3 VLM (Qwen2.5-VL-3B)") + editMatchSuffix;
-          statusEl.className = "text-[10px] text-sky-700 font-medium";
+          statusEl.className = "ws-text-12 ws-ink-accent font-medium";
         } else {
           statusEl.textContent = payload.grounded
             ? ("✓ Verified via Free Web Lookup" + editMatchSuffix)
             : (payload.reasoning_notes || "🧭 Local FashionSigLIP fallback used.");
           statusEl.className = payload.grounded
-            ? "text-[10px] text-emerald-700 font-medium"
-            : "text-[10px] text-amber-800";
+            ? "ws-text-12 ws-ink-unicorn font-medium"
+            : "ws-text-12 ws-ink-steal";
         }
       }
     } catch (err) {
@@ -871,7 +862,7 @@
         statusEl.textContent = err && err.name === "AbortError"
           ? "Lookup timed out."
           : "Network error during lookup.";
-        statusEl.className = "text-[10px] text-rose-700";
+        statusEl.className = "ws-text-12 ws-ink-danger";
       }
     } finally {
       window.clearTimeout(timer);
@@ -947,12 +938,10 @@
     const missingFit = !fitSelect || fitSelect.value.trim() === "";
     if (missingCat || missingFit) {
       if (missingCat && catSelect) {
-        catSelect.classList.remove("border-slate-200");
-        catSelect.classList.add("border-rose-400");
+        catSelect.classList.add("ws-input-error");
       }
       if (missingFit && fitSelect) {
-        fitSelect.classList.remove("border-slate-200");
-        fitSelect.classList.add("border-rose-400");
+        fitSelect.classList.add("ws-input-error");
       }
       const msg =
         missingCat && missingFit
@@ -968,8 +957,7 @@
     const hasFile = Boolean(fileInput && fileInput.files && fileInput.files.length > 0);
     if (!hasName && !hasFile) {
       if (nameInput) {
-        nameInput.classList.remove("border-slate-200");
-        nameInput.classList.add("border-rose-400");
+        nameInput.classList.add("ws-input-error");
       }
       showValidationMessage(form, "Please enter a Garment Name or drop a photo before saving.", "error");
       return false;
@@ -1028,7 +1016,7 @@
       dropzone.addEventListener(evName, function (evt) {
         evt.preventDefault();
         evt.stopPropagation();
-        dropzone.classList.add("border-indigo-500", "bg-indigo-50/60");
+        dropzone.classList.add("ws-dropzone-active");
       });
     });
 
@@ -1036,14 +1024,14 @@
       dropzone.addEventListener(evName, function (evt) {
         evt.preventDefault();
         evt.stopPropagation();
-        dropzone.classList.remove("border-indigo-500", "bg-indigo-50/60");
+        dropzone.classList.remove("ws-dropzone-active");
       });
     });
 
     dropzone.addEventListener("drop", function (evt) {
       evt.preventDefault();
       evt.stopPropagation();
-      dropzone.classList.remove("border-indigo-500", "bg-indigo-50/60");
+      dropzone.classList.remove("ws-dropzone-active");
       const files = evt.dataTransfer && evt.dataTransfer.files;
       if (!files || !files.length) return;
       const dropped = files[0];
@@ -1222,13 +1210,13 @@
         copyBtn.dataset.origLabel = copyBtn.textContent.trim() || "+ Copy to Notes";
       }
       copyBtn.textContent = "✓ Copied";
-      copyBtn.classList.remove("bg-indigo-50", "hover:bg-indigo-100", "text-indigo-700", "border-indigo-200");
-      copyBtn.classList.add("bg-emerald-50", "text-emerald-700", "border-emerald-200");
+      copyBtn.classList.remove("ws-pill-grail");
+      copyBtn.classList.add("ws-pill-unicorn");
       if (copyBtn._copyTimer) window.clearTimeout(copyBtn._copyTimer);
       copyBtn._copyTimer = window.setTimeout(function () {
         copyBtn.textContent = copyBtn.dataset.origLabel || "+ Copy to Notes";
-        copyBtn.classList.remove("bg-emerald-50", "text-emerald-700", "border-emerald-200");
-        copyBtn.classList.add("bg-indigo-50", "hover:bg-indigo-100", "text-indigo-700", "border-indigo-200");
+        copyBtn.classList.remove("ws-pill-unicorn");
+        copyBtn.classList.add("ws-pill-grail");
       }, 1600);
       return;
     }

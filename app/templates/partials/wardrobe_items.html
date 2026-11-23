@@ -1,85 +1,85 @@
 <div class="space-y-4">
   {% if upload_message %}
-  <div class="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+  <div class="ws-alert ws-alert-success">
     {{ upload_message }}
   </div>
   {% endif %}
   {% if upload_error %}
-  <div class="px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900">
+  <div class="ws-alert ws-alert-danger">
     {{ upload_error }}
   </div>
   {% endif %}
 
   <div class="flex items-center justify-between">
     <div>
-      <h2 class="text-base font-semibold text-slate-900">My Wardrobe</h2>
-      <p class="text-xs text-slate-500">
-        {{ wardrobe_count }} owned item{{ '' if wardrobe_count == 1 else 's' }} · {{ visual_active_count }} active in visual taste learning
+      <h2 class="ws-heading-20">My Wardrobe</h2>
+      <p class="ws-text-12 ws-ink-secondary ws-tabular mt-1">
+        {{ wardrobe_count }} owned item{{ '' if wardrobe_count == 1 else 's' }} — {{ visual_active_count }} active in visual taste learning
       </p>
     </div>
   </div>
 
-  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
     {% for entry in wardrobe_items %}
     {% set wi = entry.item %}
-    <div id="wardrobe-card-{{ wi.id }}" class="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs flex flex-col">
-      <div class="relative aspect-[4/3] bg-slate-100">
+    <div id="wardrobe-card-{{ wi.id }}" class="ws-card ws-card-interactive overflow-hidden flex flex-col">
+      <div class="relative aspect-[4/3] ws-bg-subtle">
         {% if entry.image_src %}
         <img src="{{ entry.image_src }}" alt="{{ wi.name }}" class="w-full h-full object-cover" />
         {% else %}
-        <div class="w-full h-full flex flex-col items-center justify-center gap-2 px-4 text-center bg-slate-50 border-b border-slate-100">
-          <svg class="w-7 h-7 text-slate-300" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+        <div class="w-full h-full flex flex-col items-center justify-center gap-2 px-4 text-center ws-bg-subtle border-b ws-divider">
+          <svg class="w-7 h-7 ws-ink-muted" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25H12" />
           </svg>
-          <span class="px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-200/80 text-slate-700 border border-slate-300">
+          <span class="ws-pill ws-pill-neutral">
             No Photo · Fit Reference Only
           </span>
         </div>
         {% endif %}
-        <div class="absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
+        <div class="absolute top-2 left-2 flex flex-wrap items-center gap-1">
           {% if entry.use_as_visual_anchor and entry.has_embedding %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Taste Learning · Embedded</span>
+          <span class="ws-pill ws-pill-unicorn">Taste Learning · Embedded</span>
           {% elif entry.use_as_visual_anchor %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Taste Learning</span>
+          <span class="ws-pill ws-pill-unicorn">Taste Learning</span>
           {% elif entry.has_photo %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">Excluded from Taste (1★)</span>
+          <span class="ws-pill ws-pill-steal">Excluded from Taste (1★)</span>
           {% endif %}
         </div>
       </div>
 
       <div class="p-4 space-y-2 flex-1">
-        <div class="flex items-center justify-between text-[11px] text-slate-500">
-          <span class="font-semibold uppercase tracking-wider">{{ wi.category.replace('_', ' ') }}</span>
+        <div class="flex items-center justify-between ws-text-12 ws-ink-secondary">
+          <span class="font-semibold">{{ wi.category.replace('_', ' ').title() }}</span>
           {% if wi.size_label %}
-          <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">Size {{ wi.size_label }}</span>
+          <span class="ws-pill ws-pill-neutral">Size {{ wi.size_label }}</span>
           {% endif %}
         </div>
-        <h3 class="text-sm font-semibold text-slate-900">{{ wi.name }}</h3>
+        <h3 class="ws-text-16 font-semibold ws-ink-primary">{{ wi.name }}</h3>
         {% if wi.brand or entry.fit_rating_label %}
-        <div class="text-xs text-slate-600 flex flex-wrap items-center gap-2">
+        <div class="ws-text-12 ws-ink-secondary flex flex-wrap items-center gap-2">
           {% if wi.brand %}<span>{{ wi.brand }}</span>{% endif %}
-          <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px] font-medium">Fit: {{ entry.fit_rating_label }}</span>
+          <span class="ws-pill ws-pill-neutral">Fit: {{ entry.fit_rating_label }}</span>
         </div>
         {% endif %}
         {% if wi.fabric_summary %}
-        <div class="text-[11px] text-slate-600 truncate" title="{{ wi.fabric_summary }}">
-          <span class="font-medium text-slate-700">Fabric:</span> {{ wi.fabric_summary }}
+        <div class="ws-text-12 ws-ink-secondary truncate" title="{{ wi.fabric_summary }}">
+          <span class="font-medium ws-ink-primary">Fabric:</span> {{ wi.fabric_summary }}
         </div>
         {% endif %}
         {% if entry.combined_notes %}
-        <p class="text-[11px] text-slate-600 leading-snug line-clamp-3" title="{{ entry.combined_notes }}">
-          <span class="font-medium text-slate-700">Notes:</span> {{ entry.combined_notes }}
+        <p class="ws-text-12 ws-ink-secondary line-clamp-3" title="{{ entry.combined_notes }}">
+          <span class="font-medium ws-ink-primary">Notes:</span> {{ entry.combined_notes }}
         </p>
         {% endif %}
         {% if wi.size_guide and wi.size_guide.display_summary %}
-        <div class="px-2 py-1 rounded-lg bg-indigo-50/70 border border-indigo-200 text-[10px] font-medium text-indigo-800 leading-snug" data-card-size-guide>
+        <div class="ws-match-callout ws-text-12" data-card-size-guide>
           {{ wi.size_guide.display_summary }}
         </div>
         {% endif %}
         {% if wi.measurements %}
         <div class="flex flex-wrap gap-1 pt-1">
           {% for m_name, m_val in wi.measurements.items() %}
-          <span class="px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-[10px] text-slate-600 tabular-nums">
+          <span class="ws-pill ws-bg-surface ws-ink-primary ws-tabular">
             {{ m_name }}: {{ "%g"|format(m_val.min) }}–{{ "%g"|format(m_val.max) }}{{ m_val.unit }}
           </span>
           {% endfor %}
@@ -88,8 +88,8 @@
 
         <!-- Interactive 1-5 Love Rating -->
         {% set current_rating = wi.rating or 4 %}
-        <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
-          <div class="flex items-center gap-0.5" role="group" aria-label="Love rating for {{ wi.name }}">
+        <div class="pt-2 border-t ws-divider flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1" role="group" aria-label="Love rating for {{ wi.name }}">
             {% for star in [1, 2, 3, 4, 5] %}
             <button
               type="button"
@@ -98,11 +98,11 @@
               hx-target="#wardrobe-items-section"
               hx-swap="innerHTML"
               title="Rate {{ star }}/5 ({{ rating_weights[star] }}× taste weight)"
-              class="text-base leading-none px-0.5 cursor-pointer transition {% if star <= current_rating %}text-amber-400 hover:text-amber-500{% else %}text-slate-300 hover:text-amber-300{% endif %}"
+              class="ws-text-16 leading-none px-0.5 cursor-pointer transition {% if star <= current_rating %}ws-star-active{% else %}ws-star-inactive{% endif %}"
             >★</button>
             {% endfor %}
           </div>
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium tabular-nums {% if current_rating == 1 %}bg-slate-100 text-slate-500 border border-slate-200{% elif current_rating == 5 %}bg-amber-50 text-amber-800 border border-amber-200{% else %}bg-indigo-50 text-indigo-700 border border-indigo-200{% endif %}">
+          <span class="ws-pill ws-tabular {% if current_rating == 1 %}ws-pill-neutral{% elif current_rating == 5 %}ws-pill-steal{% else %}ws-pill-grail{% endif %}">
             {% if current_rating == 1 %}
               1/5 · Excluded (0×)
             {% else %}
@@ -112,88 +112,88 @@
         </div>
 
         <!-- Expandable Inline Edit Form -->
-        <div id="wardrobe-edit-panel-{{ wi.id }}" class="hidden pt-3 mt-2 border-t border-slate-200">
+        <div id="wardrobe-edit-panel-{{ wi.id }}" class="hidden pt-4 mt-2 border-t ws-divider">
           <form
             hx-post="/api/wardrobe/{{ wi.id }}/edit"
             hx-encoding="multipart/form-data"
             hx-target="#wardrobe-items-section"
             hx-swap="innerHTML"
-            class="space-y-2.5 bg-slate-50/80 rounded-xl border border-slate-200 p-3"
+            class="ws-panel p-4 space-y-2"
           >
             <input type="hidden" name="fabric_summary" value="{{ wi.fabric_summary or '' }}" />
             <div class="flex items-center justify-between">
-              <span class="text-[11px] font-semibold text-slate-800">Edit Wardrobe Item</span>
+              <span class="ws-text-12 font-semibold ws-ink-primary">Edit Wardrobe Item</span>
               <button
                 type="button"
                 data-edit-close="wardrobe-edit-panel-{{ wi.id }}"
-                class="text-[11px] text-slate-500 hover:text-slate-800 cursor-pointer"
+                class="ws-text-12 ws-ink-secondary hover:underline cursor-pointer"
               >
                 Cancel
               </button>
             </div>
 
             <div>
-              <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Title</label>
+              <label class="block ws-text-12 font-medium ws-ink-secondary mb-1">Title</label>
               <input
                 type="text"
                 name="name"
                 required
                 value="{{ wi.name }}"
-                class="w-full px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                class="ws-input ws-text-12"
               />
             </div>
 
             <div class="grid grid-cols-2 gap-2">
               <div>
-                <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Brand</label>
+                <label class="block ws-text-12 font-medium ws-ink-secondary mb-1">Brand</label>
                 <input
                   type="text"
                   name="brand"
                   value="{{ wi.brand or '' }}"
                   placeholder="Optional"
-                  class="w-full px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                  class="ws-input ws-text-12"
                 />
               </div>
               <div>
-                <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Size</label>
+                <label class="block ws-text-12 font-medium ws-ink-secondary mb-1">Size</label>
                 <input
                   type="text"
                   name="size_label"
                   value="{{ wi.size_label or '' }}"
                   placeholder="e.g. M, 32x30, UK 8.5"
-                  class="w-full px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                  class="ws-input ws-text-12"
                 />
-                <div data-size-preview class="mt-0.5 text-[10px] {% if wi.size_guide and wi.size_guide.display_summary %}text-indigo-700 font-medium{% else %}text-slate-500{% endif %} min-h-[14px]">{{ wi.size_guide.display_summary if wi.size_guide and wi.size_guide.display_summary else '' }}</div>
+                <div data-size-preview class="mt-1 ws-text-12 {% if wi.size_guide and wi.size_guide.display_summary %}ws-ink-accent font-medium{% else %}ws-ink-muted{% endif %} min-h-[16px]">{{ wi.size_guide.display_summary if wi.size_guide and wi.size_guide.display_summary else '' }}</div>
               </div>
             </div>
 
-            <div class="space-y-1.5">
-              <div class="flex flex-wrap items-center justify-between gap-1.5">
+            <div class="space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
                   data-edit-enrich-btn
                   data-item-id="{{ wi.id }}"
-                  class="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[10px] font-medium cursor-pointer transition"
+                  class="ws-btn ws-btn-secondary ws-btn-sm"
                 >
                   🔎 Re-enrich from Brand/Title
                 </button>
-                <span data-edit-enrich-status class="text-[10px] text-slate-500"></span>
+                <span data-edit-enrich-status class="ws-text-12 ws-ink-muted"></span>
               </div>
-              <div data-edit-fabric-wrap class="{% if not wi.fabric_summary %}hidden {% endif %}rounded-lg bg-white border border-slate-200 p-2 text-[10px] space-y-1">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="font-semibold text-slate-600">AI Fabric:</span>
-                  <span data-edit-fabric-text class="text-slate-700">{{ wi.fabric_summary or '' }}</span>
+              <div data-edit-fabric-wrap class="{% if not wi.fabric_summary %}hidden {% endif %}ws-card p-2 ws-text-12 space-y-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-semibold ws-ink-secondary">AI Fabric:</span>
+                  <span data-edit-fabric-text class="ws-ink-primary">{{ wi.fabric_summary or '' }}</span>
                   <span data-edit-fabric-conf class="hidden"></span>
                   <button
                     type="button"
                     data-copy-fabric-btn
                     data-fabric-source="edit"
-                    class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[10px] font-medium cursor-pointer transition"
+                    class="ws-pill ws-pill-grail cursor-pointer transition"
                   >
                     + Copy to Notes
                   </button>
                 </div>
-                <div data-edit-matched-url-wrap class="hidden flex items-center gap-1 text-[10px] text-indigo-700">
+                <div data-edit-matched-url-wrap class="hidden flex items-center gap-1 ws-text-12 ws-ink-accent">
                   <span class="font-semibold shrink-0">Verified listing:</span>
                   <a data-edit-matched-url-link href="#" target="_blank" rel="noopener noreferrer" class="underline truncate"></a>
                 </div>
@@ -202,10 +202,10 @@
 
             <div class="grid grid-cols-2 gap-2">
               <div>
-                <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Category</label>
+                <label class="block ws-text-12 font-medium ws-ink-secondary mb-1">Category</label>
                 <select
                   name="category"
-                  class="w-full px-2 py-1 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                  class="ws-select ws-text-12"
                 >
                   {% for cat in wardrobe_categories %}
                   <option value="{{ cat }}"{% if wi.category == cat %} selected{% endif %}>{{ cat.replace('_', ' ').title() }}</option>
@@ -216,10 +216,10 @@
                 </select>
               </div>
               <div>
-                <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Fit Rating (1–5)</label>
+                <label class="block ws-text-12 font-medium ws-ink-secondary mb-1">Fit Rating (1–5)</label>
                 <select
                   name="fit_rating"
-                  class="w-full px-2 py-1 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                  class="ws-select ws-text-12"
                 >
                   {% for score, code, label in fit_rating_options %}
                   <option value="{{ score }}"{% if entry.fit_rating == score %} selected{% endif %}>{{ label }}</option>
@@ -229,10 +229,10 @@
             </div>
 
             <div>
-              <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Love Rating (1–5)</label>
+              <label class="block ws-text-12 font-medium ws-ink-secondary mb-1">Love Rating (1–5)</label>
               <select
                 name="rating"
-                class="w-full px-2 py-1 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                class="ws-select ws-text-12"
               >
                 <option value="5"{% if current_rating == 5 %} selected{% endif %}>5 ★ — Grail / Staple (1.5×)</option>
                 <option value="4"{% if current_rating == 4 %} selected{% endif %}>4 ★ — Love It (1.0×)</option>
@@ -243,22 +243,22 @@
             </div>
 
             <div>
-              <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Notes (Fit, Fabric, Styling &amp; Tastes)</label>
+              <label class="block ws-text-12 font-medium ws-ink-secondary mb-1">Notes (Fit, Fabric, Styling &amp; Tastes)</label>
               <textarea
                 name="notes"
                 rows="3"
                 placeholder="e.g. Only wear open as an overshirt/shacket, very soft fabric, great room in sleeves..."
-                class="w-full px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                class="ws-textarea ws-text-12"
               >{{ entry.combined_notes }}</textarea>
             </div>
 
             <div>
-              <label class="block text-[10px] font-medium text-slate-600 mb-0.5">Replace Photo (optional)</label>
+              <label class="block ws-text-12 font-medium ws-ink-secondary mb-1">Replace Photo (optional)</label>
               <input
                 type="file"
                 name="file"
                 accept="image/*"
-                class="block w-full text-[10px] text-slate-600 file:mr-2 file:py-1 file:px-2.5 file:rounded-md file:border file:border-slate-200 file:text-[10px] file:font-medium file:bg-white file:text-slate-700 hover:file:bg-slate-100"
+                class="ws-file-input"
               />
             </div>
 
@@ -266,13 +266,13 @@
               <button
                 type="button"
                 data-edit-close="wardrobe-edit-panel-{{ wi.id }}"
-                class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 cursor-pointer"
+                class="ws-btn ws-btn-secondary ws-btn-sm"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                class="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-medium cursor-pointer"
+                class="ws-btn ws-btn-primary ws-btn-sm"
               >
                 Save Changes
               </button>
@@ -281,23 +281,23 @@
         </div>
       </div>
 
-      <div class="px-4 py-2.5 bg-slate-50/80 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-        <span class="text-[10px] text-slate-500">
+      <div class="px-4 py-2 ws-bg-subtle border-t ws-divider flex flex-wrap items-center justify-between gap-2">
+        <span class="ws-text-12 ws-ink-muted">
           {% if entry.use_as_visual_anchor %}
           Active in taste learning ({{ current_rating }}★)
           {% elif entry.has_photo %}
           Excluded from visual taste (1★)
           {% else %}
-          No photo · fit reference only
+          No photo — fit reference only
           {% endif %}
         </span>
 
-        <div class="flex items-center gap-1.5">
+        <div class="flex items-center gap-1">
           <button
             type="button"
             data-edit-toggle="wardrobe-edit-panel-{{ wi.id }}"
             aria-expanded="false"
-            class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-medium cursor-pointer transition"
+            class="ws-btn ws-btn-secondary ws-btn-sm"
           >
             Edit
           </button>
@@ -307,7 +307,7 @@
             hx-post="/api/wardrobe/{{ wi.id }}/detach-image"
             hx-target="#wardrobe-items-section"
             hx-swap="innerHTML"
-            class="px-2.5 py-1 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-medium cursor-pointer transition"
+            class="ws-btn ws-btn-subtle ws-btn-sm"
           >
             Detach Photo
           </button>
@@ -317,7 +317,7 @@
             hx-post="/api/wardrobe/{{ wi.id }}/delete"
             hx-target="#wardrobe-items-section"
             hx-swap="innerHTML"
-            class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-medium cursor-pointer transition"
+            class="ws-btn ws-btn-danger ws-btn-sm"
           >
             Remove
           </button>

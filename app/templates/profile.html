@@ -4,39 +4,39 @@
 {% block content %}
 <div class="space-y-6">
   <!-- Learned VfM Weights Readout -->
-  <section class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-3">
+  <section class="ws-card p-6 space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-lg font-semibold text-slate-900">Profile, Rules &amp; Learned VfM Weights</h1>
-        <p class="text-xs text-slate-500">
+        <h1 class="ws-heading-28">Profile, Rules &amp; Learned VfM Weights</h1>
+        <p class="ws-text-13 ws-ink-secondary mt-1">
           Your personal trade-off between Goodness (G) and Deal Value (D) updates automatically after every Save, Owned, or Pass click.
         </p>
       </div>
-      <span class="px-3 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-medium tabular-nums">
-        <code>n_updates = {{ weights.n_updates }}</code>
+      <span class="ws-pill ws-pill-neutral ws-tabular">
+        <code class="ws-inline-code">n_updates = {{ weights.n_updates }}</code>
       </span>
     </div>
 
-    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
-      <div class="p-3.5 rounded-xl bg-indigo-50 border border-indigo-200">
-        <div class="text-[11px] font-medium text-indigo-700">Goodness Weight (<code>w_goodness</code>)</div>
-        <div class="text-xl font-bold text-indigo-950 mt-0.5">{{ "%.4f"|format(weights.w_goodness) }}</div>
-        <div class="text-[11px] text-indigo-700">{{ "%.1f"|format(weights.w_goodness * 100) }}% priority</div>
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 ws-tabular">
+      <div class="ws-panel p-4">
+        <div class="ws-text-12 font-medium ws-ink-accent">Goodness Weight (<code class="ws-inline-code">w_goodness</code>)</div>
+        <div class="ws-text-20 font-bold ws-ink-primary mt-1">{{ "%.4f"|format(weights.w_goodness) }}</div>
+        <div class="ws-text-12 ws-ink-secondary">{{ "%.1f"|format(weights.w_goodness * 100) }}% priority</div>
       </div>
-      <div class="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200">
-        <div class="text-[11px] font-medium text-emerald-700">Deal Weight (<code>w_deal</code>)</div>
-        <div class="text-xl font-bold text-emerald-950 mt-0.5">{{ "%.4f"|format(weights.w_deal) }}</div>
-        <div class="text-[11px] text-emerald-700">{{ "%.1f"|format(weights.w_deal * 100) }}% priority</div>
+      <div class="ws-panel p-4">
+        <div class="ws-text-12 font-medium ws-ink-unicorn">Deal Weight (<code class="ws-inline-code">w_deal</code>)</div>
+        <div class="ws-text-20 font-bold ws-ink-primary mt-1">{{ "%.4f"|format(weights.w_deal) }}</div>
+        <div class="ws-text-12 ws-ink-secondary">{{ "%.1f"|format(weights.w_deal * 100) }}% priority</div>
       </div>
-      <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-        <div class="text-[11px] font-medium text-slate-600">Model Intercept (<code>bias</code>)</div>
-        <div class="text-xl font-bold text-slate-900 mt-0.5">{{ "%.4f"|format(weights.bias) }}</div>
-        <div class="text-[11px] text-slate-500">LogisticRegression prior</div>
+      <div class="ws-panel p-4">
+        <div class="ws-text-12 font-medium ws-ink-secondary">Model Intercept (<code class="ws-inline-code">bias</code>)</div>
+        <div class="ws-text-20 font-bold ws-ink-primary mt-1">{{ "%.4f"|format(weights.bias) }}</div>
+        <div class="ws-text-12 ws-ink-muted">LogisticRegression prior</div>
       </div>
-      <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-        <div class="text-[11px] font-medium text-slate-600">Feedback Events</div>
-        <div class="text-xl font-bold text-slate-900 mt-0.5">{{ fb_counts.save + fb_counts.owned + fb_counts.pass }}</div>
-        <div class="text-[11px] text-slate-500">
+      <div class="ws-panel p-4">
+        <div class="ws-text-12 font-medium ws-ink-secondary">Feedback Events</div>
+        <div class="ws-text-20 font-bold ws-ink-primary mt-1">{{ fb_counts.save + fb_counts.owned + fb_counts.pass }}</div>
+        <div class="ws-text-12 ws-ink-muted">
           {{ fb_counts.save }} save · {{ fb_counts.owned }} owned · {{ fb_counts.pass }} pass
         </div>
       </div>
@@ -44,51 +44,51 @@
   </section>
 
   <!-- 1. config/profile.yaml -->
-  <section class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+  <section class="ws-card p-6 space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="text-base font-semibold text-slate-900">User Profile &amp; Fit Preferences (<code>config/profile.yaml</code>)</h2>
-        <p class="text-xs text-slate-500">Validated strictly with Pydantic <code>ProfileConfig</code> before saving.</p>
+        <h2 class="ws-heading-20">User Profile &amp; Fit Preferences (<code class="ws-inline-code">config/profile.yaml</code>)</h2>
+        <p class="ws-text-12 ws-ink-secondary mt-1">Validated strictly with Pydantic <code class="ws-inline-code">ProfileConfig</code> before saving.</p>
       </div>
     </div>
 
     <div id="status-profile"></div>
 
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <!-- Structured Quick Editor -->
       <form
         hx-post="/api/config/profile"
         hx-target="#status-profile"
         hx-swap="innerHTML"
-        class="space-y-3"
+        class="space-y-4"
       >
-        <div class="grid grid-cols-3 gap-2.5">
+        <div class="grid grid-cols-3 gap-2">
           <div>
-            <label class="block text-xs font-medium text-slate-700 mb-1">Name</label>
-            <input type="text" name="name" value="{{ cfg.profile.user.name }}" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs" />
+            <label class="block ws-text-12 font-medium ws-ink-primary mb-1">Name</label>
+            <input type="text" name="name" value="{{ cfg.profile.user.name }}" class="ws-input ws-text-13" />
           </div>
           <div>
-            <label class="block text-xs font-medium text-slate-700 mb-1">Height (cm)</label>
-            <input type="number" step="0.5" name="height_cm" value="{{ cfg.profile.user.height_cm }}" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs tabular-nums" />
+            <label class="block ws-text-12 font-medium ws-ink-primary mb-1">Height (cm)</label>
+            <input type="number" step="0.5" name="height_cm" value="{{ cfg.profile.user.height_cm }}" class="ws-input ws-text-13 ws-tabular" />
           </div>
           <div>
-            <label class="block text-xs font-medium text-slate-700 mb-1">Weight (kg)</label>
-            <input type="number" step="0.5" name="weight_kg" value="{{ cfg.profile.user.weight_kg }}" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs tabular-nums" />
+            <label class="block ws-text-12 font-medium ws-ink-primary mb-1">Weight (kg)</label>
+            <input type="number" step="0.5" name="weight_kg" value="{{ cfg.profile.user.weight_kg }}" class="ws-input ws-text-13 ws-tabular" />
           </div>
         </div>
         <div>
-          <label class="block text-xs font-medium text-slate-700 mb-1">Build Notes</label>
-          <textarea name="build_notes" rows="2" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs">{{ cfg.profile.user.build_notes }}</textarea>
+          <label class="block ws-text-12 font-medium ws-ink-primary mb-1">Build Notes</label>
+          <textarea name="build_notes" rows="2" class="ws-textarea ws-text-13">{{ cfg.profile.user.build_notes }}</textarea>
         </div>
         <div>
-          <label class="block text-xs font-medium text-slate-700 mb-1">Soft Boost Keywords (comma-separated)</label>
-          <input type="text" name="soft_boost_keywords" value="{{ cfg.profile.style_preferences.soft_boost_keywords|join(', ') }}" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs" />
+          <label class="block ws-text-12 font-medium ws-ink-primary mb-1">Soft Boost Keywords (comma-separated)</label>
+          <input type="text" name="soft_boost_keywords" value="{{ cfg.profile.style_preferences.soft_boost_keywords|join(', ') }}" class="ws-input ws-text-13" />
         </div>
         <div>
-          <label class="block text-xs font-medium text-slate-700 mb-1">Soft Flag Keywords (comma-separated)</label>
-          <input type="text" name="soft_flag_keywords" value="{{ cfg.profile.style_preferences.soft_flag_keywords|join(', ') }}" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs" />
+          <label class="block ws-text-12 font-medium ws-ink-primary mb-1">Soft Flag Keywords (comma-separated)</label>
+          <input type="text" name="soft_flag_keywords" value="{{ cfg.profile.style_preferences.soft_flag_keywords|join(', ') }}" class="ws-input ws-text-13" />
         </div>
-        <button type="submit" class="px-4 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium cursor-pointer">
+        <button type="submit" class="ws-btn ws-btn-primary">
           Save Quick Profile Fields
         </button>
       </form>
@@ -100,15 +100,15 @@
         hx-swap="innerHTML"
         class="space-y-2"
       >
-        <label class="block text-xs font-medium text-slate-700">Raw YAML (<code>config/profile.yaml</code>)</label>
+        <label class="block ws-text-12 font-medium ws-ink-primary">Raw YAML (<code class="ws-inline-code">config/profile.yaml</code>)</label>
         <textarea
           id="yaml-profile"
           name="yaml_text"
           rows="11"
           spellcheck="false"
-          class="w-full font-mono text-[11px] leading-relaxed p-3 rounded-xl border border-slate-200 bg-slate-50 text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+          class="ws-code-area"
         >{{ profile_yaml }}</textarea>
-        <button type="submit" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer">
+        <button type="submit" class="ws-btn ws-btn-primary">
           Validate &amp; Save profile.yaml
         </button>
       </form>
@@ -116,38 +116,38 @@
   </section>
 
   <!-- 1b. Interactive Brand & Sub-Range Affinity Rules -->
-  <section id="brand-affinities-section" class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+  <section id="brand-affinities-section" class="ws-card p-6">
     {% include "partials/brand_affinities_card.html" %}
   </section>
 
   <!-- 2. config/sources.yaml -->
-  <section class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+  <section class="ws-card p-6 space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="text-base font-semibold text-slate-900">Whitelisted Sources, Cross-Gender Rules &amp; Blocklist (<code>config/sources.yaml</code>)</h2>
-        <p class="text-xs text-slate-500">
-          {{ cfg.sources.active_sources|length }} of {{ cfg.sources.whitelisted_sources|length }} stores enabled · Cross-gender: {{ 'Enabled' if cfg.sources.cross_gender_rules.enabled else 'Disabled' }}
+        <h2 class="ws-heading-20">Whitelisted Sources, Cross-Gender Rules &amp; Blocklist (<code class="ws-inline-code">config/sources.yaml</code>)</h2>
+        <p class="ws-text-12 ws-ink-secondary mt-1">
+          {{ cfg.sources.active_sources|length }} of {{ cfg.sources.whitelisted_sources|length }} stores enabled — Cross-gender: {{ 'Enabled' if cfg.sources.cross_gender_rules.enabled else 'Disabled' }}
         </p>
       </div>
     </div>
 
     <div id="status-sources"></div>
 
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <!-- Structured Cross-Gender & Blocklist Controls -->
       <div class="space-y-4">
-        <div class="border border-slate-200 rounded-xl overflow-hidden">
-          <div class="px-3 py-2 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
+        <div class="ws-card overflow-hidden">
+          <div class="px-4 py-2 ws-bg-subtle border-b ws-divider ws-text-12 font-semibold ws-ink-primary">
             Whitelisted Stores
           </div>
-          <div class="max-h-48 overflow-y-auto divide-y divide-slate-100">
+          <div class="max-h-48 overflow-y-auto divide-y ws-divider">
             {% for src in cfg.sources.whitelisted_sources %}
-            <div class="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+            <div class="px-4 py-2 flex items-center justify-between gap-2 ws-text-12">
               <div class="min-w-0">
-                <div class="font-medium text-slate-800 truncate">{{ src.name }}</div>
-                <div class="text-[10px] text-slate-400 truncate">{{ src.url }}</div>
+                <div class="font-medium ws-ink-primary truncate">{{ src.name }}</div>
+                <div class="ws-text-12 ws-ink-muted truncate">{{ src.url }}</div>
               </div>
-              <span class="px-2 py-0.5 rounded-full text-[10px] font-medium shrink-0 {% if src.enabled %}bg-emerald-50 text-emerald-700{% else %}bg-slate-100 text-slate-500{% endif %}">
+              <span class="ws-pill shrink-0 {% if src.enabled %}ws-pill-unicorn{% else %}ws-pill-neutral{% endif %}">
                 {{ src.type }} · {{ 'ON' if src.enabled else 'OFF' }}
               </span>
             </div>
@@ -159,28 +159,28 @@
           hx-post="/api/config/sources"
           hx-target="#status-sources"
           hx-swap="innerHTML"
-          class="space-y-2.5"
+          class="space-y-4"
         >
-          <div class="flex items-center justify-between">
-            <label class="text-xs font-medium text-slate-700">Cross-Gender Scraping</label>
-            <select name="cross_gender_enabled" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs">
+          <div class="flex items-center justify-between gap-4">
+            <label class="ws-text-12 font-medium ws-ink-primary">Cross-Gender Scraping</label>
+            <select name="cross_gender_enabled" style="width: auto;" class="ws-select ws-text-13">
               <option value="true" {% if cfg.sources.cross_gender_rules.enabled %}selected{% endif %}>Enabled</option>
               <option value="false" {% if not cfg.sources.cross_gender_rules.enabled %}selected{% endif %}>Disabled</option>
             </select>
           </div>
           <div>
-            <label class="block text-xs font-medium text-slate-700 mb-1">Allowed Women's Categories</label>
-            <input type="text" name="allowed_womens_categories" value="{{ cfg.sources.cross_gender_rules.allowed_womens_categories|join(', ') }}" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs" />
+            <label class="block ws-text-12 font-medium ws-ink-primary mb-1">Allowed Women's Categories</label>
+            <input type="text" name="allowed_womens_categories" value="{{ cfg.sources.cross_gender_rules.allowed_womens_categories|join(', ') }}" class="ws-input ws-text-13" />
           </div>
           <div>
-            <label class="block text-xs font-medium text-slate-700 mb-1">Allowed Women's Sizes</label>
-            <input type="text" name="allowed_womens_sizes" value="{{ cfg.sources.cross_gender_rules.allowed_womens_sizes|join(', ') }}" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs" />
+            <label class="block ws-text-12 font-medium ws-ink-primary mb-1">Allowed Women's Sizes</label>
+            <input type="text" name="allowed_womens_sizes" value="{{ cfg.sources.cross_gender_rules.allowed_womens_sizes|join(', ') }}" class="ws-input ws-text-13" />
           </div>
           <div>
-            <label class="block text-xs font-medium text-slate-700 mb-1">Blocked Domains (comma-separated)</label>
-            <input type="text" name="blocked_domains" value="{{ cfg.sources.blocked_domains|join(', ') }}" placeholder="e.g. dropship-spam.example" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs" />
+            <label class="block ws-text-12 font-medium ws-ink-primary mb-1">Blocked Domains (comma-separated)</label>
+            <input type="text" name="blocked_domains" value="{{ cfg.sources.blocked_domains|join(', ') }}" placeholder="e.g. dropship-spam.example" class="ws-input ws-text-13" />
           </div>
-          <button type="submit" class="px-4 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium cursor-pointer">
+          <button type="submit" class="ws-btn ws-btn-primary">
             Save Source Rules
           </button>
         </form>
@@ -193,15 +193,15 @@
         hx-swap="innerHTML"
         class="space-y-2"
       >
-        <label class="block text-xs font-medium text-slate-700">Raw YAML (<code>config/sources.yaml</code>)</label>
+        <label class="block ws-text-12 font-medium ws-ink-primary">Raw YAML (<code class="ws-inline-code">config/sources.yaml</code>)</label>
         <textarea
           id="yaml-sources"
           name="yaml_text"
           rows="14"
           spellcheck="false"
-          class="w-full font-mono text-[11px] leading-relaxed p-3 rounded-xl border border-slate-200 bg-slate-50 text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+          class="ws-code-area"
         >{{ sources_yaml }}</textarea>
-        <button type="submit" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer">
+        <button type="submit" class="ws-btn ws-btn-primary">
           Validate &amp; Save sources.yaml
         </button>
       </form>
@@ -209,22 +209,22 @@
   </section>
 
   <!-- 3. config/discounts.yaml -->
-  <section class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+  <section class="ws-card p-6 space-y-4">
     <div>
-      <h2 class="text-base font-semibold text-slate-900">Active Student Portals &amp; Brand Discounts (<code>config/discounts.yaml</code>)</h2>
-      <p class="text-xs text-slate-500">Controls UNiDAYS / Student Beans stacking and brand-level effective price calculations.</p>
+      <h2 class="ws-heading-20">Active Student Portals &amp; Brand Discounts (<code class="ws-inline-code">config/discounts.yaml</code>)</h2>
+      <p class="ws-text-12 ws-ink-secondary mt-1">Controls UNiDAYS / Student Beans stacking and brand-level effective price calculations.</p>
     </div>
 
     <div id="status-discounts"></div>
 
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <div class="space-y-4">
         <!-- Portals -->
         <div class="flex flex-wrap gap-2">
           {% for sp in cfg.discounts.student_portals %}
           <form hx-post="/api/config/discounts" hx-target="#status-discounts" hx-swap="innerHTML">
             <input type="hidden" name="toggle_portal" value="{{ sp.provider }}" />
-            <button type="submit" class="px-3 py-1 rounded-full text-xs font-medium border cursor-pointer {% if sp.active %}bg-emerald-50 border-emerald-200 text-emerald-800{% else %}bg-slate-100 border-slate-200 text-slate-500{% endif %}">
+            <button type="submit" class="ws-pill cursor-pointer transition {% if sp.active %}ws-pill-unicorn{% else %}ws-pill-neutral{% endif %}">
               {{ sp.provider }}: {{ 'ACTIVE' if sp.active else 'PAUSED' }}
             </button>
           </form>
@@ -232,23 +232,23 @@
         </div>
 
         <!-- Existing Brand Discounts Table -->
-        <div class="border border-slate-200 rounded-xl overflow-hidden">
-          <table class="w-full text-left text-xs">
-            <thead class="bg-slate-50 border-b border-slate-200 text-slate-600">
+        <div class="ws-card overflow-hidden">
+          <table class="ws-table">
+            <thead>
               <tr>
-                <th class="px-3 py-2 font-semibold">Brand</th>
-                <th class="px-3 py-2 font-semibold">Discount</th>
-                <th class="px-3 py-2 font-semibold">Portal</th>
-                <th class="px-3 py-2 font-semibold">Stacks on Sale</th>
+                <th>Brand</th>
+                <th>Discount</th>
+                <th>Portal</th>
+                <th>Stacks on Sale</th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-slate-100 tabular-nums">
+            <tbody class="ws-tabular">
               {% for bd in cfg.discounts.brand_discounts %}
               <tr>
-                <td class="px-3 py-2 font-medium text-slate-900">{{ bd.brand }}</td>
-                <td class="px-3 py-2 text-emerald-700 font-semibold">-{{ "%g"|format(bd.discount_pct) }}%</td>
-                <td class="px-3 py-2 text-slate-600">{{ bd.portal }}</td>
-                <td class="px-3 py-2">{{ 'Yes' if bd.applies_to_sale else 'Full-price only' }}</td>
+                <td class="font-medium ws-ink-primary">{{ bd.brand }}</td>
+                <td class="ws-ink-unicorn font-semibold">-{{ "%g"|format(bd.discount_pct) }}%</td>
+                <td class="ws-ink-secondary">{{ bd.portal }}</td>
+                <td class="ws-ink-secondary">{{ 'Yes' if bd.applies_to_sale else 'Full-price only' }}</td>
               </tr>
               {% endfor %}
             </tbody>
@@ -263,23 +263,23 @@
           class="grid grid-cols-2 sm:grid-cols-4 gap-2 items-end"
         >
           <div>
-            <label class="block text-[11px] font-medium text-slate-600 mb-1">Brand</label>
-            <input type="text" name="add_brand" placeholder="e.g. Nike" required class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs" />
+            <label class="block ws-text-12 font-medium ws-ink-secondary mb-1">Brand</label>
+            <input type="text" name="add_brand" placeholder="e.g. Nike" required class="ws-input ws-text-13" />
           </div>
           <div>
-            <label class="block text-[11px] font-medium text-slate-600 mb-1">% Off</label>
-            <input type="number" step="0.5" min="1" max="100" name="add_discount_pct" value="10" required class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs tabular-nums" />
+            <label class="block ws-text-12 font-medium ws-ink-secondary mb-1">% Off</label>
+            <input type="number" step="0.5" min="1" max="100" name="add_discount_pct" value="10" required class="ws-input ws-text-13 ws-tabular" />
           </div>
           <div>
-            <label class="block text-[11px] font-medium text-slate-600 mb-1">Portal</label>
-            <input type="text" name="add_portal" value="UNiDAYS" required class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs" />
+            <label class="block ws-text-12 font-medium ws-ink-secondary mb-1">Portal</label>
+            <input type="text" name="add_portal" value="UNiDAYS" required class="ws-input ws-text-13" />
           </div>
-          <div class="space-y-1">
-            <label class="inline-flex items-center gap-1 text-[11px] text-slate-600">
-              <input type="checkbox" name="add_applies_to_sale" value="true" class="rounded border-slate-300" />
+          <div class="space-y-2">
+            <label class="inline-flex items-center gap-1 ws-text-12 ws-ink-secondary cursor-pointer">
+              <input type="checkbox" name="add_applies_to_sale" value="true" class="ws-checkbox" />
               <span>On Sale</span>
             </label>
-            <button type="submit" class="w-full px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium cursor-pointer">
+            <button type="submit" class="ws-btn ws-btn-primary ws-btn-sm w-full">
               Add / Update
             </button>
           </div>
@@ -293,15 +293,15 @@
         hx-swap="innerHTML"
         class="space-y-2"
       >
-        <label class="block text-xs font-medium text-slate-700">Raw YAML (<code>config/discounts.yaml</code>)</label>
+        <label class="block ws-text-12 font-medium ws-ink-primary">Raw YAML (<code class="ws-inline-code">config/discounts.yaml</code>)</label>
         <textarea
           id="yaml-discounts"
           name="yaml_text"
           rows="11"
           spellcheck="false"
-          class="w-full font-mono text-[11px] leading-relaxed p-3 rounded-xl border border-slate-200 bg-slate-50 text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+          class="ws-code-area"
         >{{ discounts_yaml }}</textarea>
-        <button type="submit" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer">
+        <button type="submit" class="ws-btn ws-btn-primary">
           Validate &amp; Save discounts.yaml
         </button>
       </form>

@@ -1,18 +1,18 @@
-<div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+<div class="ws-alert ws-alert-success flex flex-wrap items-center justify-between gap-2">
   <div class="flex flex-wrap items-center gap-2">
     <span class="font-semibold">Sync &amp; Rescore complete:</span>
     <span>{{ total_scored }} products scored locally</span>
-    <span class="text-emerald-700 tabular-nums">
+    <span class="ws-tabular">
       ({{ bucket_counts.unicorns }} Unicorns · {{ bucket_counts.grails }} Grails · {{ bucket_counts.steals }} Steals)
     </span>
     {% if ingest_summary %}
-    <span class="text-emerald-800">· {{ ingest_summary }}</span>
+    <span>— {{ ingest_summary }}</span>
     {% endif %}
   </div>
   <button
     type="button"
     onclick="this.parentElement.remove()"
-    class="text-emerald-700 hover:text-emerald-950 font-medium cursor-pointer"
+    class="ws-btn ws-btn-secondary ws-btn-sm"
   >
     Dismiss
   </button>
@@ -22,14 +22,14 @@
 <div
   id="nav-vfm-weights"
   hx-swap-oob="true"
-  class="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-xs text-slate-700 tabular-nums"
+  class="hidden md:inline-flex items-center gap-1 ws-pill ws-pill-neutral ws-tabular"
   title="Learned Value-for-Money weights (Goodness vs Deal)"
 >
-  <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+  <span class="ws-status-dot"></span>
   <span>VfM:</span>
-  <strong class="font-semibold">G {{ "%.0f"|format(weights.w_goodness * 100) }}%</strong>
-  <span class="text-slate-400">/</span>
-  <strong class="font-semibold">D {{ "%.0f"|format(weights.w_deal * 100) }}%</strong>
-  <span class="text-slate-400">({{ weights.n_updates }})</span>
+  <strong class="font-semibold ws-ink-primary">G {{ "%.0f"|format(weights.w_goodness * 100) }}%</strong>
+  <span class="ws-ink-muted">/</span>
+  <strong class="font-semibold ws-ink-primary">D {{ "%.0f"|format(weights.w_deal * 100) }}%</strong>
+  <span class="ws-ink-muted">({{ weights.n_updates }})</span>
 </div>
 {% endif %}

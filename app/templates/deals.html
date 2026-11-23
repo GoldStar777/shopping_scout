@@ -2,18 +2,18 @@
 {% block title %}Daily Deals · Wardrobe Scout{% endblock %}
 
 {% block content %}
-<div class="space-y-5">
+<div class="space-y-6">
   <!-- Header & Filter Bar -->
-  <section class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-xs space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-3">
+  <section class="ws-card p-4 sm:p-6 space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-lg font-semibold text-slate-900">Daily Deals Feed</h1>
-        <p class="text-xs text-slate-500">
+        <h1 class="ws-heading-28">Daily Deals Feed</h1>
+        <p class="ws-text-13 ws-ink-secondary mt-1">
           Ranked by your learned Value-for-Money utility, student discounts, and local Marqo-FashionSigLIP taste similarity.
         </p>
       </div>
-      <div class="text-xs text-slate-500 tabular-nums">
-        Showing <span class="font-semibold text-slate-800">{{ cards|length }}</span> of {{ counts.all }} tracked items
+      <div class="ws-text-12 ws-ink-secondary ws-tabular">
+        Showing <span class="font-semibold ws-ink-primary">{{ cards|length }}</span> of {{ counts.all }} tracked items
       </div>
     </div>
 
@@ -24,28 +24,29 @@
       hx-target="#deals-grid-container"
       hx-swap="innerHTML"
       hx-trigger="change, keyup delay:250ms from:#deals-search-input, dealsUpdated from:body"
-      class="flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+      class="flex flex-col lg:flex-row lg:items-center justify-between gap-4"
     >
       <input type="hidden" name="partial" value="grid" />
       <input type="hidden" id="bucket-input" name="bucket" value="{{ bucket }}" />
 
       <!-- Bucket Tabs -->
-      <div class="flex flex-wrap items-center gap-1.5">
+      <div class="flex flex-wrap items-center gap-2">
         {% set bucket_tabs = [
-          ('all', 'All', counts.all, 'bg-slate-900 text-white'),
-          ('unicorns', 'Unicorns', counts.unicorns, 'bg-indigo-600 text-white'),
-          ('grails', 'Grails', counts.grails, 'bg-emerald-600 text-white'),
-          ('steals', 'Steals', counts.steals, 'bg-amber-500 text-white'),
-          ('off_season', 'Off-Season', counts.off_season, 'bg-sky-600 text-white')
+          ('all', 'All', counts.all, 'ws-pill-accent'),
+          ('unicorns', 'Unicorns', counts.unicorns, 'ws-pill-active-unicorn'),
+          ('grails', 'Grails', counts.grails, 'ws-pill-active-grail'),
+          ('steals', 'Steals', counts.steals, 'ws-pill-active-steal'),
+          ('off_season', 'Off-Season', counts.off_season, 'ws-pill-accent')
         ] %}
         {% for key, label, cnt, active_cls in bucket_tabs %}
         <button
           type="button"
           onclick="document.getElementById('bucket-input').value='{{ key }}'; htmx.trigger('#deals-filter-form', 'change'); updateBucketButtons('{{ key }}');"
           data-bucket-btn="{{ key }}"
-          class="bucket-btn px-3 py-1.5 rounded-full text-xs font-medium border transition cursor-pointer {% if bucket == key %}{{ active_cls }} border-transparent shadow-xs{% else %}bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100{% endif %}"
+          class="bucket-btn ws-pill cursor-pointer transition {% if bucket == key %}{{ active_cls }}{% else %}ws-pill-neutral{% endif %}"
         >
-          {{ label }} <span class="ml-1 opacity-75 tabular-nums">{{ cnt }}</span>
+          <span>{{ label }}</span>
+          <span class="ws-tabular opacity-80">{{ cnt }}</span>
         </button>
         {% endfor %}
       </div>
@@ -58,13 +59,15 @@
           name="q"
           value="{{ q }}"
           placeholder="Filter brand, fabric, title..."
-          class="w-48 sm:w-56 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
+          style="width: auto; min-width: 210px;"
+          class="ws-input ws-text-13"
         />
 
         <select
           name="category"
           aria-label="Filter by category"
-          class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 focus:outline-none focus:ring-2 focus:ring-slate-900"
+          style="width: auto;"
+          class="ws-select ws-text-13"
         >
           <option value="">All Categories</option>
           {% for cat in categories %}
@@ -75,7 +78,8 @@
         <select
           name="sort"
           aria-label="Sort deals"
-          class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+          style="width: auto;"
+          class="ws-select ws-text-13 font-medium"
         >
           <option value="vfm" {% if sort == 'vfm' %}selected{% endif %}>Sort: VfM Utility</option>
           <option value="goodness" {% if sort == 'goodness' %}selected{% endif %}>Sort: Goodness (G)</option>
@@ -83,24 +87,24 @@
           <option value="price_asc" {% if sort == 'price_asc' %}selected{% endif %}>Sort: Effective Price (Low–High)</option>
         </select>
 
-        <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-700 cursor-pointer hover:bg-slate-100 select-none">
+        <label class="ws-btn ws-btn-subtle ws-btn-sm font-normal select-none">
           <input
             type="checkbox"
             name="include_oos"
             value="1"
             {% if include_oos %}checked{% endif %}
-            class="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+            class="ws-checkbox"
           />
           <span>Include OOS / Other Sizes</span>
         </label>
 
-        <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-700 cursor-pointer hover:bg-slate-100 select-none" title="Reveal items already owned, saved to Wishlist, or passed">
+        <label class="ws-btn ws-btn-subtle ws-btn-sm font-normal select-none" title="Reveal items already owned, saved to Wishlist, or passed">
           <input
             type="checkbox"
             name="include_hidden"
             value="1"
             {% if include_hidden %}checked{% endif %}
-            class="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+            class="ws-checkbox"
           />
           <span>Show Saved / Passed</span>
         </label>
@@ -116,21 +120,20 @@
 
 <script>
   const BUCKET_ACTIVE_CLASSES = {
-    all: ['bg-slate-900', 'text-white', 'border-transparent', 'shadow-xs'],
-    unicorns: ['bg-indigo-600', 'text-white', 'border-transparent', 'shadow-xs'],
-    grails: ['bg-emerald-600', 'text-white', 'border-transparent', 'shadow-xs'],
-    steals: ['bg-amber-500', 'text-white', 'border-transparent', 'shadow-xs'],
-    off_season: ['bg-sky-600', 'text-white', 'border-transparent', 'shadow-xs'],
+    all: 'ws-pill-accent',
+    unicorns: 'ws-pill-active-unicorn',
+    grails: 'ws-pill-active-grail',
+    steals: 'ws-pill-active-steal',
+    off_season: 'ws-pill-accent',
   };
   function updateBucketButtons(activeKey) {
     document.querySelectorAll('.bucket-btn').forEach(btn => {
       const k = btn.dataset.bucketBtn;
-      Object.values(BUCKET_ACTIVE_CLASSES).flat().forEach(c => btn.classList.remove(c));
-      btn.classList.remove('bg-slate-50', 'text-slate-700', 'border-slate-200');
+      btn.classList.remove('ws-pill-accent', 'ws-pill-active-unicorn', 'ws-pill-active-grail', 'ws-pill-active-steal', 'ws-pill-neutral');
       if (k === activeKey) {
-        BUCKET_ACTIVE_CLASSES[k].forEach(c => btn.classList.add(c));
+        btn.classList.add(BUCKET_ACTIVE_CLASSES[k] || 'ws-pill-accent');
       } else {
-        btn.classList.add('bg-slate-50', 'text-slate-700', 'border-slate-200');
+        btn.classList.add('ws-pill-neutral');
       }
     });
   }

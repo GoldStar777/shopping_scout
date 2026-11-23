@@ -1,37 +1,32 @@
 <!DOCTYPE html>
-<html lang="en" class="h-full bg-slate-50 antialiased">
+<html lang="en" class="ws-light-only h-full">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{% block title %}Wardrobe Scout{% endblock %}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/css/design_tokens.css" />
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/htmx.org@2.0.3"></script>
-  <style>
-    .tabular-nums { font-variant-numeric: tabular-nums; }
-    .htmx-indicator { display: none; }
-    .htmx-request .htmx-indicator,
-    .htmx-request.htmx-indicator { display: inline-flex; }
-    .tooltip-wrap:hover .tooltip-panel,
-    .tooltip-wrap:focus-within .tooltip-panel {
-      opacity: 1;
-      pointer-events: auto;
-      transform: translateY(0);
-    }
-  </style>
 </head>
-<body class="min-h-full text-slate-900 flex flex-col">
+<body class="ws-page min-h-full flex flex-col">
   <!-- Top Bar -->
-  <header class="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
+  <header class="sticky top-0 z-30 ws-topbar">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-      <div class="flex flex-wrap items-center justify-between gap-3 py-3">
+      <div class="flex flex-wrap items-center justify-between gap-4 py-4">
         <!-- Brand -->
-        <a href="/deals" class="flex items-center gap-2.5 group">
-          <div class="w-9 h-9 rounded-lg bg-slate-900 text-white flex items-center justify-center font-semibold text-sm tracking-tight shadow-sm group-hover:bg-slate-800 transition">
+        <a href="/deals" class="flex items-center gap-4 group" style="text-decoration: none;">
+          <div class="ws-monogram">
             WS
           </div>
           <div>
-            <div class="text-sm font-semibold text-slate-900 leading-tight">Wardrobe Scout</div>
-            <div class="text-[11px] text-slate-500 leading-tight">100% Local Price &amp; Fit Engine</div>
+            <div class="ws-wordmark">Wardrobe Scout</div>
+            <div class="ws-text-12 ws-ink-muted">Local Price &amp; Fit Engine</div>
           </div>
         </a>
 
@@ -48,7 +43,7 @@
           {% for key, href, label in tabs %}
           <a
             href="{{ href }}"
-            class="px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap transition {% if active_tab == key %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:text-slate-900 hover:bg-slate-100{% endif %}"
+            class="ws-nav-link {% if active_tab == key %}ws-nav-link-active{% endif %}"
           >
             {{ label }}
           </a>
@@ -56,18 +51,18 @@
         </nav>
 
         <!-- VfM Pill + Sync & Rescore -->
-        <div class="flex items-center gap-2.5">
+        <div class="flex items-center gap-2">
           <div
             id="nav-vfm-weights"
-            class="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-xs text-slate-700 tabular-nums"
+            class="hidden md:inline-flex items-center gap-1 ws-pill ws-pill-neutral ws-tabular"
             title="Learned Value-for-Money weights (Goodness vs Deal)"
           >
-            <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+            <span class="ws-status-dot"></span>
             <span>VfM:</span>
-            <strong class="font-semibold">G {{ "%.0f"|format(weights.w_goodness * 100) }}%</strong>
-            <span class="text-slate-400">/</span>
-            <strong class="font-semibold">D {{ "%.0f"|format(weights.w_deal * 100) }}%</strong>
-            <span class="text-slate-400">({{ weights.n_updates }})</span>
+            <strong class="font-semibold ws-ink-primary">G {{ "%.0f"|format(weights.w_goodness * 100) }}%</strong>
+            <span class="ws-ink-muted">/</span>
+            <strong class="font-semibold ws-ink-primary">D {{ "%.0f"|format(weights.w_deal * 100) }}%</strong>
+            <span class="ws-ink-muted">({{ weights.n_updates }})</span>
           </div>
 
           <form
@@ -75,17 +70,17 @@
             hx-target="#sync-banner"
             hx-swap="innerHTML"
             hx-indicator="#sync-spinner"
-            class="flex items-center gap-1.5"
+            class="flex items-center gap-2"
           >
-            <label class="hidden lg:inline-flex items-center gap-1 text-xs text-slate-500 cursor-pointer select-none mr-1" title="Also fetch fresh listings from whitelisted stores">
-              <input type="checkbox" name="scrape" value="true" class="rounded border-slate-300 text-slate-900 focus:ring-slate-900" />
+            <label class="hidden lg:inline-flex items-center gap-1 ws-text-12 ws-ink-secondary cursor-pointer select-none mr-1" title="Also fetch fresh listings from whitelisted stores">
+              <input type="checkbox" name="scrape" value="true" class="ws-checkbox" />
               <span>Scrape</span>
             </label>
             <button
               type="submit"
-              class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium shadow-sm transition cursor-pointer"
+              class="ws-btn ws-btn-primary ws-btn-sm"
             >
-              <svg id="sync-spinner" class="htmx-indicator animate-spin h-3.5 w-3.5 text-white" viewBox="0 0 24 24" fill="none">
+              <svg id="sync-spinner" class="htmx-indicator animate-spin w-4 h-4" viewBox="0 0 24 24" fill="none">
                 <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                 <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
               </svg>
@@ -98,22 +93,22 @@
   </header>
 
   <!-- Sync Notification Banner -->
-  <div class="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 mt-3">
+  <div class="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 mt-4">
     <div id="sync-banner"></div>
   </div>
 
   <!-- Main Content -->
-  <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5">
+  <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
     {% block content %}{% endblock %}
   </main>
 
   <!-- Global Dupe Drawer / Modal Root -->
   <div id="dupe-modal-root"></div>
 
-  <footer class="border-t border-slate-200 bg-white mt-12 py-4">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-      <span>Wardrobe Scout · 100% Local SQLite + Marqo-FashionSigLIP · Port 8420</span>
-      <span>Privacy mode active: profile &amp; wardrobe data stays on this Mac</span>
+  <footer class="ws-footer mt-12 py-4">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-2 ws-text-12 ws-ink-muted">
+      <span>Wardrobe Scout — Local SQLite and Marqo-FashionSigLIP (Port 8420)</span>
+      <span>Privacy mode active: profile and wardrobe data stays on this Mac</span>
     </div>
   </footer>
 

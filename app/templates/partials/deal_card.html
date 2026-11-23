@@ -3,10 +3,10 @@
 {% set pb = card.pb %}
 <article
   id="deal-card-{{ p.id }}"
-  class="bg-white rounded-2xl border border-slate-200 shadow-xs hover:shadow-md transition flex flex-col overflow-hidden"
+  class="ws-card ws-card-interactive flex flex-col overflow-hidden"
 >
   <!-- Product Image + Bucket & G/D Badges -->
-  <div class="relative aspect-[4/3] bg-slate-100 overflow-hidden">
+  <div class="relative aspect-[4/3] ws-bg-subtle">
     {% if p.image_url %}
     <img
       src="{{ p.image_url }}"
@@ -15,81 +15,81 @@
       class="w-full h-full object-cover object-center"
       onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';"
     />
-    <div class="hidden w-full h-full items-center justify-center text-slate-400 text-xs">
+    <div class="hidden w-full h-full items-center justify-center ws-ink-muted ws-text-12">
       No preview available
     </div>
     {% else %}
-    <div class="w-full h-full flex items-center justify-center text-slate-400 text-xs">
+    <div class="w-full h-full flex items-center justify-center ws-ink-muted ws-text-12">
       No image available
     </div>
     {% endif %}
 
     <!-- Bucket Pill -->
-    <div class="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+    <div class="absolute top-2 left-2 flex items-center gap-1">
       {% if card.bucket == 'Unicorn' %}
-      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-600 text-white shadow-xs">Unicorn</span>
+      <span class="ws-pill ws-pill-unicorn">Unicorn</span>
       {% elif card.bucket == 'Grail' %}
-      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-600 text-white shadow-xs">Grail</span>
+      <span class="ws-pill ws-pill-grail">Grail</span>
       {% elif card.bucket == 'Steal' %}
-      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500 text-white shadow-xs">Steal</span>
+      <span class="ws-pill ws-pill-steal">Steal</span>
       {% else %}
-      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-800/80 text-white backdrop-blur-xs">Standard</span>
+      <span class="ws-pill ws-pill-neutral">Standard</span>
       {% endif %}
 
-      <span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-white/90 text-slate-700 backdrop-blur-xs shadow-xs tabular-nums">
+      <span class="ws-pill ws-bg-surface ws-ink-primary ws-tabular">
         VfM {{ "%.1f"|format(card.vfm_utility) }}
       </span>
     </div>
 
-    <!-- G & D Score Badges with Tooltip Breakdowns -->
-    <div class="absolute top-2.5 right-2.5 flex items-center gap-1.5">
+    <!-- G & D Score Badges with Floating Light Tooltip Breakdowns -->
+    <div class="absolute top-2 right-2 flex items-center gap-1">
       <!-- Goodness Badge -->
       <div class="tooltip-wrap relative" tabindex="0">
-        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-xs font-semibold bg-white/95 text-slate-900 border border-slate-200 shadow-xs tabular-nums cursor-help">
-          <span class="text-indigo-600">G</span> {{ "%.0f"|format(s.goodness_score) }}
+        <span class="ws-pill ws-bg-surface ws-ink-primary ws-tabular cursor-help">
+          <span class="ws-ink-accent font-semibold">G</span> {{ "%.0f"|format(s.goodness_score) }}
         </span>
-        <div class="tooltip-panel opacity-0 pointer-events-none translate-y-1 transition-all duration-150 absolute right-0 top-full mt-1.5 w-52 p-2.5 rounded-xl bg-slate-900 text-white text-[11px] shadow-lg z-20 space-y-1">
-          <div class="font-semibold text-indigo-300 border-b border-slate-700 pb-1">Goodness Breakdown ({{ "%.1f"|format(s.goodness_score) }})</div>
-          <div class="flex justify-between"><span>Visual Similarity</span><span class="tabular-nums">{{ card.subscores.visual }}</span></div>
-          <div class="flex justify-between"><span>Style &amp; Collar</span><span class="tabular-nums">{{ card.subscores.style }}</span></div>
-          <div class="flex justify-between"><span>Fabric &amp; Breathability</span><span class="tabular-nums">{{ card.subscores.fabric }}</span></div>
-          <div class="flex justify-between"><span>Fit Tolerance</span><span class="tabular-nums">{{ card.subscores.fit }}</span></div>
+        <div class="tooltip-panel ws-tooltip-panel opacity-0 pointer-events-none translate-y-1 transition-all duration-150 absolute right-0 top-full mt-2 w-56 p-4 ws-text-12 z-20 space-y-1">
+          <div class="font-semibold ws-ink-accent border-b ws-divider pb-1">Goodness Breakdown ({{ "%.1f"|format(s.goodness_score) }})</div>
+          <div class="flex justify-between ws-ink-secondary"><span>Visual Similarity</span><span class="ws-tabular font-medium ws-ink-primary">{{ card.subscores.visual }}</span></div>
+          <div class="flex justify-between ws-ink-secondary"><span>Style &amp; Collar</span><span class="ws-tabular font-medium ws-ink-primary">{{ card.subscores.style }}</span></div>
+          <div class="flex justify-between ws-ink-secondary"><span>Fabric &amp; Breathability</span><span class="ws-tabular font-medium ws-ink-primary">{{ card.subscores.fabric }}</span></div>
+          <div class="flex justify-between ws-ink-secondary"><span>Fit Tolerance</span><span class="ws-tabular font-medium ws-ink-primary">{{ card.subscores.fit }}</span></div>
           {% if card.subscores.brand_affinity is defined and card.subscores.brand_affinity != 0 %}
-          <div class="flex justify-between border-t border-slate-700 pt-1">
+          <div class="flex justify-between border-t ws-divider pt-1 ws-ink-secondary">
             <span>Brand Affinity</span>
-            <span class="tabular-nums {% if card.subscores.brand_affinity > 0 %}text-emerald-300{% else %}text-rose-300{% endif %}">
+            <span class="ws-tabular font-semibold {% if card.subscores.brand_affinity > 0 %}ws-ink-unicorn{% else %}ws-ink-danger{% endif %}">
               {{ "%+.0f"|format(card.subscores.brand_affinity) }}
             </span>
           </div>
           {% endif %}
           {% if card.subscores.fabric_affinity is defined and card.subscores.fabric_affinity != 0 %}
-          <div class="flex justify-between border-t border-slate-700 pt-1">
+          <div class="flex justify-between border-t ws-divider pt-1 ws-ink-secondary">
             <span>Fabric Feel Affinity</span>
-            <span class="tabular-nums {% if card.subscores.fabric_affinity > 0 %}text-emerald-300{% else %}text-amber-300{% endif %}">
+            <span class="ws-tabular font-semibold {% if card.subscores.fabric_affinity > 0 %}ws-ink-unicorn{% else %}ws-ink-steal{% endif %}">
               {{ "%+.1f"|format(card.subscores.fabric_affinity) }}
             </span>
           </div>
           {% endif %}
           {% if card.subscores.fit_notes_adj is defined and card.subscores.fit_notes_adj != 0 %}
-          <div class="flex justify-between border-t border-slate-700 pt-1">
+          <div class="flex justify-between border-t ws-divider pt-1 ws-ink-secondary">
             <span>Fit Notes Adj.</span>
-            <span class="tabular-nums {% if card.subscores.fit_notes_adj > 0 %}text-emerald-300{% else %}text-amber-300{% endif %}">
+            <span class="ws-tabular font-semibold {% if card.subscores.fit_notes_adj > 0 %}ws-ink-unicorn{% else %}ws-ink-steal{% endif %}">
               {{ "%+.1f"|format(card.subscores.fit_notes_adj) }}
             </span>
           </div>
           {% endif %}
           {% if card.subscores.styling_notes_adj is defined and card.subscores.styling_notes_adj != 0 %}
-          <div class="flex justify-between border-t border-slate-700 pt-1">
+          <div class="flex justify-between border-t ws-divider pt-1 ws-ink-secondary">
             <span>Styling Notes Adj.</span>
-            <span class="tabular-nums {% if card.subscores.styling_notes_adj > 0 %}text-emerald-300{% else %}text-amber-300{% endif %}">
+            <span class="ws-tabular font-semibold {% if card.subscores.styling_notes_adj > 0 %}ws-ink-unicorn{% else %}ws-ink-steal{% endif %}">
               {{ "%+.1f"|format(card.subscores.styling_notes_adj) }}
             </span>
           </div>
           {% endif %}
           {% if card.subscores.learned_rules_g is defined and card.subscores.learned_rules_g != 0 %}
-          <div class="flex justify-between border-t border-slate-700 pt-1">
+          <div class="flex justify-between border-t ws-divider pt-1 ws-ink-secondary">
             <span>Pass Rules Adj.</span>
-            <span class="tabular-nums {% if card.subscores.learned_rules_g > 0 %}text-emerald-300{% else %}text-rose-300{% endif %}">
+            <span class="ws-tabular font-semibold {% if card.subscores.learned_rules_g > 0 %}ws-ink-unicorn{% else %}ws-ink-danger{% endif %}">
               {{ "%+.1f"|format(card.subscores.learned_rules_g) }}
             </span>
           </div>
@@ -99,19 +99,19 @@
 
       <!-- Deal Badge -->
       <div class="tooltip-wrap relative" tabindex="0">
-        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-xs font-semibold bg-white/95 text-slate-900 border border-slate-200 shadow-xs tabular-nums cursor-help">
-          <span class="text-emerald-600">D</span> {{ "%.0f"|format(s.deal_score) }}
+        <span class="ws-pill ws-bg-surface ws-ink-primary ws-tabular cursor-help">
+          <span class="ws-ink-unicorn font-semibold">D</span> {{ "%.0f"|format(s.deal_score) }}
         </span>
-        <div class="tooltip-panel opacity-0 pointer-events-none translate-y-1 transition-all duration-150 absolute right-0 top-full mt-1.5 w-52 p-2.5 rounded-xl bg-slate-900 text-white text-[11px] shadow-lg z-20 space-y-1">
-          <div class="font-semibold text-emerald-300 border-b border-slate-700 pb-1">Deal Breakdown ({{ "%.1f"|format(s.deal_score) }})</div>
-          <div class="flex justify-between"><span>% Off RRP</span><span class="tabular-nums">{{ card.subscores.rrp_discount }}</span></div>
-          <div class="flex justify-between"><span>90-Day Low Proximity</span><span class="tabular-nums">{{ card.subscores.historical_low }}</span></div>
-          <div class="flex justify-between"><span>Student Promo Boost</span><span class="tabular-nums">{{ card.subscores.student_promo }}</span></div>
-          <div class="flex justify-between"><span>Fabric Value Tier</span><span class="tabular-nums">{{ card.subscores.fabric_value }}</span></div>
+        <div class="tooltip-panel ws-tooltip-panel opacity-0 pointer-events-none translate-y-1 transition-all duration-150 absolute right-0 top-full mt-2 w-56 p-4 ws-text-12 z-20 space-y-1">
+          <div class="font-semibold ws-ink-unicorn border-b ws-divider pb-1">Deal Breakdown ({{ "%.1f"|format(s.deal_score) }})</div>
+          <div class="flex justify-between ws-ink-secondary"><span>% Off RRP</span><span class="ws-tabular font-medium ws-ink-primary">{{ card.subscores.rrp_discount }}</span></div>
+          <div class="flex justify-between ws-ink-secondary"><span>90-Day Low Proximity</span><span class="ws-tabular font-medium ws-ink-primary">{{ card.subscores.historical_low }}</span></div>
+          <div class="flex justify-between ws-ink-secondary"><span>Student Promo Boost</span><span class="ws-tabular font-medium ws-ink-primary">{{ card.subscores.student_promo }}</span></div>
+          <div class="flex justify-between ws-ink-secondary"><span>Fabric Value Tier</span><span class="ws-tabular font-medium ws-ink-primary">{{ card.subscores.fabric_value }}</span></div>
           {% if card.subscores.learned_rules_d is defined and card.subscores.learned_rules_d != 0 %}
-          <div class="flex justify-between border-t border-slate-700 pt-1">
+          <div class="flex justify-between border-t ws-divider pt-1 ws-ink-secondary">
             <span>Price Rule Adj.</span>
-            <span class="tabular-nums {% if card.subscores.learned_rules_d > 0 %}text-emerald-300{% else %}text-rose-300{% endif %}">
+            <span class="ws-tabular font-semibold {% if card.subscores.learned_rules_d > 0 %}ws-ink-unicorn{% else %}ws-ink-danger{% endif %}">
               {{ "%+.1f"|format(card.subscores.learned_rules_d) }}
             </span>
           </div>
@@ -122,16 +122,16 @@
   </div>
 
   <!-- Card Body -->
-  <div class="p-4 flex-1 flex flex-col justify-between gap-3">
+  <div class="p-4 sm:p-6 flex-1 flex flex-col justify-between gap-4">
     <div class="space-y-2">
-      <div class="flex items-center justify-between gap-2 text-[11px] text-slate-500">
-        <span class="font-semibold uppercase tracking-wider text-slate-600 truncate">
+      <div class="flex items-center justify-between gap-2 ws-text-12 ws-ink-secondary">
+        <span class="font-semibold ws-ink-primary truncate">
           {{ p.brand or p.source_name }}
         </span>
         <span class="truncate">{{ p.category.replace('_', ' ') if p.category else 'other' }}</span>
       </div>
 
-      <h2 class="text-sm font-semibold text-slate-900 leading-snug line-clamp-2">
+      <h2 class="ws-text-16 font-semibold ws-ink-primary line-clamp-2">
         <a href="{{ p.url }}" target="_blank" rel="noopener noreferrer" class="hover:underline">
           {{ p.title }}
         </a>
@@ -139,31 +139,31 @@
 
       {% if card.match_reason %}
       <div
-        class="px-2.5 py-1.5 rounded-xl bg-indigo-50/80 border border-indigo-100 text-[11px] text-indigo-900 leading-snug flex items-start gap-1.5"
+        class="ws-match-callout flex items-start gap-2"
         data-match-reason
         title="Why This Matched"
       >
-        <span class="text-indigo-500 shrink-0 mt-0.5" aria-hidden="true">✦</span>
+        <span class="ws-ink-accent shrink-0" aria-hidden="true">✦</span>
         <span>{{ card.match_reason }}</span>
       </div>
       {% endif %}
 
       <!-- Sticker Price vs Effective Student Price -->
-      <div class="pt-1 flex flex-wrap items-baseline gap-2 tabular-nums">
+      <div class="pt-1 flex flex-wrap items-baseline gap-2 ws-tabular">
         {% if pb.student_code_applied %}
-          <span class="text-lg font-bold text-emerald-700">£{{ "%.2f"|format(pb.effective_price) }}</span>
-          <span class="text-xs text-slate-500">Sticker £{{ "%.2f"|format(pb.sticker_price) }}</span>
+          <span class="ws-text-20 font-bold ws-ink-unicorn">£{{ "%.2f"|format(pb.effective_price) }}</span>
+          <span class="ws-text-12 ws-ink-secondary">Sticker £{{ "%.2f"|format(pb.sticker_price) }}</span>
           {% if pb.rrp > pb.sticker_price %}
-          <span class="text-xs text-slate-400 line-through">£{{ "%.2f"|format(pb.rrp) }}</span>
+          <span class="ws-text-12 ws-ink-muted line-through">£{{ "%.2f"|format(pb.rrp) }}</span>
           {% endif %}
-          <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
+          <span class="ws-pill ws-pill-unicorn">
             -{{ "%.0f"|format(pb.student_discount_pct) }}% {{ pb.student_portal or 'Student' }}
           </span>
         {% else %}
-          <span class="text-lg font-bold text-slate-900">£{{ "%.2f"|format(pb.sticker_price) }}</span>
+          <span class="ws-text-20 font-bold ws-ink-primary">£{{ "%.2f"|format(pb.sticker_price) }}</span>
           {% if pb.rrp > pb.sticker_price %}
-          <span class="text-xs text-slate-400 line-through">£{{ "%.2f"|format(pb.rrp) }}</span>
-          <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium">
+          <span class="ws-text-12 ws-ink-muted line-through">£{{ "%.2f"|format(pb.rrp) }}</span>
+          <span class="ws-pill ws-pill-neutral">
             -{{ "%.0f"|format(pb.rrp_discount_pct) }}% RRP
           </span>
           {% endif %}
@@ -172,16 +172,16 @@
 
       <!-- Fabric & Sizes Meta -->
       {% if p.fabric or p.sizes_available %}
-      <div class="text-[11px] text-slate-500 space-y-0.5">
+      <div class="ws-text-12 ws-ink-secondary space-y-1">
         {% if p.fabric %}
-        <div class="truncate" title="{{ p.fabric }}"><span class="font-medium text-slate-600">Fabric:</span> {{ p.fabric }}</div>
+        <div class="truncate" title="{{ p.fabric }}"><span class="font-medium ws-ink-primary">Fabric:</span> {{ p.fabric }}</div>
         {% endif %}
         {% if p.sizes_available %}
         <div class="truncate">
-          <span class="font-medium text-slate-600">Sizes:</span>
+          <span class="font-medium ws-ink-primary">Sizes:</span>
           {{ p.sizes_available[:6]|join(', ') }}{% if p.sizes_available|length > 6 %} +{{ p.sizes_available|length - 6 }}{% endif %}
           {% if card.matching_sizes %}
-          <span class="text-emerald-700 font-medium">(Fits: {{ card.matching_sizes[:3]|join(', ') }})</span>
+          <span class="ws-ink-unicorn font-medium">(Fits: {{ card.matching_sizes[:3]|join(', ') }})</span>
           {% endif %}
         </div>
         {% endif %}
@@ -192,29 +192,29 @@
       {% if card.badges or card.is_oos or card.is_size_mismatch or card.is_hidden %}
       <div class="flex flex-wrap gap-1 pt-1">
         {% if card.is_owned %}
-        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">Owned</span>
+        <span class="ws-pill ws-pill-grail">Owned</span>
         {% elif card.is_saved %}
-        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200">Saved</span>
+        <span class="ws-pill ws-pill-grail">Saved</span>
         {% elif card.last_action == 'pass' %}
-        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-200 text-slate-700 border border-slate-300">Passed</span>
+        <span class="ws-pill ws-pill-neutral">Passed</span>
         {% endif %}
         {% if card.is_oos %}
-        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200">Out of Stock</span>
+        <span class="ws-pill ws-pill-danger">Out of Stock</span>
         {% endif %}
         {% if card.is_size_mismatch %}
-        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">Other Sizes</span>
+        <span class="ws-pill ws-pill-steal">Other Sizes</span>
         {% endif %}
         {% for badge in card.badges %}
           {% if 'Disliked' in badge or 'Avoided' in badge or 'Pass Rule' in badge %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200">{{ badge }}</span>
+          <span class="ws-pill ws-pill-danger">{{ badge }}</span>
           {% elif 'Loved' in badge or 'Preferred Trait' in badge %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">{{ badge }}</span>
+          <span class="ws-pill ws-pill-grail">{{ badge }}</span>
           {% elif 'Warm' in badge or 'Check Thigh' in badge or 'Caution' in badge or '(Fit Note)' in badge or 'Price Rule' in badge %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">{{ badge }}</span>
+          <span class="ws-pill ws-pill-steal">{{ badge }}</span>
           {% elif 'Liked' in badge or 'Breathable' in badge or 'Thigh-Friendly' in badge or '90-Day Low' in badge or 'Student' in badge or 'Comfort Note' in badge or 'Matches Styling Note' in badge %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">{{ badge }}</span>
+          <span class="ws-pill ws-pill-unicorn">{{ badge }}</span>
           {% else %}
-          <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-700 border border-slate-200">{{ badge }}</span>
+          <span class="ws-pill ws-pill-neutral">{{ badge }}</span>
           {% endif %}
         {% endfor %}
       </div>
@@ -222,23 +222,23 @@
 
       <!-- Grouped Colourway Variants Pill -->
       {% if card.sibling_colourways %}
-      <details class="pt-1 group">
-        <summary class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 cursor-pointer list-none select-none">
+      <details class="relative pt-1 group">
+        <summary class="ws-pill ws-pill-neutral cursor-pointer list-none select-none">
           <span>+{{ card.sibling_colourways|length }} colourway{% if card.sibling_colourways|length != 1 %}s{% endif %}</span>
-          <span class="text-slate-400">▾</span>
+          <span class="ws-ink-muted">▾</span>
         </summary>
-        <ul class="mt-1.5 space-y-1 rounded-lg bg-slate-50 border border-slate-200 p-2 text-[11px]">
+        <ul class="ws-popover-panel mt-2 space-y-1 p-2 ws-text-12">
           {% for sib in card.sibling_colourways %}
           <li class="flex items-center justify-between gap-2">
             <a
               href="{{ sib.url }}"
               target="_blank"
               rel="noopener noreferrer"
-              class="text-slate-700 hover:text-slate-900 hover:underline truncate {% if not sib.in_stock %}line-through opacity-60{% endif %}"
+              class="ws-ink-secondary hover:underline truncate {% if not sib.in_stock %}line-through opacity-60{% endif %}"
             >
               {{ sib.colour }}
             </a>
-            <span class="tabular-nums font-medium text-slate-800 shrink-0">£{{ "%.2f"|format(sib.effective_price) }}</span>
+            <span class="ws-tabular font-medium ws-ink-primary shrink-0">£{{ "%.2f"|format(sib.effective_price) }}</span>
           </li>
           {% endfor %}
         </ul>

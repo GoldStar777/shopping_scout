@@ -4,59 +4,54 @@
 {% block content %}
 <div class="space-y-8">
   <!-- Editorial Studio Header -->
-  <section class="relative overflow-hidden rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
+  <section class="ws-card p-6">
     <div class="flex flex-wrap items-end justify-between gap-4">
-      <div class="max-w-2xl space-y-1.5">
-        <div class="inline-flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-500">
-          <span class="w-1.5 h-1.5 rounded-full bg-slate-900"></span>
-          <span>Curation &amp; Feed Intelligence</span>
-        </div>
-        <h1 class="text-2xl font-semibold tracking-tight text-slate-900">
+      <div class="max-w-2xl space-y-2">
+        <h1 class="ws-heading-36">
           Brands &amp; Sources Studio
         </h1>
-        <p class="text-sm text-slate-600 leading-relaxed">
+        <p class="ws-text-14 ws-ink-secondary">
           Shape what appears in Daily Deals by pinning preferred brands or sub-ranges, inspecting why each brand surfaces, monitoring live retailer feeds, and pruning learned Pass rules.
         </p>
       </div>
-      <div id="studio-summary-bar" class="flex flex-wrap items-center gap-2 tabular-nums">
-        <div class="px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-right">
-          <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Pinned Rules</div>
-          <div id="stat-pinned-count" class="text-lg font-bold text-slate-900">{{ summary.pinned_count }}</div>
+      <div id="studio-summary-bar" class="flex flex-wrap items-center gap-2 ws-tabular">
+        <div class="ws-panel px-4 py-2 text-right">
+          <div class="ws-text-12 font-medium ws-ink-secondary">Pinned Rules</div>
+          <div id="stat-pinned-count" class="ws-text-20 font-bold ws-ink-primary">{{ summary.pinned_count }}</div>
         </div>
-        <div class="px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-right">
-          <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Active Sources</div>
-          <div id="stat-sources-count" class="text-lg font-bold text-slate-900">{{ summary.active_sources }}<span class="text-xs font-normal text-slate-400">/{{ summary.total_sources }}</span></div>
+        <div class="ws-panel px-4 py-2 text-right">
+          <div class="ws-text-12 font-medium ws-ink-secondary">Active Sources</div>
+          <div id="stat-sources-count" class="ws-text-20 font-bold ws-ink-primary">{{ summary.active_sources }}<span class="ws-text-12 font-normal ws-ink-muted">/{{ summary.total_sources }}</span></div>
         </div>
-        <div class="px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-right">
-          <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Live Stock</div>
-          <div id="stat-live-deals" class="text-lg font-bold text-emerald-700">{{ summary.live_deals_total }}</div>
+        <div class="ws-panel px-4 py-2 text-right">
+          <div class="ws-text-12 font-medium ws-ink-secondary">Live Stock</div>
+          <div id="stat-live-deals" class="ws-text-20 font-bold ws-ink-unicorn">{{ summary.live_deals_total }}</div>
         </div>
-        <div class="px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-right">
-          <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Pass Rules</div>
-          <div id="stat-rules-count" class="text-lg font-bold text-slate-900">{{ summary.learned_rules_count }}</div>
+        <div class="ws-panel px-4 py-2 text-right">
+          <div class="ws-text-12 font-medium ws-ink-secondary">Pass Rules</div>
+          <div id="stat-rules-count" class="ws-text-20 font-bold ws-ink-primary">{{ summary.learned_rules_count }}</div>
         </div>
       </div>
     </div>
   </section>
 
   <!-- Section 1: Add Brand or Sub-Range (Smart AI Resolver) -->
-  <section id="section-add-brand" class="rounded-2xl border border-slate-900/15 bg-white p-6 shadow-xs space-y-4">
-    <div class="flex flex-wrap items-start justify-between gap-3">
+  <section id="section-add-brand" class="ws-card p-6 space-y-4">
+    <div class="flex flex-wrap items-start justify-between gap-4">
       <div>
-        <div class="text-[11px] font-semibold uppercase tracking-[0.12em] text-indigo-700">01 · Smart AI Resolver</div>
-        <h2 class="text-lg font-semibold text-slate-900 mt-0.5">Add Brand or Sub-Range</h2>
-        <p class="text-xs text-slate-500 mt-0.5">
+        <h2 class="ws-heading-20">Add Brand or Sub-Range</h2>
+        <p class="ws-text-12 ws-ink-secondary mt-1">
           Type any plain-English label — parent brands and diffusion sub-ranges normalize automatically and immediately re-score matching items.
         </p>
       </div>
-      <div class="flex flex-wrap items-center gap-1.5">
-        <span class="text-[11px] text-slate-400 mr-1">Try:</span>
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="ws-text-12 ws-ink-muted">Try:</span>
         {% for sample in ['M&S Autograph', 'uniqlo airism', 'Percival', 'Nike ACG', 'Wax London'] %}
         <button
           type="button"
           onclick="fillBrandSample(this.dataset.sample)"
           data-sample="{{ sample }}"
-          class="px-2.5 py-1 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-900 hover:text-white hover:border-slate-900 text-[11px] font-medium text-slate-700 transition cursor-pointer"
+          class="ws-pill ws-pill-neutral cursor-pointer transition hover:border-[var(--ws-border-strong)]"
         >
           {{ sample }}
         </button>
@@ -64,7 +59,7 @@
       </div>
     </div>
 
-    <form id="brand-resolver-form" onsubmit="submitAddBrand(event)" class="grid grid-cols-1 lg:grid-cols-12 gap-3 items-center">
+    <form id="brand-resolver-form" onsubmit="submitAddBrand(event)" class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
       <div class="lg:col-span-5">
         <label for="brand-resolver-input" class="sr-only">Brand or Sub-Range</label>
         <input
@@ -74,33 +69,33 @@
           required
           autocomplete="off"
           placeholder="e.g. M&amp;S Autograph, uniqlo airism, Wax London, Nike ACG..."
-          class="w-full px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900 focus:border-slate-900"
+          class="ws-input ws-text-14"
         />
       </div>
 
-      <div class="lg:col-span-3 flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200">
+      <div class="lg:col-span-3 ws-panel flex items-center gap-1 p-1" style="border-radius: var(--ws-radius-control);">
         <label class="flex-1 cursor-pointer">
           <input type="radio" name="affinity" value="love" checked class="sr-only peer" />
-          <div class="text-center py-1.5 px-2.5 rounded-lg text-xs font-semibold text-slate-600 peer-checked:bg-slate-900 peer-checked:text-white peer-checked:shadow-xs transition">
+          <div class="text-center py-2 px-2 rounded-[6px] ws-text-12 font-semibold ws-ink-secondary peer-checked:bg-[#1B2A4A] peer-checked:text-white transition">
             Love (+12 G)
           </div>
         </label>
         <label class="flex-1 cursor-pointer">
           <input type="radio" name="affinity" value="like" class="sr-only peer" />
-          <div class="text-center py-1.5 px-2.5 rounded-lg text-xs font-semibold text-slate-600 peer-checked:bg-emerald-700 peer-checked:text-white peer-checked:shadow-xs transition">
+          <div class="text-center py-2 px-2 rounded-[6px] ws-text-12 font-semibold ws-ink-secondary peer-checked:bg-[#1E4D3B] peer-checked:text-white transition">
             Like (+6 G)
           </div>
         </label>
       </div>
 
       <div class="lg:col-span-2">
-        <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none px-1">
+        <label class="inline-flex items-center gap-2 ws-text-12 font-medium ws-ink-secondary cursor-pointer select-none px-1">
           <input
             id="brand-add-source-toggle"
             type="checkbox"
             name="add_source"
             value="true"
-            class="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+            class="ws-checkbox"
           />
           <span>Also discover &amp; scrape UK sale feed</span>
         </label>
@@ -110,9 +105,9 @@
         <button
           id="brand-resolver-submit"
           type="submit"
-          class="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold tracking-wide shadow-xs transition cursor-pointer"
+          class="ws-btn ws-btn-primary w-full"
         >
-          <svg id="brand-resolver-spinner" class="hidden animate-spin h-3.5 w-3.5 text-white" viewBox="0 0 24 24" fill="none">
+          <svg id="brand-resolver-spinner" class="hidden animate-spin w-4 h-4" viewBox="0 0 24 24" fill="none">
             <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
             <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
           </svg>
@@ -122,20 +117,19 @@
     </form>
 
     <!-- Confirmation Toast / Resolution Readout -->
-    <div id="brand-add-toast" class="hidden rounded-xl border p-4 text-xs transition-all"></div>
+    <div id="brand-add-toast" class="hidden ws-alert transition-all"></div>
   </section>
 
   <!-- Section 2: Your Preferred & Surfaced Brands (Why Each Brand Is Shown) -->
   <section id="section-preferred-brands" class="space-y-4">
     <div class="flex flex-wrap items-end justify-between gap-2">
       <div>
-        <div class="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-500">02 · Brand Directory</div>
-        <h2 class="text-lg font-semibold text-slate-900 mt-0.5">Your Preferred &amp; Surfaced Brands (Why Each Brand Is Shown)</h2>
-        <p class="text-xs text-slate-500">
-          Combines your pinned <code>profile.yaml</code> affinities, brands owned in My Wardrobe, and active live catalog deals.
+        <h2 class="ws-heading-20">Your Preferred &amp; Surfaced Brands (Why Each Brand Is Shown)</h2>
+        <p class="ws-text-12 ws-ink-secondary mt-1">
+          Combines your pinned <code class="ws-inline-code">profile.yaml</code> affinities, brands owned in My Wardrobe, and active live catalog deals.
         </p>
       </div>
-      <span class="px-3 py-1 rounded-full bg-white border border-slate-200 text-xs font-medium text-slate-700 tabular-nums">
+      <span class="ws-pill ws-pill-neutral ws-tabular">
         {{ preferred_brands|length }} brand{{ '' if preferred_brands|length == 1 else 's' }}
       </span>
     </div>
@@ -144,28 +138,28 @@
       {% if preferred_brands %}
         {% for b in preferred_brands %}
         <article
-          class="rounded-2xl border bg-white p-5 shadow-xs flex flex-col justify-between gap-4 transition hover:border-slate-300 {% if b.is_pinned and b.sentiment == 'love' %}border-indigo-200/90{% elif b.is_pinned and b.sentiment == 'like' %}border-emerald-200/90{% elif b.is_pinned and b.sentiment == 'dislike' %}border-rose-200/90{% else %}border-slate-200{% endif %}"
+          class="ws-card ws-card-interactive p-6 flex flex-col justify-between gap-4"
         >
-          <div class="space-y-3">
+          <div class="space-y-4">
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <h3 class="text-base font-semibold text-slate-900 tracking-tight">{{ b.brand }}</h3>
+                <div class="flex flex-wrap items-center gap-2">
+                  <h3 class="ws-text-16 font-semibold ws-ink-primary">{{ b.brand }}</h3>
                   {% if b.sub_range %}
-                  <span class="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[10px] font-semibold tracking-wide">
+                  <span class="ws-pill ws-pill-accent">
                     {{ b.sub_range }}
                   </span>
                   {% endif %}
                 </div>
                 {% if b.notes %}
-                <p class="text-xs text-slate-500 mt-1 line-clamp-2 leading-relaxed">{{ b.notes }}</p>
+                <p class="ws-text-12 ws-ink-secondary mt-1 line-clamp-2">{{ b.notes }}</p>
                 {% endif %}
               </div>
 
               {% if b.student_discount %}
               <span
-                class="shrink-0 px-2 py-0.5 rounded-full text-[10px] font-semibold border {% if b.student_discount.portal_active %}bg-emerald-50 border-emerald-200 text-emerald-800{% else %}bg-slate-100 border-slate-200 text-slate-500{% endif %}"
-                title="{{ b.student_discount.portal }} · {{ 'Stacks on sale' if b.student_discount.applies_to_sale else 'Full-price only' }}"
+                class="ws-pill shrink-0 {% if b.student_discount.portal_active %}ws-pill-unicorn{% else %}ws-pill-neutral{% endif %}"
+                title="{{ b.student_discount.portal }} — {{ 'Stacks on sale' if b.student_discount.applies_to_sale else 'Full-price only' }}"
               >
                 -{{ "%g"|format(b.student_discount.discount_pct) }}% {{ b.student_discount.portal.split('/')[0]|trim }}
               </span>
@@ -173,25 +167,25 @@
             </div>
 
             <!-- Why Shown Pills -->
-            <div class="flex flex-wrap items-center gap-1.5">
+            <div class="flex flex-wrap items-center gap-1">
               {% for pill in b.why_pills %}
-              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium tabular-nums {% if pill.tone == 'indigo' %}bg-indigo-50 text-indigo-800 border border-indigo-200{% elif pill.tone == 'emerald' %}bg-emerald-50 text-emerald-800 border border-emerald-200{% elif pill.tone == 'rose' %}bg-rose-50 text-rose-800 border border-rose-200{% elif pill.tone == 'amber' %}bg-amber-50 text-amber-800 border border-amber-200{% else %}bg-slate-100 text-slate-700 border border-slate-200{% endif %}">
+              <span class="ws-pill ws-tabular {% if pill.tone == 'indigo' %}ws-pill-grail{% elif pill.tone == 'emerald' %}ws-pill-unicorn{% elif pill.tone == 'rose' %}ws-pill-danger{% elif pill.tone == 'amber' %}ws-pill-steal{% else %}ws-pill-neutral{% endif %}">
                 {{ pill.text }}
               </span>
               {% endfor %}
             </div>
           </div>
 
-          <div class="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
-            <div class="text-[11px] text-slate-500 tabular-nums">
+          <div class="pt-4 border-t ws-divider flex items-center justify-between gap-2 ws-text-12">
+            <div class="ws-ink-secondary ws-tabular">
               {% if b.avg_goodness is not none %}
-                Avg Goodness: <strong class="text-slate-900 font-semibold">{{ "%.1f"|format(b.avg_goodness) }}</strong>
+                Avg Goodness: <strong class="ws-ink-primary font-semibold">{{ "%.1f"|format(b.avg_goodness) }}</strong>
               {% else %}
                 <span>No live catalog items yet</span>
               {% endif %}
             </div>
 
-            <div class="flex items-center gap-1.5">
+            <div class="flex items-center gap-1">
               {% if b.is_pinned %}
                 {% if b.sentiment != 'love' %}
                 <button
@@ -200,7 +194,7 @@
                   data-brand="{{ b.brand }}"
                   data-sub-range="{{ b.sub_range }}"
                   data-affinity="love"
-                  class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[11px] font-medium cursor-pointer transition"
+                  class="ws-btn ws-btn-secondary ws-btn-sm"
                 >
                   Boost Love (+12)
                 </button>
@@ -212,7 +206,7 @@
                   data-brand="{{ b.brand }}"
                   data-sub-range="{{ b.sub_range }}"
                   data-affinity="like"
-                  class="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[11px] font-medium cursor-pointer transition"
+                  class="ws-btn ws-btn-secondary ws-btn-sm"
                 >
                   Set Like (+6)
                 </button>
@@ -222,7 +216,7 @@
                   onclick="removeBrandAffinity(this)"
                   data-brand="{{ b.brand }}"
                   data-sub-range="{{ b.sub_range }}"
-                  class="px-2.5 py-1 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 text-[11px] font-medium cursor-pointer transition"
+                  class="ws-btn ws-btn-danger ws-btn-sm"
                 >
                   Remove
                 </button>
@@ -233,7 +227,7 @@
                   data-brand="{{ b.brand }}"
                   data-sub-range=""
                   data-affinity="love"
-                  class="px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-medium cursor-pointer transition"
+                  class="ws-btn ws-btn-primary ws-btn-sm"
                 >
                   + Pin Love
                 </button>
@@ -243,7 +237,7 @@
                   data-brand="{{ b.brand }}"
                   data-sub-range=""
                   data-affinity="like"
-                  class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-medium cursor-pointer transition"
+                  class="ws-btn ws-btn-secondary ws-btn-sm"
                 >
                   + Pin Like
                 </button>
@@ -253,7 +247,7 @@
         </article>
         {% endfor %}
       {% else %}
-      <div class="col-span-full rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
+      <div class="col-span-full ws-card border-dashed p-8 text-center ws-text-14 ws-ink-secondary">
         No pinned or catalog brands yet. Add your first brand or sub-range above.
       </div>
       {% endif %}
@@ -264,70 +258,69 @@
   <section id="section-sources-health" class="space-y-4">
     <div class="flex flex-wrap items-end justify-between gap-2">
       <div>
-        <div class="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-500">03 · Ingestion Pipeline</div>
-        <h2 class="text-lg font-semibold text-slate-900 mt-0.5">Scraped Websites &amp; Feed Health</h2>
-        <p class="text-xs text-slate-500">
-          Every whitelisted UK retailer feed in <code>config/sources.yaml</code> with live inventory, average Goodness, and instant scrape triggers.
+        <h2 class="ws-heading-20">Scraped Websites &amp; Feed Health</h2>
+        <p class="ws-text-12 ws-ink-secondary mt-1">
+          Every whitelisted UK retailer feed in <code class="ws-inline-code">config/sources.yaml</code> with live inventory, average Goodness, and instant scrape triggers.
         </p>
       </div>
-      <a href="/profile" class="text-xs font-medium text-slate-600 hover:text-slate-900 underline underline-offset-4">
+      <a href="/profile" class="ws-text-12 font-medium ws-ink-accent underline underline-offset-4">
         Edit raw YAML &amp; cross-gender rules →
       </a>
     </div>
 
     <div id="sources-health-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
       {% for src in source_cards %}
-      <article class="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs flex flex-col justify-between gap-4 {% if not src.enabled or src.is_blocked %}opacity-80 bg-slate-50/70{% endif %}">
-        <div class="space-y-3">
+      <article class="ws-card ws-card-interactive p-6 flex flex-col justify-between gap-4 {% if not src.enabled or src.is_blocked %}opacity-80 ws-bg-subtle{% endif %}">
+        <div class="space-y-4">
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0">
-              <h3 class="text-sm font-semibold text-slate-900 truncate">{{ src.name }}</h3>
+              <h3 class="ws-text-14 font-semibold ws-ink-primary truncate">{{ src.name }}</h3>
               <a
                 href="{{ src.url }}"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="text-[11px] text-slate-500 hover:text-slate-900 truncate block mt-0.5"
+                class="ws-text-12 ws-ink-secondary hover:underline truncate block mt-1"
               >
                 {{ src.domain }} ↗
               </a>
             </div>
-            <span class="shrink-0 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border {% if src.status == 'active' %}bg-emerald-50 border-emerald-200 text-emerald-800{% elif src.status == 'blocked' %}bg-rose-50 border-rose-200 text-rose-800{% elif src.status == 'disabled' %}bg-slate-100 border-slate-200 text-slate-500{% else %}bg-amber-50 border-amber-200 text-amber-800{% endif %}">
+            <span class="ws-pill shrink-0 {% if src.status == 'active' %}ws-pill-unicorn{% elif src.status == 'blocked' %}ws-pill-danger{% elif src.status == 'disabled' %}ws-pill-neutral{% else %}ws-pill-steal{% endif %}">
               {{ src.status_label }}
             </span>
           </div>
 
-          <div class="flex flex-wrap items-center gap-1.5">
-            <span class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-medium">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="ws-pill ws-pill-neutral">
               {{ src.tier_label }}
             </span>
-            <span class="px-2 py-0.5 rounded-md text-[10px] font-semibold {% if src.scrape_method == 'Shopify JSON' %}bg-indigo-50 text-indigo-700 border border-indigo-200{% else %}bg-slate-50 text-slate-600 border border-slate-200{% endif %}">
+            <span class="ws-pill {% if src.scrape_method == 'Shopify JSON' %}ws-pill-grail{% else %}ws-pill-neutral{% endif %}">
               {{ src.scrape_method }}
             </span>
           </div>
 
-          <div class="grid grid-cols-3 gap-2 pt-1 tabular-nums">
-            <div class="rounded-xl bg-slate-50 border border-slate-200/70 px-2.5 py-2">
-              <div class="text-[10px] text-slate-500">In Stock</div>
-              <div class="text-sm font-bold text-slate-900">{{ src.live_in_stock_count }}</div>
+          <div class="grid grid-cols-3 gap-2 pt-1 ws-tabular">
+            <div class="ws-panel px-2 py-2">
+              <div class="ws-text-12 ws-ink-secondary">In Stock</div>
+              <div class="ws-text-14 font-bold ws-ink-primary">{{ src.live_in_stock_count }}</div>
             </div>
-            <div class="rounded-xl bg-slate-50 border border-slate-200/70 px-2.5 py-2">
-              <div class="text-[10px] text-slate-500">Avg G</div>
-              <div class="text-sm font-bold text-slate-900">{{ "%.1f"|format(src.avg_goodness) if src.avg_goodness is not none else "—" }}</div>
+            <div class="ws-panel px-2 py-2">
+              <div class="ws-text-12 ws-ink-secondary">Avg G</div>
+              <div class="ws-text-14 font-bold ws-ink-primary">{{ "%.1f"|format(src.avg_goodness) if src.avg_goodness is not none else "—" }}</div>
             </div>
-            <div class="rounded-xl bg-slate-50 border border-slate-200/70 px-2.5 py-2">
-              <div class="text-[10px] text-slate-500">Last Scrape</div>
-              <div class="text-[11px] font-semibold text-slate-800 truncate">{{ src.last_scraped }}</div>
+            <div class="ws-panel px-2 py-2">
+              <div class="ws-text-12 ws-ink-secondary">Last Scrape</div>
+              <div class="ws-text-12 font-semibold ws-ink-primary truncate">{{ src.last_scraped }}</div>
             </div>
           </div>
         </div>
 
-        <div class="pt-3 border-t border-slate-100 space-y-2">
+        <div class="pt-4 border-t ws-divider space-y-2">
           <div class="flex items-center justify-between gap-2">
             <button
               type="button"
               onclick="toggleSource(this)"
               data-name="{{ src.name }}"
-              class="px-3 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition {% if src.enabled %}border-slate-200 bg-white hover:bg-slate-100 text-slate-700{% else %}border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800{% endif %}"
+              class="ws-btn ws-btn-sm {% if src.enabled %}ws-btn-secondary{% else %}ws-btn-primary{% endif %}"
             >
               {{ 'Disable' if src.enabled else 'Enable' }}
             </button>
@@ -335,12 +328,12 @@
               type="button"
               onclick="scrapeSourceNow(this)"
               data-name="{{ src.name }}"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-[11px] font-medium cursor-pointer transition"
+              class="ws-btn ws-btn-primary ws-btn-sm"
             >
               <span>Scrape Now</span>
             </button>
           </div>
-          <div class="source-action-note hidden text-[11px] text-slate-600"></div>
+          <div class="source-action-note hidden ws-text-12 ws-ink-secondary"></div>
         </div>
       </article>
       {% endfor %}
@@ -348,51 +341,50 @@
   </section>
 
   <!-- Section 4: Active Pass & Teach Rules (LearnedPreferenceRule) -->
-  <section id="section-learned-rules" class="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs space-y-4">
+  <section id="section-learned-rules" class="ws-card p-6 space-y-4">
     <div class="flex flex-wrap items-end justify-between gap-2">
       <div>
-        <div class="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-500">04 · Feedback Memory</div>
-        <h2 class="text-lg font-semibold text-slate-900 mt-0.5">Active Pass &amp; Teach Rules</h2>
-        <p class="text-xs text-slate-500">
+        <h2 class="ws-heading-20">Active Pass &amp; Teach Rules</h2>
+        <p class="ws-text-12 ws-ink-secondary mt-1">
           Plain-English preference rules learned automatically from your Pass feedback. Remove any rule to immediately restore affected items' Goodness scores.
         </p>
       </div>
-      <span id="learned-rules-badge" class="px-3 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-medium tabular-nums">
+      <span id="learned-rules-badge" class="ws-pill ws-pill-neutral ws-tabular">
         {{ learned_rules|length }} active rule{{ '' if learned_rules|length == 1 else 's' }}
       </span>
     </div>
 
-    <div id="learned-rules-list" class="divide-y divide-slate-100">
+    <div id="learned-rules-list" class="divide-y ws-divider">
       {% if learned_rules %}
         {% for rule in learned_rules %}
         <div
           id="learned-rule-row-{{ rule.id }}"
-          class="py-3 flex flex-wrap items-center justify-between gap-3"
+          class="py-4 flex flex-wrap items-center justify-between gap-4"
         >
-          <div class="flex flex-wrap items-center gap-2.5 min-w-0">
-            <span class="px-2.5 py-0.5 rounded-md text-[11px] font-semibold {% if rule.weight > 0 %}bg-emerald-50 text-emerald-800 border border-emerald-200{% else %}bg-rose-50 text-rose-800 border border-rose-200{% endif %}">
+          <div class="flex flex-wrap items-center gap-2 min-w-0">
+            <span class="ws-pill {% if rule.weight > 0 %}ws-pill-unicorn{% else %}ws-pill-danger{% endif %}">
               {{ rule.type_label }}
             </span>
-            <span class="text-sm font-semibold text-slate-900">{{ rule.target_value }}</span>
-            <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[11px] font-semibold tabular-nums">
+            <span class="ws-text-14 font-semibold ws-ink-primary">{{ rule.target_value }}</span>
+            <span class="ws-pill ws-pill-neutral ws-tabular">
               {{ "%+.1f"|format(rule.weight) }} G
             </span>
             {% if rule.source_text %}
-            <span class="text-xs text-slate-500 italic">
+            <span class="ws-text-12 ws-ink-secondary italic">
               “{{ rule.source_text }}”
             </span>
             {% endif %}
           </div>
-          <div class="flex items-center gap-3 shrink-0">
+          <div class="flex items-center gap-4 shrink-0">
             {% if rule.created_label %}
-            <span class="text-[11px] text-slate-400 tabular-nums">{{ rule.created_label }}</span>
+            <span class="ws-text-12 ws-ink-muted ws-tabular">{{ rule.created_label }}</span>
             {% endif %}
             <button
               type="button"
               onclick="deleteLearnedRule({{ rule.id }})"
               aria-label="Remove learned rule {{ rule.target_value }}"
               title="Remove rule and re-score products"
-              class="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-200 text-slate-500 hover:text-rose-700 text-sm font-semibold flex items-center justify-center cursor-pointer transition"
+              class="ws-btn ws-btn-danger ws-btn-sm"
             >
               ×
             </button>
@@ -400,7 +392,7 @@
         </div>
         {% endfor %}
       {% else %}
-      <div id="learned-rules-empty" class="py-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
+      <div id="learned-rules-empty" class="ws-card border-dashed py-6 text-center ws-text-12 ws-ink-secondary">
         No active Pass &amp; Teach rules yet. Use <strong>Pass &amp; Teach</strong> on any Daily Deals card to teach Wardrobe Scout what to avoid or prefer.
       </div>
       {% endif %}
@@ -430,8 +422,8 @@
     const toast = document.getElementById("brand-add-toast");
     if (!toast) return;
     toast.className = ok
-      ? "rounded-xl border border-emerald-200 bg-emerald-50/80 text-emerald-950 p-4 text-xs"
-      : "rounded-xl border border-rose-200 bg-rose-50 text-rose-950 p-4 text-xs";
+      ? "ws-alert ws-alert-success"
+      : "ws-alert ws-alert-danger";
     toast.innerHTML = html;
     toast.classList.remove("hidden");
   }
@@ -489,28 +481,28 @@
       const r = data.resolved || {};
       const aff = data.affinity || {};
       const subBadge = aff.sub_range
-        ? `<span class="px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-semibold ml-1">${escapeHtml(aff.sub_range)}</span>`
+        ? `<span class="ws-pill ws-pill-accent ml-1">${escapeHtml(aff.sub_range)}</span>`
         : "";
       let sourceHtml = "";
       if (data.source_added) {
         const scrapedNote = data.scraped
-          ? ` · Scraped ${escapeHtml(data.scraped.scraped)} items (+${escapeHtml(data.scraped.saved)} saved)`
+          ? ` — Scraped ${escapeHtml(data.scraped.scraped)} items (+${escapeHtml(data.scraped.saved)} saved)`
           : "";
-        sourceHtml = `<div class="mt-2 pt-2 border-t border-emerald-200/70 text-[11px]">Added UK sale source <strong>${escapeHtml(data.source_added.name)}</strong> (${escapeHtml(data.source_added.type)})${scrapedNote}.</div>`;
+        sourceHtml = `<div class="mt-2 pt-2 border-t ws-divider ws-text-12">Added UK sale source <strong>${escapeHtml(data.source_added.name)}</strong> (${escapeHtml(data.source_added.type)})${scrapedNote}.</div>`;
       } else if (addSource) {
-        sourceHtml = `<div class="mt-2 pt-2 border-t border-emerald-200/70 text-[11px] text-emerald-800">No verified open UK sale feed found automatically for ${escapeHtml(aff.brand)}; brand affinity still saved.</div>`;
+        sourceHtml = `<div class="mt-2 pt-2 border-t ws-divider ws-text-12">No verified open UK sale feed found automatically for ${escapeHtml(aff.brand)}; brand affinity still saved.</div>`;
       }
       showBrandToast(
         true,
         `<div class="flex flex-wrap items-center justify-between gap-2">
            <div>
-             <span class="font-semibold text-sm">${escapeHtml(aff.brand)}</span>${subBadge}
-             <span class="ml-2 px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-[11px] font-semibold">${escapeHtml((aff.affinity || "").toUpperCase())} (${aff.boost >= 0 ? "+" : ""}${escapeHtml(aff.boost)} G)</span>
-             <span class="ml-1.5 text-[11px] text-emerald-800">${escapeHtml((r.tier || "").replaceAll("_", " "))}</span>
+             <span class="font-semibold ws-text-14">${escapeHtml(aff.brand)}</span>${subBadge}
+             <span class="ml-2 ws-pill ws-bg-surface ws-ink-primary">${escapeHtml((aff.affinity || "").toUpperCase())} (${aff.boost >= 0 ? "+" : ""}${escapeHtml(aff.boost)} G)</span>
+             <span class="ml-2 ws-text-12">${escapeHtml((r.tier || "").replaceAll("_", " "))}</span>
            </div>
-           <span class="text-[11px] font-medium text-emerald-800 tabular-nums">Re-scored ${escapeHtml(data.rescored_count)} items</span>
+           <span class="ws-text-12 font-medium ws-tabular">Re-scored ${escapeHtml(data.rescored_count)} items</span>
          </div>
-         <p class="mt-1.5 text-xs text-emerald-900">${escapeHtml(r.rationale || aff.notes || "")}</p>
+         <p class="mt-2 ws-text-12">${escapeHtml(r.rationale || aff.notes || "")}</p>
          ${sourceHtml}`
       );
       input.value = "";

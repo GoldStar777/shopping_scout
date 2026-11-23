@@ -1,4 +1,4 @@
-<div class="px-3.5 py-2 rounded-xl text-xs border {% if ok %}bg-emerald-50 border-emerald-200 text-emerald-900{% else %}bg-rose-50 border-rose-200 text-rose-900{% endif %}">
+<div class="ws-alert {% if ok %}ws-alert-success{% else %}ws-alert-danger{% endif %}">
   <span class="font-semibold">{{ 'Saved' if ok else 'Error' }}:</span> {{ message }}
 </div>
 {% if ok and yaml_text is not none %}
@@ -8,6 +8,6 @@
   hx-swap-oob="true"
   rows="{{ 14 if section == 'sources' else 11 }}"
   spellcheck="false"
-  class="w-full font-mono text-[11px] leading-relaxed p-3 rounded-xl border border-slate-200 bg-slate-50 text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+  class="ws-code-area"
 >{{ yaml_text }}</textarea>
 {% endif %}

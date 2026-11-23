@@ -1,66 +1,66 @@
-<section class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-5">
-  <div class="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
-    <div class="space-y-1">
+<section class="ws-card p-6 space-y-4">
+  <div class="flex flex-wrap items-start justify-between gap-4 border-b ws-divider pb-4">
+    <div class="space-y-2">
       <div class="flex flex-wrap items-center gap-2">
-        <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-900 text-white">
+        <span class="ws-pill {% if scored.bucket == 'Unicorn' %}ws-pill-unicorn{% elif scored.bucket == 'Grail' %}ws-pill-grail{% elif scored.bucket == 'Steal' %}ws-pill-steal{% else %}ws-pill-accent{% endif %}">
           {{ scored.bucket }}
         </span>
         {% if trust %}
           {% if trust.is_blocked %}
-          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+          <span class="ws-pill ws-pill-danger">
             Blocked Domain ({{ trust.domain }})
           </span>
           {% elif trust.is_whitelisted %}
-          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+          <span class="ws-pill ws-pill-unicorn">
             Whitelisted Store: {{ trust.matched_source.name }}
           </span>
           {% else %}
-          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-800 border border-amber-200">
+          <span class="ws-pill ws-pill-steal">
             Unlisted Domain ({{ trust.domain }})
           </span>
           {% endif %}
         {% else %}
-          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+          <span class="ws-pill ws-pill-grail">
             Local Photo Query
           </span>
         {% endif %}
 
         {% if rule_rejection %}
-        <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+        <span class="ws-pill ws-pill-danger">
           Rule Flag: {{ rule_rejection }}
         </span>
         {% endif %}
         {% if persisted %}
-        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-600">Saved to DB</span>
+        <span class="ws-pill ws-pill-neutral">Saved to DB</span>
         {% endif %}
       </div>
 
-      <h3 class="text-base font-semibold text-slate-900">{{ product.title }}</h3>
-      <div class="text-xs text-slate-500">
-        {{ product.brand or product.source_name }} · {{ product.category or 'other' }}
-        {% if product.fabric %} · Fabric: {{ product.fabric }}{% endif %}
+      <h3 class="ws-heading-20">{{ product.title }}</h3>
+      <div class="ws-text-12 ws-ink-secondary">
+        {{ product.brand or product.source_name }} — {{ product.category or 'other' }}
+        {% if product.fabric %} — Fabric: {{ product.fabric }}{% endif %}
       </div>
     </div>
 
     <!-- Scores & Effective Student Price -->
-    <div class="flex flex-wrap items-center gap-3 tabular-nums">
-      <div class="px-3 py-2 rounded-xl bg-indigo-50 border border-indigo-200 text-center">
-        <div class="text-[10px] font-semibold uppercase text-indigo-700">Goodness</div>
-        <div class="text-lg font-bold text-indigo-900">{{ "%.1f"|format(scored.goodness_score) }}</div>
+    <div class="flex flex-wrap items-center gap-4 ws-tabular">
+      <div class="ws-panel px-4 py-2 text-center">
+        <div class="ws-text-12 font-semibold ws-ink-accent">Goodness</div>
+        <div class="ws-text-20 font-bold ws-ink-primary">{{ "%.1f"|format(scored.goodness_score) }}</div>
       </div>
-      <div class="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-center">
-        <div class="text-[10px] font-semibold uppercase text-emerald-700">Deal</div>
-        <div class="text-lg font-bold text-emerald-900">{{ "%.1f"|format(scored.deal_score) }}</div>
+      <div class="ws-panel px-4 py-2 text-center">
+        <div class="ws-text-12 font-semibold ws-ink-unicorn">Deal</div>
+        <div class="ws-text-20 font-bold ws-ink-primary">{{ "%.1f"|format(scored.deal_score) }}</div>
       </div>
-      <div class="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-right">
-        <div class="text-[10px] font-medium uppercase text-slate-500">Effective Price</div>
-        <div class="text-lg font-bold text-slate-900">£{{ "%.2f"|format(pb.effective_price) }}</div>
+      <div class="ws-panel px-4 py-2 text-right">
+        <div class="ws-text-12 font-medium ws-ink-secondary">Effective Price</div>
+        <div class="ws-text-20 font-bold ws-ink-primary">£{{ "%.2f"|format(pb.effective_price) }}</div>
         {% if pb.student_code_applied %}
-        <div class="text-[10px] text-emerald-700 font-semibold">
+        <div class="ws-text-12 ws-ink-unicorn font-semibold">
           -{{ "%.0f"|format(pb.student_discount_pct) }}% {{ pb.student_portal }} (Sticker £{{ "%.2f"|format(pb.sticker_price) }})
         </div>
         {% elif pb.matched_brand_rule %}
-        <div class="text-[10px] text-slate-500">
+        <div class="ws-text-12 ws-ink-secondary">
           Student code ({{ pb.matched_brand_rule }}) not stackable on sale
         </div>
         {% endif %}
@@ -69,80 +69,80 @@
   </div>
 
   <!-- Subscores & Soft Context Badges -->
-  <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs tabular-nums">
-    <div class="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
-      <div class="text-[10px] text-slate-500">Visual Similarity</div>
-      <div class="font-semibold text-slate-900">{{ scored.subscores.visual }}{% if visual_sim_pct is defined %} ({{ visual_sim_pct }}%){% endif %}</div>
+  <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 ws-text-12 ws-tabular">
+    <div class="ws-panel p-2">
+      <div class="ws-ink-secondary">Visual Similarity</div>
+      <div class="font-semibold ws-ink-primary">{{ scored.subscores.visual }}{% if visual_sim_pct is defined %} ({{ visual_sim_pct }}%){% endif %}</div>
     </div>
-    <div class="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
-      <div class="text-[10px] text-slate-500">Style &amp; Collar</div>
-      <div class="font-semibold text-slate-900">{{ scored.subscores.style }}</div>
+    <div class="ws-panel p-2">
+      <div class="ws-ink-secondary">Style &amp; Collar</div>
+      <div class="font-semibold ws-ink-primary">{{ scored.subscores.style }}</div>
     </div>
-    <div class="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
-      <div class="text-[10px] text-slate-500">Fabric &amp; Breathability</div>
-      <div class="font-semibold text-slate-900">{{ scored.subscores.fabric }}</div>
+    <div class="ws-panel p-2">
+      <div class="ws-ink-secondary">Fabric &amp; Breathability</div>
+      <div class="font-semibold ws-ink-primary">{{ scored.subscores.fabric }}</div>
     </div>
-    <div class="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
-      <div class="text-[10px] text-slate-500">Fit Tolerance</div>
-      <div class="font-semibold text-slate-900">{{ scored.subscores.fit }}</div>
+    <div class="ws-panel p-2">
+      <div class="ws-ink-secondary">Fit Tolerance</div>
+      <div class="font-semibold ws-ink-primary">{{ scored.subscores.fit }}</div>
     </div>
   </div>
 
   {% if scored.badges %}
-  <div class="flex flex-wrap gap-1.5">
+  <div class="flex flex-wrap gap-2">
     {% for badge in scored.badges %}
       {% if 'Disliked' in badge %}
-      <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-rose-50 text-rose-700 border border-rose-200">{{ badge }}</span>
+      <span class="ws-pill ws-pill-danger">{{ badge }}</span>
       {% elif 'Loved' in badge %}
-      <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">{{ badge }}</span>
+      <span class="ws-pill ws-pill-grail">{{ badge }}</span>
       {% elif 'Liked' in badge or 'Comfort Note' in badge %}
-      <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">{{ badge }}</span>
+      <span class="ws-pill ws-pill-unicorn">{{ badge }}</span>
       {% elif 'Warm' in badge or 'Check Thigh' in badge or 'Caution' in badge or '(Fit Note)' in badge %}
-      <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200">{{ badge }}</span>
+      <span class="ws-pill ws-pill-steal">{{ badge }}</span>
       {% else %}
-      <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200">{{ badge }}</span>
+      <span class="ws-pill ws-pill-neutral">{{ badge }}</span>
       {% endif %}
     {% endfor %}
   </div>
   {% endif %}
 
   <!-- Cheaper Visual Dupes Across Whitelisted Stores -->
-  <div class="space-y-3 pt-2 border-t border-slate-100">
-    <h4 class="text-sm font-semibold text-slate-900">
+  <div class="space-y-4 pt-4 border-t ws-divider">
+    <h4 class="ws-text-14 font-semibold ws-ink-primary">
       Cheaper Visual Alternatives Across Whitelisted Stores ({{ dupes|length }})
     </h4>
     {% if dupes %}
-    <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
       {% for d in dupes %}
-      <div class="flex gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50/50">
-        <div class="w-16 h-16 rounded-lg bg-slate-100 overflow-hidden shrink-0">
+      <div class="ws-panel flex gap-4 p-4">
+        <div class="w-16 h-16 ws-bg-surface overflow-hidden shrink-0" style="border-radius: var(--ws-radius-control); border: 1px solid var(--ws-border);">
           {% if d.image_url %}
           <img src="{{ d.image_url }}" alt="{{ d.title }}" class="w-full h-full object-cover" />
           {% endif %}
         </div>
         <div class="flex-1 min-w-0 space-y-1">
           <div class="flex items-center justify-between gap-2">
-            <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">{{ d.brand or d.source_name }}</span>
-            <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 tabular-nums">
+            <span class="ws-text-12 font-semibold ws-ink-secondary truncate">{{ d.brand or d.source_name }}</span>
+            <span class="ws-pill ws-pill-grail ws-tabular">
               {{ "%.1f"|format(d.similarity_pct) }}% match
             </span>
           </div>
-          <a href="{{ d.url }}" target="_blank" rel="noopener noreferrer" class="block text-xs font-semibold text-slate-900 hover:underline truncate">
+          <a href="{{ d.url }}" target="_blank" rel="noopener noreferrer" class="block ws-text-13 font-semibold ws-ink-primary hover:underline truncate">
             {{ d.title }}
           </a>
-          <div class="flex items-center gap-2 text-xs tabular-nums">
-            <span class="font-bold text-emerald-700">£{{ "%.2f"|format(d.effective_price) }}</span>
+          <div class="flex items-center gap-2 ws-text-12 ws-tabular">
+            <span class="font-bold ws-ink-unicorn">£{{ "%.2f"|format(d.effective_price) }}</span>
             {% if d.savings_vs_target > 0 %}
-            <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold">Save £{{ "%.2f"|format(d.savings_vs_target) }}</span>
+            <span class="ws-pill ws-pill-unicorn">Save £{{ "%.2f"|format(d.savings_vs_target) }}</span>
             {% endif %}
-            <span class="text-[10px] text-slate-400 ml-auto">{{ d.source_name }}</span>
+            <span class="ws-text-12 ws-ink-muted ml-auto">{{ d.source_name }}</span>
           </div>
         </div>
       </div>
       {% endfor %}
     </div>
     {% else %}
-    <p class="text-xs text-slate-500">No cheaper whitelisted visual matches found within this budget.</p>
+    <p class="ws-text-12 ws-ink-secondary">No cheaper whitelisted visual matches found within this budget.</p>
     {% endif %}
   </div>
 </section>
