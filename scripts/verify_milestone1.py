@@ -11,6 +11,7 @@ import tempfile
 import traceback
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -21,6 +22,7 @@ from sqlalchemy.orm import Session  # noqa: E402
 from app.config_loader import (  # noqa: E402
     ConfigError,
     ProfileConfig,
+    SourcesConfig,
     load_all_configs,
     load_discounts,
 )
@@ -71,7 +73,24 @@ def _():
     assert len(p.benchmark_garments) >= 3
     assert len(p.brand_affinities) >= 3
     assert "half-zip" in p.style_preferences.preferred_details
-    assert len(s.whitelisted_sources) == 11
+    assert len(s.whitelisted_sources) == 16
+    by_name = {src.name: src for src in s.whitelisted_sources}
+    for mens_name in (
+        "M&S Autograph",
+        "Central Sports Badminton/Court",
+        "boohooMAN Mens",
+        "Crew Clothing Mens Sale",
+        "Lyle & Scott Mens Sale",
+        "TM Lewin Mens Sale",
+        "Percival Mens Sale",
+        "Folk Clothing Mens Sale",
+    ):
+        assert mens_name in by_name, f"Missing expected source {mens_name}"
+        assert by_name[mens_name].gender == "mens", f"{mens_name} should have gender='mens'"
+    for non_root_name in ("Central Sports Badminton/Court", "boohooMAN Mens"):
+        assert urlparse(str(by_name[non_root_name].url)).path not in ("", "/"), (
+            f"{non_root_name} must point to a real collection/listing URL, not domain root"
+        )
     assert s.cross_gender_rules.allows("footwear", "EU 42.5")
     assert not s.cross_gender_rules.allows("dresses", "M")
     assert d.for_brand("castore").discount_pct == 15
@@ -109,7 +128,14 @@ def _():
         raise AssertionError("unknown key should fail")
     except Exception:
         pass
-    return "out-of-range %, broken YAML, unknown category, unknown key all rejected"
+    src_data = cfg.sources.model_dump(mode="json")
+    src_data["whitelisted_sources"][0]["gender"] = "invalid_gender"
+    try:
+        SourcesConfig.model_validate(src_data)
+        raise AssertionError("invalid source gender should fail")
+    except Exception:
+        pass
+    return "out-of-range %, broken YAML, unknown category, unknown key, invalid source gender all rejected"
 
 
 # -------------------------------------------------------------------- database

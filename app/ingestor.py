@@ -211,6 +211,9 @@ def detect_gender(explicit: Any = None, *texts: Optional[str], default: str = "u
 
 
 def source_default_gender(source: Source) -> str:
+    explicit = getattr(source, "gender", None)
+    if explicit in {"mens", "womens", "unisex", "unknown"}:
+        return explicit
     u = str(source.url).lower()
     if re.search(r"(women|womens|ladies)", u):
         return "womens"
@@ -335,6 +338,8 @@ _BRAND_OVERRIDES = {
     "marksandspencer": "M&S", "uniqlo": "Uniqlo", "gymshark": "Gymshark", "castore": "Castore",
     "reiss": "Reiss", "abercrombie": "Abercrombie & Fitch", "underarmour": "Under Armour",
     "boohooman": "boohooMAN", "sportsdirect": "Sports Direct", "centralsports": "Central Sports",
+    "crewclothing": "Crew Clothing", "lyleandscott": "Lyle & Scott", "tmlewin": "T.M.Lewin",
+    "percivalclo": "Percival", "folkclothing": "Folk",
 }
 
 
@@ -473,16 +478,18 @@ def parse_shopify_products(data: dict, source: Source) -> list[ScrapedProduct]:
 # ---------------------------------------------------------------------------
 # Generic HTML / embedded-JSON extraction (standard retail pages)
 # ---------------------------------------------------------------------------
-_TITLE_KEYS = ("title", "name", "productName", "displayName", "product_name")
+_TITLE_KEYS = ("title", "name", "productName", "displayName", "product_name", "l1Name", "shortName")
 _PRICE_HINT_KEYS = {"price", "prices", "currentPrice", "salePrice", "priceRange", "listPrice",
-                    "lowestPrice", "offers", "pricing", "priceInfo", "nowPrice"}
+                    "lowestPrice", "offers", "pricing", "priceInfo", "nowPrice",
+                    "dualPrice", "promo", "base", "discountedPrice", "minPrice"}
 _CURRENT_KEYS = ("salePrice", "currentPrice", "nowPrice", "sellingPrice", "finalPrice",
-                 "promoPrice", "price", "current", "now", "sale", "lowestPrice")
+                 "promoPrice", "promo", "discountedPrice", "minPrice", "priceMin",
+                 "price", "current", "now", "sale", "lowestPrice")
 _RRP_KEYS = ("compareAtPrice", "compare_at_price", "previousPrice", "wasPrice", "originalPrice",
              "rrp", "RRP", "regularPrice", "fullPrice", "strikethroughPrice", "was", "original",
-             "highPrice", "basePrice")
-_URL_KEYS = ("url", "productUrl", "product_url", "pdpUrl", "link", "href", "seoPath",
-             "canonicalUrl", "path", "slug")
+             "highPrice", "basePrice", "base", "maxPrice", "priceMax")
+_URL_KEYS = ("url", "productUrl", "product_url", "pdpUrl", "pdpLink", "seoUrl", "link", "href",
+             "seoPath", "canonicalUrl", "path", "slug")
 
 
 def _first(d: dict, keys: Iterable[str]) -> Any:
@@ -494,7 +501,7 @@ def _first(d: dict, keys: Iterable[str]) -> Any:
 
 def _extract_prices(item: dict) -> tuple[Optional[float], Optional[float]]:
     containers = [item]
-    for k in ("price", "prices", "pricing", "priceInfo", "offers", "priceRange"):
+    for k in ("price", "prices", "pricing", "priceInfo", "offers", "priceRange", "dualPrice"):
         v = item.get(k)
         if isinstance(v, dict):
             containers.append(v)
@@ -521,6 +528,13 @@ def _extract_prices(item: dict) -> tuple[Optional[float], Optional[float]]:
             break
     if current is None and list_price is not None:
         current, used_list_as_current = list_price, True
+    if current is None:
+        for c in containers:
+            if "base" in c:
+                base_p = _to_price(c["base"])
+                if base_p is not None:
+                    current = base_p
+                    break
     if (rrp is None and list_price is not None and not used_list_as_current
             and current is not None and list_price > current):
         rrp = list_price
@@ -529,16 +543,39 @@ def _extract_prices(item: dict) -> tuple[Optional[float], Optional[float]]:
     return current, rrp
 
 
+def _pick_image_url(v: Any, base: str, depth: int = 0) -> Optional[str]:
+    if depth > 4 or not v:
+        return None
+    if isinstance(v, str):
+        s = v.strip()
+        if s.startswith(("http", "//", "/")) and not s.startswith("data:"):
+            return _abs_url(s, base)
+        return None
+    if isinstance(v, list):
+        for elem in v:
+            found = _pick_image_url(elem, base, depth + 1)
+            if found:
+                return found
+        return None
+    if isinstance(v, dict):
+        for key in ("src", "url", "href", "contentUrl", "image", "imageUrl", "main", "sub"):
+            if key in v:
+                found = _pick_image_url(v[key], base, depth + 1)
+                if found:
+                    return found
+        for sub_v in v.values():
+            found = _pick_image_url(sub_v, base, depth + 1)
+            if found:
+                return found
+    return None
+
+
 def _extract_image(item: dict, base: str) -> Optional[str]:
     for k in ("featuredMedia", "featuredImage", "image", "imageUrl", "image_url", "img",
               "thumbnail", "primaryImage", "mainImage", "images", "media"):
-        v = item.get(k)
-        if isinstance(v, list):
-            v = v[0] if v else None
-        if isinstance(v, dict):
-            v = v.get("src") or v.get("url") or v.get("href") or v.get("contentUrl")
-        if isinstance(v, str) and (v.startswith("http") or v.startswith("//") or v.startswith("/")):
-            return _abs_url(v, base)
+        found = _pick_image_url(item.get(k), base)
+        if found:
+            return found
     return None
 
 
@@ -558,10 +595,10 @@ def _extract_sizes(item: dict) -> list[str]:
             continue
         for e in v:
             if isinstance(e, dict):
-                stock = _first(e, ("inStock", "available", "isAvailable", "in_stock"))
+                stock = _first(e, ("inStock", "available", "isAvailable", "in_stock", "displayFlag"))
                 if stock is False:
                     continue
-                add(_first(e, ("size", "sizeName", "label", "name", "value", "option1")))
+                add(_first(e, ("size", "sizeName", "label", "name", "displayName", "value", "option1", "code")))
             else:
                 add(e)
         if sizes:
@@ -583,32 +620,62 @@ def _looks_like_product(d: dict) -> bool:
 
 def _find_product_lists(obj: Any, depth: int = 0) -> list[list[dict]]:
     found: list[list[dict]] = []
-    if depth > 14:
+    if depth > 16:
         return found
     if isinstance(obj, list):
         dicts = [x for x in obj if isinstance(x, dict)]
         if len(dicts) >= 2 and sum(_looks_like_product(x) for x in dicts) >= max(2, len(dicts) // 2):
             found.append([x for x in dicts if _looks_like_product(x)])
+        else:
+            nodes = [x["node"] for x in dicts if isinstance(x.get("node"), dict)]
+            if len(nodes) >= 2 and sum(_looks_like_product(n) for n in nodes) >= max(2, len(nodes) // 2):
+                found.append([n for n in nodes if _looks_like_product(n)])
         for x in obj[:400]:
             found.extend(_find_product_lists(x, depth + 1))
     elif isinstance(obj, dict):
+        if not _looks_like_product(obj):
+            prods = [v for v in obj.values() if isinstance(v, dict) and _looks_like_product(v)]
+            if len(prods) >= 2:
+                found.append(prods)
         for v in obj.values():
             found.extend(_find_product_lists(v, depth + 1))
     return found
 
 
+_INLINE_STATE_RE = re.compile(
+    r"window\.(?:__INITIAL_STATE__|__APOLLO_STATE__|__PRELOADED_STATE__|__PRELOADED_DATA__|__NEXT_DATA__)\s*=\s*"
+)
+_JSON_SCRIPT_IDS = {
+    "__NEXT_DATA__",
+    "__APOLLO_STATE__",
+    "__INITIAL_STATE__",
+    "__PRELOADED_STATE__",
+    "__NUXT_DATA__",
+}
+
+
 def _iter_json_blobs(soup: BeautifulSoup) -> Iterable[tuple[str, Any]]:
+    decoder = json.JSONDecoder()
     for sc in soup.find_all("script"):
         typ = (sc.get("type") or "").lower()
-        if typ not in ("application/json", "application/ld+json") and sc.get("id") != "__NEXT_DATA__":
-            continue
+        sc_id = sc.get("id") or ""
         raw = sc.string or sc.get_text() or ""
         if not raw.strip():
             continue
-        try:
-            yield typ, json.loads(raw)
-        except (ValueError, TypeError):
+        if typ in ("application/json", "application/ld+json") or sc_id in _JSON_SCRIPT_IDS:
+            try:
+                yield typ or "application/json", json.loads(raw)
+            except (ValueError, TypeError):
+                pass
             continue
+        if sc.get("src"):
+            continue
+        for m in _INLINE_STATE_RE.finditer(raw):
+            try:
+                obj, _ = decoder.raw_decode(raw, m.end())
+                yield "application/json", obj
+            except (ValueError, TypeError):
+                continue
 
 
 def _jsonld_products(data: Any) -> list[dict]:
@@ -629,6 +696,21 @@ def _jsonld_products(data: Any) -> list[dict]:
     return out
 
 
+def _img_src(img: Any, base: str) -> Optional[str]:
+    if not img:
+        return None
+    for attr in ("src", "data-src", "data-lazy-src", "data-original"):
+        val = img.get(attr)
+        if isinstance(val, str) and val.strip() and not val.strip().startswith("data:"):
+            return _abs_url(val.strip(), base)
+    srcset = img.get("srcset") or img.get("data-srcset") or ""
+    if isinstance(srcset, str) and srcset.strip():
+        first = srcset.strip().split(",")[0].strip().split(" ")[0]
+        if first and not first.startswith("data:"):
+            return _abs_url(first, base)
+    return None
+
+
 def _dom_card_images(soup: BeautifulSoup, base: str) -> dict[str, str]:
     """Map canonical product-path → first image inside its card (for JSON items lacking images)."""
     out: dict[str, str] = {}
@@ -640,9 +722,9 @@ def _dom_card_images(soup: BeautifulSoup, base: str) -> dict[str, str]:
         for _ in range(6):
             img = node.find("img") if hasattr(node, "find") else None
             if img:
-                src = img.get("src") or img.get("data-src") or (img.get("srcset") or "").split(" ")[0]
-                if src and not src.startswith("data:"):
-                    out[path] = _abs_url(src, base) or ""
+                src = _img_src(img, base)
+                if src:
+                    out[path] = src
                 break
             node = node.parent
             if node is None:
@@ -659,6 +741,14 @@ def _map_generic_item(item: dict, source: Source, base: str) -> Optional[Scraped
         url_v = url_v.get("url") or url_v.get("href")
     if not url_v and item.get("handle"):
         url_v = f"/products/{item['handle']}"
+    if not url_v and item.get("productId"):
+        pid = str(item["productId"]).strip()
+        if pid:
+            if "uniqlo" in domain_of(base):
+                pg = str(item.get("priceGroup") or "00").strip() or "00"
+                url_v = f"/uk/en/products/{pid}/{pg}"
+            else:
+                url_v = f"/products/{pid}"
     if not isinstance(url_v, str) or not url_v:
         return None
     if not url_v.startswith(("http", "/")) and "/" not in url_v:
@@ -743,20 +833,101 @@ def _map_jsonld(
 _PRODUCT_HREF_RE = re.compile(r"(/products?/|/p/|/pd/|/item/|-p\d{4,}|/dp/|\.html?$)", re.I)
 
 
+def _is_product_card_container(el: Any) -> bool:
+    if el.name == "article":
+        return True
+    for attr in ("data-product", "data-product-id", "data-pid", "data-item-id"):
+        if el.has_attr(attr):
+            return True
+    testid = el.get("data-testid")
+    return isinstance(testid, str) and "product" in testid.lower()
+
+
 def _html_cards(soup: BeautifulSoup, source: Source, base: str) -> list[ScrapedProduct]:
-    """Last-resort: anchors to product pages whose card contains a £ price."""
+    """Structured <article>/data-product cards and product-link cards with £ prices."""
     out: dict[str, ScrapedProduct] = {}
+    base_dom = domain_of(base)
+
+    for el in soup.find_all(_is_product_card_container):
+        raw_dp = el.get("data-product")
+        if isinstance(raw_dp, str) and raw_dp.strip().startswith("{"):
+            try:
+                dp_obj = json.loads(raw_dp)
+            except (ValueError, TypeError):
+                dp_obj = None
+            if isinstance(dp_obj, dict):
+                mapped = _map_generic_item(dp_obj, source, base)
+                if mapped and mapped.current_price is not None:
+                    if not mapped.image_url:
+                        mapped.image_url = _img_src(el.find("img"), base)
+                    out.setdefault(mapped.url, mapped)
+                    continue
+
+        prices = [float(p.replace(",", "")) for p in _PRICE_RE.findall(el.get_text(" "))]
+        if not prices:
+            continue
+        anchors = ([el] if el.name == "a" and el.get("href") else []) + el.find_all("a", href=True)
+        chosen_a = None
+        chosen_href = None
+        for cand_a in anchors:
+            href = _abs_url(cand_a["href"], base)
+            if not href or domain_of(href) != base_dom:
+                continue
+            cand_path = urlparse(href).path
+            if not cand_path or cand_path == "/":
+                continue
+            if _PRODUCT_HREF_RE.search(cand_path):
+                chosen_a, chosen_href = cand_a, href
+                break
+            if chosen_a is None:
+                chosen_a, chosen_href = cand_a, href
+        if not chosen_a or not chosen_href:
+            continue
+        url = canonical_url(chosen_href)
+        if url in out:
+            continue
+        img = el.find("img")
+        heading = el.find(["h1", "h2", "h3", "h4"])
+        title = (
+            (heading.get_text(" ", strip=True) if heading else "")
+            or chosen_a.get("aria-label")
+            or chosen_a.get("title")
+            or chosen_a.get_text(" ", strip=True)
+            or (img.get("alt") if img else "")
+            or ""
+        ).strip()
+        title = re.sub(r"^navigate to:\s*", "", title, flags=re.I)
+        if len(title) < 3:
+            continue
+        sizes: list[str] = []
+        for sz_el in el.find_all(attrs={"data-size": True}):
+            sz = str(sz_el.get("data-size") or "").strip()
+            if sz and sz not in sizes:
+                sizes.append(sz)
+        out[url] = ScrapedProduct(
+            title=title[:500],
+            url=url,
+            source_name=source.name,
+            brand=default_brand(source),
+            image_url=_img_src(img, base),
+            current_price=min(prices),
+            rrp=max(prices),
+            sizes_available=sizes,
+            category=classify_category(title),
+            gender=detect_gender(None, title, default=source_default_gender(source)),
+        )
+
     for a in soup.find_all("a", href=True):
         href = _abs_url(a["href"], base)
         if not href or not _PRODUCT_HREF_RE.search(urlparse(href).path):
             continue
-        if domain_of(href) != domain_of(base):
+        if domain_of(href) != base_dom:
             continue
         url = canonical_url(href)
         if url in out:
             continue
         card = a
-        prices: list[float] = []
+        prices = []
         for _ in range(6):
             card = card.parent
             if card is None:
@@ -772,10 +943,9 @@ def _html_cards(soup: BeautifulSoup, source: Source, base: str) -> list[ScrapedP
         title = re.sub(r"^navigate to:\s*", "", title, flags=re.I)
         if len(title) < 3:
             continue
-        src = (img.get("src") or img.get("data-src")) if img else None
         out[url] = ScrapedProduct(
             title=title[:500], url=url, source_name=source.name, brand=default_brand(source),
-            image_url=_abs_url(src, base) if src and not src.startswith("data:") else None,
+            image_url=_img_src(img, base),
             current_price=min(prices), rrp=max(prices),
             category=classify_category(title), gender=detect_gender(None, title, default=source_default_gender(source)),
         )
@@ -830,22 +1000,46 @@ def extract_products_from_html(html: str, source: Source, page_url: str) -> list
 
 
 def extract_detail_fabric(html: str) -> Optional[str]:
-    """Pull fabric/composition from a product detail page (JSON-LD first, then page text)."""
+    """Pull fabric/composition from a product detail page (JSON-LD first, embedded JSON, then page text)."""
     soup = BeautifulSoup(html, "html.parser")
     for typ, data in _iter_json_blobs(soup):
-        if typ != "application/ld+json":
+        if typ == "application/ld+json":
+            for prod in _jsonld_products(data):
+                mat = prod.get("material")
+                f = extract_fabric(mat if isinstance(mat, str) else None, prod.get("description"))
+                if f and "%" in f:
+                    return f
             continue
-        for prod in _jsonld_products(data):
-            mat = prod.get("material")
-            f = extract_fabric(mat if isinstance(mat, str) else None, prod.get("description"))
-            if f and "%" in f:
-                return f
+        stack = [data]
+        steps = 0
+        while stack and steps < 500:
+            cur = stack.pop()
+            steps += 1
+            if isinstance(cur, dict):
+                for k in ("composition", "material", "materials", "fabric", "fabricComposition"):
+                    val = cur.get(k)
+                    if isinstance(val, str):
+                        f = extract_fabric(val)
+                        if f and "%" in f:
+                            return f
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur[:100])
     text = soup.get_text(" ")
     m = re.search(r"(composition|materials?(?: & care)?|fabric(?: & care)?)\b(.{0,400})", text, re.I | re.S)
     if m:
         f = extract_fabric(m.group(2))
         if f:
             return f
+    comp_matches: list[str] = []
+    seen: set[str] = set()
+    for cm in _COMPOSITION_RE.finditer(text[:20000]):
+        part = f"{int(cm.group(1))}% {cm.group(2).strip().title()}"
+        if part.lower() not in seen:
+            seen.add(part.lower())
+            comp_matches.append(part)
+    if comp_matches:
+        return ", ".join(comp_matches)[:500]
     return None
 
 
@@ -879,6 +1073,28 @@ def _source_matches(source_name: str, wanted: Iterable[str]) -> bool:
     )
 
 
+_SPA_DOMAINS = (
+    "uniqlo.com",
+    "reiss.com",
+    "marksandspencer.com",
+    "abercrombie.com",
+    "underarmour.co.uk",
+    "sportsdirect.com",
+    "boohooman.com",
+    "gymshark.com",
+)
+_SPA_CARD_WAIT_FOR = (
+    "css:article, [data-product], [data-product-id], [data-pid], "
+    "[class*='product-card'], [class*='ProductCard'], [class*='product-tile'], [data-testid*='product']"
+)
+
+
+def _discount_ratio(price: Optional[float], rrp: Optional[float]) -> float:
+    if price is None or rrp is None or rrp <= 0 or rrp <= price:
+        return 0.0
+    return (rrp - price) / rrp
+
+
 class Ingestor:
     """Async ingestor. Use as ``async with Ingestor() as ing: await ing.ingest_all()``."""
 
@@ -889,7 +1105,9 @@ class Ingestor:
         *,
         max_shopify_pages: int = 2,
         max_products_per_source: int = 300,
-        detail_fabric_limit: int = 0,
+        detail_fabric_limit: int = 20,
+        detail_fabric_concurrency: int = 3,
+        detail_fabric_timeout_s: float = 10.0,
         polite_delay_s: float = 1.0,
     ):
         self.cfg = sources_cfg or load_sources()
@@ -898,6 +1116,8 @@ class Ingestor:
         self.max_shopify_pages = max_shopify_pages
         self.max_products = max_products_per_source
         self.detail_fabric_limit = detail_fabric_limit
+        self.detail_fabric_concurrency = max(1, int(detail_fabric_concurrency))
+        self.detail_fabric_timeout_s = float(detail_fabric_timeout_s)
         self.delay = polite_delay_s
         self._http: Optional[httpx.AsyncClient] = None
         self._crawler = None
@@ -922,20 +1142,60 @@ class Ingestor:
         if self._crawler is None:
             from crawl4ai import AsyncWebCrawler, BrowserConfig
 
-            self._crawler = AsyncWebCrawler(config=BrowserConfig(headless=True, verbose=False))
+            self._crawler = AsyncWebCrawler(
+                config=BrowserConfig(
+                    headless=True,
+                    verbose=False,
+                    viewport_width=1366,
+                    viewport_height=900,
+                )
+            )
             await self._crawler.__aenter__()
         return self._crawler
 
-    async def _browser_fetch(self, url: str, *, wait_s: float = 2.0) -> str:
+    async def _browser_fetch(
+        self,
+        url: str,
+        *,
+        wait_s: float = 2.0,
+        wait_for: Optional[str] = None,
+        wait_until: str = "domcontentloaded",
+        scroll_steps: int = 0,
+        page_timeout_ms: int = 60000,
+    ) -> str:
         from crawl4ai import CacheMode, CrawlerRunConfig
 
         crawler = await self._get_crawler()
-        res = await crawler.arun(url, config=CrawlerRunConfig(
-            cache_mode=CacheMode.BYPASS, page_timeout=60000,
-            delay_before_return_html=wait_s, verbose=False,
-        ))
+
+        def _make_cfg(*, use_wait_for: Optional[str], delay_s: float) -> CrawlerRunConfig:
+            kwargs: dict[str, Any] = {
+                "cache_mode": CacheMode.BYPASS,
+                "page_timeout": page_timeout_ms,
+                "wait_until": wait_until,
+                "delay_before_return_html": delay_s,
+                "verbose": False,
+            }
+            if use_wait_for:
+                kwargs["wait_for"] = use_wait_for
+                kwargs["wait_for_timeout"] = min(int(delay_s * 1000) + 4000, 10000)
+            if scroll_steps > 0:
+                kwargs["scan_full_page"] = True
+                kwargs["scroll_delay"] = 0.35
+                kwargs["max_scroll_steps"] = scroll_steps
+            return CrawlerRunConfig(**kwargs)
+
+        res = await crawler.arun(url, config=_make_cfg(use_wait_for=wait_for, delay_s=wait_s))
         html = res.html or ""
         _check_block(res.status_code, html, None if res.success else res.error_message)
+        if not res.success and wait_for:
+            err_low = (res.error_message or "").lower()
+            if "timeout" in err_low or "wait_for" in err_low:
+                res = await crawler.arun(
+                    url,
+                    config=_make_cfg(use_wait_for=None, delay_s=min(wait_s, 4.0)),
+                )
+                html = res.html or ""
+                _check_block(res.status_code, html, None if res.success else res.error_message)
         if not res.success:
             raise RuntimeError(f"Crawl4AI failed for {url}: {(res.error_message or '')[:200]}")
         if res.status_code == 404:
@@ -996,24 +1256,172 @@ class Ingestor:
     # -- Crawl4AI HTML ------------------------------------------------------
     async def fetch_html(self, source: Source, result: IngestResult) -> list[ScrapedProduct]:
         url = str(source.url)
-        html = await self._browser_fetch(url, wait_s=3.0)
+        dom = domain_of(url)
+        is_spa = any(dom == d or dom.endswith("." + d) for d in _SPA_DOMAINS)
+        if is_spa:
+            html = await self._browser_fetch(
+                url,
+                wait_s=6.0,
+                wait_for=_SPA_CARD_WAIT_FOR,
+                wait_until="domcontentloaded",
+                scroll_steps=3,
+            )
+        else:
+            html = await self._browser_fetch(url, wait_s=4.0, scroll_steps=2)
         result.method = (result.method + "→" if result.method else "") + "crawl4ai_html"
-        items = extract_products_from_html(html, source, url)
-        if self.detail_fabric_limit:
-            await self._enrich_fabric(items)
-        return items
+        return extract_products_from_html(html, source, url)
 
-    async def _enrich_fabric(self, items: list[ScrapedProduct]) -> None:
-        todo = [p for p in items if not p.fabric][: self.detail_fabric_limit]
-        for p in todo:
-            if is_blocked_domain(p.url, self.rules.blocked):
-                continue
+    async def _fetch_detail_fabric_for_url(self, url: str) -> Optional[str]:
+        if is_blocked_domain(url, self.rules.blocked):
+            return None
+        if self._http is not None:
             try:
-                html = await self._browser_fetch(p.url, wait_s=1.0)
-                p.fabric = extract_detail_fabric(html)
-            except (SourceBlocked, FeedUnavailable, RuntimeError) as exc:
-                log.info("fabric enrichment skipped for %s: %s", p.url, exc)
-            await asyncio.sleep(self.delay)
+                resp = await asyncio.wait_for(
+                    self._http.get(url, timeout=self.detail_fabric_timeout_s),
+                    timeout=self.detail_fabric_timeout_s,
+                )
+                if resp.text:
+                    _check_block(resp.status_code, resp.text, None)
+                    if resp.status_code < 400:
+                        fab = extract_detail_fabric(resp.text)
+                        if fab:
+                            return fab
+                if resp.status_code == 404:
+                    return None
+            except SourceBlocked as exc:
+                log.info("fabric enrichment blocked for %s: %s", url, exc)
+                return None
+            except (asyncio.TimeoutError, httpx.HTTPError) as exc:
+                log.debug("httpx detail fabric fetch failed for %s: %s", url, exc)
+        try:
+            html = await asyncio.wait_for(
+                self._browser_fetch(
+                    url,
+                    wait_s=1.0,
+                    page_timeout_ms=int(self.detail_fabric_timeout_s * 1000),
+                ),
+                timeout=self.detail_fabric_timeout_s,
+            )
+            return extract_detail_fabric(html)
+        except (SourceBlocked, FeedUnavailable, asyncio.TimeoutError, RuntimeError) as exc:
+            log.info("fabric enrichment skipped for %s: %s", url, exc)
+            return None
+
+    async def _fetch_detail_fabrics_concurrent(self, urls: list[str]) -> dict[str, str]:
+        if not urls:
+            return {}
+        sem = asyncio.Semaphore(self.detail_fabric_concurrency)
+
+        async def _worker(u: str) -> tuple[str, Optional[str]]:
+            async with sem:
+                try:
+                    fab = await asyncio.wait_for(
+                        self._fetch_detail_fabric_for_url(u),
+                        timeout=self.detail_fabric_timeout_s,
+                    )
+                    return u, fab
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("detail fabric worker failed for %s: %s", u, exc)
+                    return u, None
+
+        pairs = await asyncio.gather(*(_worker(u) for u in urls))
+        return {u: fab for u, fab in pairs if fab}
+
+    async def _enrich_fabric(
+        self,
+        items: list[ScrapedProduct],
+        *,
+        limit: Optional[int] = None,
+    ) -> int:
+        cap = self.detail_fabric_limit if limit is None else limit
+        if cap <= 0:
+            return 0
+        todo = sorted(
+            (p for p in items if p.in_stock and not p.fabric and p.url and not is_blocked_domain(p.url, self.rules.blocked)),
+            key=lambda p: _discount_ratio(p.current_price, p.rrp),
+            reverse=True,
+        )[:cap]
+        urls = list(dict.fromkeys(p.url for p in todo))
+        updates = await self._fetch_detail_fabrics_concurrent(urls)
+        updated = 0
+        for p in todo:
+            fab = updates.get(p.url)
+            if fab:
+                p.fabric = fab
+                updated += 1
+        return updated
+
+    async def hydrate_missing_fabrics(
+        self,
+        newly_scraped: Optional[list[ScrapedProduct]] = None,
+        *,
+        limit: Optional[int] = None,
+    ) -> int:
+        cap = self.detail_fabric_limit if limit is None else limit
+        if cap <= 0:
+            return 0
+        candidates: list[str] = []
+        seen_urls: set[str] = set()
+        scraped_by_url: dict[str, list[ScrapedProduct]] = {}
+
+        if newly_scraped:
+            for p in newly_scraped:
+                if p.url:
+                    scraped_by_url.setdefault(p.url, []).append(p)
+            prioritized = sorted(
+                (
+                    p
+                    for p in newly_scraped
+                    if p.in_stock and not p.fabric and p.url and not is_blocked_domain(p.url, self.rules.blocked)
+                ),
+                key=lambda p: _discount_ratio(p.current_price, p.rrp),
+                reverse=True,
+            )
+            for p in prioritized:
+                if p.url not in seen_urls:
+                    seen_urls.add(p.url)
+                    candidates.append(p.url)
+                    if len(candidates) >= cap:
+                        break
+
+        if len(candidates) < cap:
+            with Session(self.engine) as s:
+                rows = s.scalars(
+                    select(Product)
+                    .where(
+                        Product.in_stock.is_(True),
+                        (Product.fabric.is_(None)) | (Product.fabric == ""),
+                    )
+                    .order_by(Product.last_seen.desc(), Product.id.asc())
+                ).all()
+                for row in rows:
+                    if row.url and row.url not in seen_urls and not is_blocked_domain(row.url, self.rules.blocked):
+                        seen_urls.add(row.url)
+                        candidates.append(row.url)
+                        if len(candidates) >= cap:
+                            break
+
+        if not candidates:
+            return 0
+
+        updates = await self._fetch_detail_fabrics_concurrent(candidates)
+        if not updates:
+            return 0
+
+        for u, fab in updates.items():
+            for sp in scraped_by_url.get(u, []):
+                sp.fabric = fab
+
+        updated_count = 0
+        with Session(self.engine) as s:
+            rows = s.scalars(select(Product).where(Product.url.in_(list(updates.keys())))).all()
+            for row in rows:
+                fab = updates.get(row.url)
+                if fab and not row.fabric:
+                    row.fabric = fab
+                    updated_count += 1
+            s.commit()
+        return updated_count
 
     # -- Orchestration ------------------------------------------------------
     async def scrape_source(self, source: Source, result: IngestResult) -> list[ScrapedProduct]:
@@ -1028,7 +1436,13 @@ class Ingestor:
                 result.method = "shopify_json✗"
         return await self.fetch_html(source, result)
 
-    async def ingest_source(self, source: Source) -> IngestResult:
+    async def ingest_source(
+        self,
+        source: Source,
+        *,
+        hydrate_fabric: bool = True,
+        _kept_out: Optional[list[ScrapedProduct]] = None,
+    ) -> IngestResult:
         result = IngestResult(source_name=source.name)
         if not source.enabled:
             result.status, result.message = "skipped", "source disabled"
@@ -1061,6 +1475,10 @@ class Ingestor:
         with Session(self.engine) as s:
             c, u, ph = save_products(s, kept)
             s.commit()
+        if _kept_out is not None:
+            _kept_out.extend(kept)
+        if hydrate_fabric and self.detail_fabric_limit > 0:
+            await self.hydrate_missing_fabrics(kept, limit=self.detail_fabric_limit)
         result.saved, result.created, result.updated, result.price_rows = len(kept), c, u, ph
         if result.scraped == 0:
             result.status, result.message = "error", "page loaded but no products were extracted"
@@ -1070,11 +1488,14 @@ class Ingestor:
     async def ingest_all(self, names: Optional[Iterable[str]] = None) -> list[IngestResult]:
         wanted = [n.strip().lower() for n in names if n and n.strip()] if names else None
         results = []
+        newly_kept: list[ScrapedProduct] = []
         for src in self.cfg.active_sources:
             if wanted and not _source_matches(src.name, wanted):
                 continue
-            results.append(await self.ingest_source(src))
+            results.append(await self.ingest_source(src, hydrate_fabric=False, _kept_out=newly_kept))
             await asyncio.sleep(self.delay)
+        if self.detail_fabric_limit > 0:
+            await self.hydrate_missing_fabrics(newly_kept, limit=self.detail_fabric_limit)
         return results
 
 

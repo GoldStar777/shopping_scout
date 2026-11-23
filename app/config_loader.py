@@ -213,6 +213,15 @@ class Source(_Strict):
     type: Literal["crawl4ai", "shopify", "shopify_or_crawl"]
     tier: str = Field(min_length=1)
     enabled: bool = True
+    gender: Optional[Literal["mens", "womens", "unisex", "unknown"]] = None
+
+    @field_validator("gender", mode="before")
+    @classmethod
+    def _normalize_gender(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            s = v.strip().lower()
+            return s or None
+        return v
 
     @property
     def domain(self) -> str:

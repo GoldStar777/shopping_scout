@@ -7,6 +7,7 @@ Exits non-zero on any failure.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -67,7 +68,7 @@ from app.ai_inspector import (  # noqa: E402
     resolve_brand_size_guide,
     warmup_local_vlm,
 )
-from app.config_loader import CONFIG_DIR, ProfileConfig, load_all_configs  # noqa: E402
+from app.config_loader import CONFIG_DIR, ProfileConfig, Source, load_all_configs  # noqa: E402
 from app.database import (  # noqa: E402
     DEFAULT_DB_PATH,
     FeedbackAction,
@@ -91,7 +92,14 @@ from app.fit_engine import (  # noqa: E402
     normalize_fit_feedback,
     parse_fit_notes,
 )
-from app.ingestor import get_90_day_price_stats_map  # noqa: E402
+from app.ingestor import (  # noqa: E402
+    Ingestor,
+    detect_gender,
+    extract_detail_fabric,
+    extract_products_from_html,
+    get_90_day_price_stats_map,
+    source_default_gender,
+)
 from app.main import app  # noqa: E402
 from app.scoring_engine import (  # noqa: E402
     _compute_anchor_centroid,
@@ -4070,6 +4078,334 @@ def _():
                         )
 
     return "1-obs low_sub fix, calibrated visual_sub/buckets, OOS/size filter, colourway grouping & score sync OK"
+
+
+# ------------------------------------------------------------------ Check 15
+@check("Phase 2 Ingestion: explicit gender config, SPA JSON/card extractors & bounded detail_fabric_limit hydration")
+def _():
+    cfg = load_all_configs()
+    by_name = {s.name: s for s in cfg.sources.whitelisted_sources}
+
+    # (a) Explicit gender: mens overrides URL heuristics safely while preserving women's detection
+    ms_src = by_name["M&S Autograph"]
+    lyle_src = by_name["Lyle & Scott Mens Sale"]
+    assert source_default_gender(ms_src) == "mens"
+    assert source_default_gender(lyle_src) == "mens"
+    assert detect_gender(None, "Autograph Textured Knit Polo", default=source_default_gender(ms_src)) == "mens"
+    assert detect_gender(None, "Women's Running Trainer", default=source_default_gender(ms_src)) == "womens"
+
+    # (b) Expanded SPA JSON & HTML card extraction fixtures
+    # 1. Next.js props.pageProps with GraphQL edges/node
+    nextjs_html = f"""
+    <html><body>
+      <script id="__NEXT_DATA__" type="application/json">{json.dumps({
+          "props": {
+              "pageProps": {
+                  "catalog": {
+                      "products": {
+                          "edges": [
+                              {
+                                  "node": {
+                                      "title": "Merino Funnel Neck Half-Zip",
+                                      "pdpLink": "/shop/merino-half-zip-navy",
+                                      "currentPrice": "£68.00",
+                                      "wasPrice": "£125.00",
+                                      "sizes": [{"label": "M", "inStock": True}, {"label": "L", "inStock": False}],
+                                      "images": [{"url": "/img/halfzip.jpg"}],
+                                  }
+                              },
+                              {
+                                  "node": {
+                                      "title": "Pleated Tailored Trousers",
+                                      "seoUrl": "/shop/pleated-trousers-charcoal",
+                                      "salePrice": 55.0,
+                                      "originalPrice": 110.0,
+                                      "availableSizes": ["32R", "34R"],
+                                      "imageUrl": "https://cdn.example.com/trousers.jpg",
+                                  }
+                              },
+                          ]
+                      }
+                  }
+              }
+          }
+      })}</script>
+    </body></html>
+    """
+    next_items = extract_products_from_html(nextjs_html, by_name["Reiss Sale"], "https://www.reiss.com/shop/feat-sale")
+    assert len(next_items) == 2, f"Expected 2 Next.js edge/node items, got {len(next_items)}"
+    assert next_items[0].title == "Merino Funnel Neck Half-Zip"
+    assert next_items[0].current_price == 68.0 and next_items[0].rrp == 125.0
+    assert next_items[0].sizes_available == ["M"]
+    assert next_items[0].image_url == "https://www.reiss.com/img/halfzip.jpg"
+    assert next_items[1].sizes_available == ["32R", "34R"]
+
+    # 2. window.__APOLLO_STATE__ normalized cache dict
+    apollo_payload = json.dumps({
+        "ROOT_QUERY": {"__typename": "Query"},
+        "Image:1": {"__typename": "Image", "url": "https://img.example.com/skip.jpg"},
+        "Product:101": {
+            "name": "Autograph Cashmere Blend Crew",
+            "url": "/p/autograph-cashmere-crew",
+            "price": {"current": 75.0, "previousPrice": 130.0},
+            "availableSizes": ["M", "L"],
+            "image": "https://img.example.com/cashmere.jpg",
+        },
+        "Product:102": {
+            "name": "Autograph Wool Blend Overshirt",
+            "url": "/p/autograph-wool-overshirt",
+            "price": {"current": 65.0, "previousPrice": 110.0},
+            "availableSizes": ["M"],
+            "image": "https://img.example.com/overshirt.jpg",
+        },
+    })
+    apollo_html = f"<html><body><script>window.__APOLLO_STATE__ = {apollo_payload};</script></body></html>"
+    apollo_items = extract_products_from_html(apollo_html, ms_src, str(ms_src.url))
+    assert len(apollo_items) == 2, f"Expected 2 Apollo items, got {len(apollo_items)}"
+    assert all(p.gender == "mens" for p in apollo_items)
+    assert apollo_items[0].current_price == 75.0 and apollo_items[0].rrp == 130.0
+    assert apollo_items[0].image_url == "https://img.example.com/cashmere.jpg"
+
+    # 3. Uniqlo / FastRetailing JSON payload
+    uniqlo_src = by_name["Uniqlo AIRism"]
+    uniqlo_html = f"""
+    <html><body>
+      <script id="__PRELOADED_STATE__" type="application/json">{json.dumps({
+          "products": [
+              {
+                  "l1Name": "AIRism Cotton Crew Neck T-Shirt",
+                  "productId": "E465185-000",
+                  "priceGroup": "00",
+                  "prices": {
+                      "promo": {"value": 12.9},
+                      "base": {"value": 19.9},
+                  },
+                  "images": {"main": {"09": {"image": "https://image.uniqlo.com/UQ/ST3/uk/imagesgoods/465185/item/ukgoods_09_465185.jpg"}}},
+                  "sizes": [{"name": "M", "displayFlag": True}, {"name": "L", "displayFlag": False}],
+              },
+              {
+                  "l1Name": "AIRism UV Protection Hoodie",
+                  "productId": "E465190-000",
+                  "priceGroup": "00",
+                  "prices": {
+                      "promo": None,
+                      "base": {"value": 29.9},
+                  },
+                  "images": {"main": {"69": {"image": "https://image.uniqlo.com/UQ/ST3/uk/imagesgoods/465190/item/ukgoods_69_465190.jpg"}}},
+                  "sizes": [{"name": "M", "displayFlag": True}],
+              },
+          ]
+      })}</script>
+    </body></html>
+    """
+    uniqlo_items = extract_products_from_html(uniqlo_html, uniqlo_src, "https://www.uniqlo.com/uk/en/men/airism")
+    assert len(uniqlo_items) == 2
+    assert uniqlo_items[0].url == "https://www.uniqlo.com/uk/en/products/E465185-000/00"
+    assert uniqlo_items[0].current_price == 12.9 and uniqlo_items[0].rrp == 19.9
+    assert uniqlo_items[0].sizes_available == ["M"]
+    assert "465185" in (uniqlo_items[0].image_url or "")
+    assert uniqlo_items[1].current_price == 29.9 and uniqlo_items[1].rrp == 29.9
+
+    # 4. HTML <article> and data-product cards with £ prices & <img> tags
+    boohoo_src = by_name["boohooMAN Mens"]
+    dp_attr = json.dumps({
+        "title": "Boxy Heavyweight Loopback Hoodie",
+        "url": "/p/boxy-loopback-hoodie",
+        "currentPrice": "£18.00",
+        "originalPrice": "£36.00",
+        "sizes": ["S", "M"],
+    }).replace('"', "&quot;")
+    card_html = f"""
+    <html><body>
+      <article class="product-tile" data-product="{dp_attr}">
+        <img data-src="https://media.boohooman.com/hoodie.jpg" />
+      </article>
+      <article class="product-tile">
+        <a href="/p/tailored-relaxed-chino">
+          <img src="/img/chino.jpg" alt="Tailored Relaxed Chino" />
+          <h3>Tailored Relaxed Chino</h3>
+        </a>
+        <span data-size="32R">32R</span>
+        <span data-size="M">M</span>
+        <span class="was">£40.00</span>
+        <span class="now">£22.00</span>
+      </article>
+    </body></html>
+    """
+    card_items = extract_products_from_html(card_html, boohoo_src, "https://www.boohooman.com/categories/mens-sale")
+    assert len(card_items) == 2
+    by_title = {p.title: p for p in card_items}
+    assert by_title["Boxy Heavyweight Loopback Hoodie"].current_price == 18.0
+    assert by_title["Boxy Heavyweight Loopback Hoodie"].rrp == 36.0
+    assert by_title["Boxy Heavyweight Loopback Hoodie"].image_url == "https://media.boohooman.com/hoodie.jpg"
+    assert by_title["Tailored Relaxed Chino"].current_price == 22.0
+    assert by_title["Tailored Relaxed Chino"].rrp == 40.0
+    assert by_title["Tailored Relaxed Chino"].sizes_available == ["32R", "M"]
+    assert by_title["Tailored Relaxed Chino"].image_url == "https://www.boohooman.com/img/chino.jpg"
+
+    # Detail-page fabric composition extraction
+    detail_html = "<html><body><ul><li>100% Merino Wool</li><li>Machine washable</li></ul></body></html>"
+    assert extract_detail_fabric(detail_html) == "100% Merino Wool"
+
+    # (c) Bounded detail_fabric_limit hydration & POST /api/sync wiring
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        iso_db = td_path / "phase2_hydrate.db"
+        eng = init_db(iso_db)
+        base_ts = utcnow()
+        with Session(eng) as s:
+            s.add_all(
+                [
+                    Product(
+                        url="https://example.com/p/missing-1",
+                        source_name="Reiss Sale",
+                        brand="Reiss",
+                        title="Item Missing Fabric 1",
+                        category="knitwear_top",
+                        current_price=50.0,
+                        rrp=100.0,
+                        in_stock=True,
+                        fabric=None,
+                        first_seen=base_ts,
+                        last_seen=base_ts,
+                    ),
+                    Product(
+                        url="https://example.com/p/missing-2",
+                        source_name="Reiss Sale",
+                        brand="Reiss",
+                        title="Item Missing Fabric 2 (Blocked)",
+                        category="knitwear_top",
+                        current_price=40.0,
+                        rrp=80.0,
+                        in_stock=True,
+                        fabric=None,
+                        first_seen=base_ts - timedelta(seconds=10),
+                        last_seen=base_ts - timedelta(seconds=10),
+                    ),
+                    Product(
+                        url="https://example.com/p/missing-3",
+                        source_name="Reiss Sale",
+                        brand="Reiss",
+                        title="Item Missing Fabric 3",
+                        category="shirts",
+                        current_price=35.0,
+                        rrp=70.0,
+                        in_stock=True,
+                        fabric=None,
+                        first_seen=base_ts - timedelta(seconds=20),
+                        last_seen=base_ts - timedelta(seconds=20),
+                    ),
+                    Product(
+                        url="https://example.com/p/missing-4-beyond-cap",
+                        source_name="Reiss Sale",
+                        brand="Reiss",
+                        title="Item Missing Fabric 4 (Beyond Limit)",
+                        category="polo",
+                        current_price=30.0,
+                        rrp=60.0,
+                        in_stock=True,
+                        fabric=None,
+                        first_seen=base_ts - timedelta(seconds=30),
+                        last_seen=base_ts - timedelta(seconds=30),
+                    ),
+                    Product(
+                        url="https://example.com/p/oos-missing",
+                        source_name="Reiss Sale",
+                        brand="Reiss",
+                        title="OOS Item Missing Fabric",
+                        category="polo",
+                        current_price=20.0,
+                        rrp=60.0,
+                        in_stock=False,
+                        fabric=None,
+                        first_seen=base_ts,
+                        last_seen=base_ts,
+                    ),
+                    Product(
+                        url="https://example.com/p/already-hydrated",
+                        source_name="Reiss Sale",
+                        brand="Reiss",
+                        title="Already Hydrated Knit",
+                        category="knitwear_top",
+                        current_price=60.0,
+                        rrp=120.0,
+                        in_stock=True,
+                        fabric="100% Merino Wool",
+                        first_seen=base_ts,
+                        last_seen=base_ts,
+                    ),
+                ]
+            )
+            s.commit()
+
+        ing = Ingestor(
+            sources_cfg=cfg.sources,
+            engine=eng,
+            detail_fabric_limit=3,
+            detail_fabric_concurrency=2,
+            detail_fabric_timeout_s=2.0,
+            polite_delay_s=0.0,
+        )
+        attempted: list[str] = []
+        active = 0
+        peak_active = 0
+
+        async def _fake_fetch_detail(url: str):
+            nonlocal active, peak_active
+            attempted.append(url)
+            active += 1
+            peak_active = max(peak_active, active)
+            try:
+                await asyncio.sleep(0.02)
+                if "missing-1" in url:
+                    return "100% Cotton"
+                if "missing-2" in url:
+                    return None  # simulates blocked/timed-out detail page
+                if "missing-3" in url:
+                    return "88% Polyester, 12% Elastane"
+                return "100% Linen"
+            finally:
+                active -= 1
+
+        ing._fetch_detail_fabric_for_url = _fake_fetch_detail  # type: ignore[method-assign]
+        hydrated_count = asyncio.run(ing.hydrate_missing_fabrics())
+        assert hydrated_count == 2, f"Expected 2 persisted fabrics, got {hydrated_count}"
+        assert len(attempted) == 3, f"Expected strictly 3 URLs attempted, got {attempted}"
+        assert peak_active <= 2, f"Concurrency cap violated: peak={peak_active}"
+        assert "https://example.com/p/oos-missing" not in attempted
+        assert "https://example.com/p/already-hydrated" not in attempted
+
+        with Session(eng) as s:
+            rows = {r.url: r.fabric for r in s.scalars(select(Product)).all()}
+            assert rows["https://example.com/p/missing-1"] == "100% Cotton"
+            assert rows["https://example.com/p/missing-2"] is None
+            assert rows["https://example.com/p/missing-3"] == "88% Polyester, 12% Elastane"
+            assert rows["https://example.com/p/missing-4-beyond-cap"] is None
+            assert rows["https://example.com/p/oos-missing"] is None
+            assert rows["https://example.com/p/already-hydrated"] == "100% Merino Wool"
+        eng.dispose()
+
+        # Verify POST /api/sync with scrape=true forwards detail_fabric_limit=20
+        paths = _copy_workspace_to_temp(td_path / "ws_sync")
+        sync_kwargs_seen: list[dict] = []
+
+        async def _stub_run_ingestion(*args, **kwargs):
+            del args
+            sync_kwargs_seen.append(kwargs)
+            return []
+
+        orig_run_ing = main_mod.run_ingestion
+        try:
+            main_mod.run_ingestion = _stub_run_ingestion  # type: ignore[assignment]
+            with _ScopedAppWorkspace(paths):
+                with TestClient(app) as client:
+                    resp = client.post("/api/sync", data={"scrape": "true"})
+                    assert resp.status_code == 200, resp.text
+        finally:
+            main_mod.run_ingestion = orig_run_ing  # type: ignore[assignment]
+        assert sync_kwargs_seen and sync_kwargs_seen[0].get("detail_fabric_limit") == 20, sync_kwargs_seen
+
+    return "Explicit gender:mens config, SPA Next.js/Apollo/Uniqlo/card extraction & bounded detail_fabric_limit OK"
 
 
 if __name__ == "__main__":

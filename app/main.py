@@ -1215,6 +1215,7 @@ async def sync_and_rescore(
             engine=engine,
             max_shopify_pages=1,
             max_products_per_source=60,
+            detail_fabric_limit=20,
         )
         ok_count = sum(1 for r in results if r.status == "ok")
         saved_count = sum(r.saved for r in results)
@@ -3933,7 +3934,7 @@ def update_sources_config(
             if not isinstance(raw, dict):
                 raise ValueError("sources.yaml must be a top-level YAML mapping")
             validated = SourcesConfig.model_validate(raw)
-            written = _write_yaml_text(path, validated.model_dump(mode="json"))
+            written = _write_yaml_text(path, validated.model_dump(mode="json", exclude_none=True))
         else:
             current = load_all_configs(config_dir).sources.model_dump(mode="json")
             if cross_gender_enabled is not None:
@@ -3969,7 +3970,7 @@ def update_sources_config(
                     if src["name"].lower() == target_name:
                         src["enabled"] = not bool(src.get("enabled", True))
             validated = SourcesConfig.model_validate(current)
-            written = _write_yaml_text(path, validated.model_dump(mode="json"))
+            written = _write_yaml_text(path, validated.model_dump(mode="json", exclude_none=True))
     except (yaml.YAMLError, ValidationError, ValueError, ConfigError) as exc:
         return _render_config_status(
             request, "sources", False, f"Validation failed: {exc}", status_code=422
