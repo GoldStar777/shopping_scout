@@ -18,9 +18,10 @@ import tempfile
 import time
 import traceback
 import warnings
-from io import BytesIO
-from pathlib import Path
-from types import SimpleNamespace
+from datetime import timedelta  # noqa: E402
+from io import BytesIO  # noqa: E402
+from pathlib import Path  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -71,10 +72,12 @@ from app.database import (  # noqa: E402
     DEFAULT_DB_PATH,
     FeedbackAction,
     LearnedWeights,
+    PriceHistory,
     Product,
     UserFeedback,
     WardrobeItem,
     init_db,
+    utcnow,
 )
 from app.fit_engine import (  # noqa: E402
     BUILTIN_BRAND_SIZE_CHARTS,
@@ -88,9 +91,14 @@ from app.fit_engine import (  # noqa: E402
     normalize_fit_feedback,
     parse_fit_notes,
 )
+from app.ingestor import get_90_day_price_stats_map  # noqa: E402
 from app.main import app  # noqa: E402
 from app.scoring_engine import (  # noqa: E402
     _compute_anchor_centroid,
+    classify_bucket,
+    load_contextual_fabric_affinities,
+    load_fit_note_preferences,
+    load_styling_usage_preferences,
     learn_contextual_fabric_affinities,
     learn_styling_usage_preferences,
     parse_styling_usage_cues,
@@ -3852,6 +3860,216 @@ def _():
                     assert wi2.brand == "M&S Autograph"
 
     return "Wishlist Bought -> Move to Wardrobe endpoint, UI, image/embedding copy & BrandSizeGuide OK"
+
+
+# ------------------------------------------------------------------ Check 14
+@check("Phase 1 Deals Engine: 1-obs low_sub fix, calibrated visual_sub/buckets, OOS/size filter, colourway grouping & score sync")
+def _():
+    # (a) 1-observation historical_low inflation fix + multi-obs verified drop check
+    cfg = load_all_configs()
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        iso_db = td_path / "phase1.db"
+        eng = init_db(iso_db)
+        now = utcnow()
+        with Session(eng) as s:
+            p_full = Product(
+                url="https://example.com/p/full-1obs",
+                source_name="Reiss Sale",
+                brand="Reiss",
+                title="Merino Crew Knit",
+                category="knitwear_top",
+                current_price=80.0,
+                rrp=80.0,
+                in_stock=True,
+                sizes_available=["M"],
+            )
+            p_sale = Product(
+                url="https://example.com/p/sale-1obs",
+                source_name="Reiss Sale",
+                brand="Reiss",
+                title="Merino Half-Zip Knit",
+                category="knitwear_top",
+                current_price=55.0,
+                rrp=100.0,
+                in_stock=True,
+                sizes_available=["M"],
+            )
+            p_flat2 = Product(
+                url="https://example.com/p/flat-2obs",
+                source_name="Reiss Sale",
+                brand="Reiss",
+                title="Flat Price Polo",
+                category="polo",
+                current_price=40.0,
+                rrp=60.0,
+                in_stock=True,
+                sizes_available=["M"],
+            )
+            p_drop2 = Product(
+                url="https://example.com/p/drop-2obs",
+                source_name="Reiss Sale",
+                brand="Reiss",
+                title="Dropped Merino Quarter-Zip",
+                category="knitwear_top",
+                current_price=45.0,
+                rrp=100.0,
+                in_stock=True,
+                sizes_available=["M"],
+            )
+            s.add_all([p_full, p_sale, p_flat2, p_drop2])
+            s.flush()
+            s.add_all(
+                [
+                    PriceHistory(product_id=p_full.id, price=80.0, rrp=80.0, in_stock=True, scraped_at=now),
+                    PriceHistory(product_id=p_sale.id, price=55.0, rrp=100.0, in_stock=True, scraped_at=now),
+                    PriceHistory(product_id=p_flat2.id, price=40.0, rrp=60.0, in_stock=True, scraped_at=now - timedelta(days=5)),
+                    PriceHistory(product_id=p_flat2.id, price=40.0, rrp=60.0, in_stock=True, scraped_at=now),
+                    PriceHistory(product_id=p_drop2.id, price=70.0, rrp=100.0, in_stock=True, scraped_at=now - timedelta(days=7)),
+                    PriceHistory(product_id=p_drop2.id, price=45.0, rrp=100.0, in_stock=True, scraped_at=now),
+                ]
+            )
+            s.commit()
+
+            sp_full = score_product(p_full, session=s, profile=cfg.profile, discounts_cfg=cfg.discounts, sources_cfg=cfg.sources, persist=False)
+            sp_sale = score_product(p_sale, session=s, profile=cfg.profile, discounts_cfg=cfg.discounts, sources_cfg=cfg.sources, persist=False)
+            sp_flat2 = score_product(p_flat2, session=s, profile=cfg.profile, discounts_cfg=cfg.discounts, sources_cfg=cfg.sources, persist=False)
+            sp_drop2 = score_product(p_drop2, session=s, profile=cfg.profile, discounts_cfg=cfg.discounts, sources_cfg=cfg.sources, persist=False)
+
+            assert sp_full.subscores["historical_low"] == 50.0, sp_full.subscores
+            assert "At 90-Day Low" not in sp_full.badges
+            assert sp_sale.subscores["historical_low"] == 60.0, sp_sale.subscores
+            assert "At 90-Day Low" not in sp_sale.badges
+            assert sp_flat2.subscores["historical_low"] == 60.0, sp_flat2.subscores
+            assert "At 90-Day Low" not in sp_flat2.badges
+            assert sp_drop2.subscores["historical_low"] == 100.0, sp_drop2.subscores
+            assert "At 90-Day Low" in sp_drop2.badges
+
+            # (b) Calibrated visual_sub ([0.45, 0.80] -> [0, 100]) & tightened bucket thresholds
+            dim = 768
+            centroid = np.zeros(dim, dtype=np.float32)
+            centroid[0] = 1.0
+            for cos_target, expected_vis in [(0.45, 0.0), (0.625, 50.0), (0.80, 100.0)]:
+                v = np.zeros(dim, dtype=np.float32)
+                v[0] = cos_target
+                v[1] = float(np.sqrt(max(0.0, 1.0 - cos_target * cos_target)))
+                p_full.embedding = l2_normalize(v).tobytes()
+                sp_v = score_product(
+                    p_full,
+                    session=s,
+                    profile=cfg.profile,
+                    discounts_cfg=cfg.discounts,
+                    sources_cfg=cfg.sources,
+                    taste_centroid=centroid,
+                    persist=False,
+                )
+                assert abs(sp_v.subscores["visual"] - expected_vis) <= 0.2, (cos_target, sp_v.subscores["visual"])
+
+            assert classify_bucket(78.0, 75.0) == "Unicorn"
+            assert classify_bucket(77.9, 75.0) == "Steal"
+            assert classify_bucket(76.0, 74.9) == "Grail"
+            assert classify_bucket(75.9, 74.9) == "Standard"
+            assert classify_bucket(55.0, 75.0) == "Steal"
+            assert classify_bucket(54.9, 75.0) == "Standard"
+            assert classify_bucket(70.0, 70.0) == "Standard"
+        eng.dispose()
+
+        # (c), (d), (e) Full /deals filtering, colourway grouping & score sync on DB copy
+        paths = _copy_workspace_to_temp(td_path / "ws")
+        with _ScopedAppWorkspace(paths):
+            with TestClient(app) as client:
+                # Live DB already contains OOS id=69 (Golf Club Essential Polo - White),
+                # size-mismatch id=66 (Unisex Waterproof Jacket - Black ['S']) / id=77 (['2XL','3XL']),
+                # letter-sized shorts id=8 (Apex Shorts ['xs'..'3xl']),
+                # and duplicate colourways (Arrival T-Shirt, Men's Hooded Lightweight Coat - Black/Grey).
+                deals_default = client.get("/deals")
+                assert deals_default.status_code == 200
+                import html as html_lib
+
+                deals_body = html_lib.unescape(deals_default.text)
+                assert "Include OOS / Other Sizes" in deals_body
+                assert "Golf Club Essential Polo - White" not in deals_body
+                assert "Unisex Waterproof Jacket - Black" not in deals_body
+                assert "Official Haas Team Men's Driver T-Shirt" not in deals_body
+                # Letter-sized Gymshark shorts (contains M) must remain visible
+                assert "Apex Shorts" in deals_body
+
+                # Duplicate colourways collapse to 1 primary card + sibling pill
+                q_arrival = client.get("/deals", params={"q": "Arrival T-Shirt", "partial": "grid"})
+                assert q_arrival.status_code == 200
+                assert q_arrival.text.count("<article") == 1, q_arrival.text.count("<article")
+                assert "+4 colourways" in q_arrival.text
+                arrival_cards = re.findall(r'id="deal-card-\d+"', deals_body)
+                assert len(arrival_cards) < 60, f"Expected colourways to collapse, got {len(arrival_cards)} cards"
+                assert "Men's Hooded Lightweight Coat - Black" in deals_body
+                assert "+1 colourway" in deals_body
+                # Searching for sibling colour still finds grouped primary card
+                q_grey = client.get("/deals", params={"q": "Lightweight Coat", "partial": "grid"})
+                assert q_grey.status_code == 200
+                assert q_grey.text.count("<article") == 1
+                assert "Grey" in q_grey.text
+
+                # include_oos=1 brings back OOS and Other Sizes items with clear badges
+                deals_oos = client.get("/deals", params={"include_oos": "1"})
+                assert deals_oos.status_code == 200
+                deals_oos_body = html_lib.unescape(deals_oos.text)
+                assert "Golf Club Essential Polo - White" in deals_oos_body
+                assert "Unisex Waterproof Jacket - Black" in deals_oos_body
+                assert "Out of Stock" in deals_oos_body
+                assert "Other Sizes" in deals_oos_body
+
+                # Feedback persistence: posting feedback immediately re-scores persisted Product rows
+                with Session(app.state.engine) as s:
+                    target_prod = s.scalars(
+                        select(Product).where(Product.in_stock.is_(True), Product.embedding.is_not(None)).order_by(Product.id)
+                    ).first()
+                    assert target_prod is not None
+                    fb_pid = target_prod.id
+
+                fb_resp = client.post(
+                    f"/api/feedback/{fb_pid}",
+                    data={"action": "pass", "reason": "fleece"},
+                )
+                assert fb_resp.status_code == 200
+
+                with Session(app.state.engine) as s:
+                    cfg_now = load_all_configs(paths["config_dir"])
+                    lw_now = s.execute(select(LearnedWeights).where(LearnedWeights.name == "default")).scalar_one()
+                    stats_now = get_90_day_price_stats_map(s)
+                    fab_now = load_contextual_fabric_affinities(s)
+                    fit_now = load_fit_note_preferences(s)
+                    sty_now = load_styling_usage_preferences(s)
+                    centroid_now = bytes_to_embedding(lw_now.taste_embedding)
+                    for row in s.scalars(select(Product).order_by(Product.id)).all()[:15]:
+                        st = stats_now.get(row.id)
+                        fresh = score_product(
+                            row,
+                            session=s,
+                            profile=cfg_now.profile,
+                            discounts_cfg=cfg_now.discounts,
+                            sources_cfg=cfg_now.sources,
+                            taste_centroid=centroid_now,
+                            low_90d=st[0] if st is not None else None,
+                            high_90d=st[1] if st is not None else None,
+                            price_obs_count=st[2] if st is not None else 0,
+                            weights=lw_now,
+                            fabric_affinities=fab_now,
+                            fit_note_prefs=fit_now,
+                            styling_prefs=sty_now,
+                            persist=False,
+                        )
+                        assert row.goodness_score == fresh.goodness_score, (
+                            row.id,
+                            row.goodness_score,
+                            fresh.goodness_score,
+                        )
+                        assert row.deal_score == fresh.deal_score, (
+                            row.id,
+                            row.deal_score,
+                            fresh.deal_score,
+                        )
+
+    return "1-obs low_sub fix, calibrated visual_sub/buckets, OOS/size filter, colourway grouping & score sync OK"
 
 
 if __name__ == "__main__":

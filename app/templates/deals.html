@@ -82,6 +82,17 @@
           <option value="deal" {% if sort == 'deal' %}selected{% endif %}>Sort: Deal (D)</option>
           <option value="price_asc" {% if sort == 'price_asc' %}selected{% endif %}>Sort: Effective Price (Low–High)</option>
         </select>
+
+        <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-700 cursor-pointer hover:bg-slate-100 select-none">
+          <input
+            type="checkbox"
+            name="include_oos"
+            value="1"
+            {% if include_oos %}checked{% endif %}
+            class="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+          />
+          <span>Include OOS / Other Sizes</span>
+        </label>
       </div>
     </form>
   </section>

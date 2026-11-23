@@ -58,7 +58,12 @@ from app.fit_engine import (
     learn_fit_note_preferences,
     parse_fit_notes,
 )
-from app.ingestor import get_90_day_low, get_90_day_lows
+from app.ingestor import (
+    get_90_day_low,
+    get_90_day_lows,
+    get_90_day_price_stats,
+    get_90_day_price_stats_map,
+)
 from app.vision_engine import (
     DEFAULT_ANCHOR_DIR,
     DEFAULT_CACHE_PATH,
@@ -1410,20 +1415,31 @@ def _compute_deal_subscores(
     pb: PriceBreakdown,
     low_90d: Optional[float],
     sources_cfg: SourcesConfig,
-) -> tuple[float, float, float, float]:
+    *,
+    high_90d: Optional[float] = None,
+    price_obs_count: Optional[int] = None,
+) -> tuple[float, float, float, float, bool]:
     # 1) Percentage off RRP (using effective price so student promo boosts real discount)
     rrp_sub = float(np.clip((pb.total_discount_pct / 60.0) * 100.0, 0.0, 100.0))
 
-    # 2) Proximity to 90-day historical low
-    if low_90d is None or low_90d <= 0:
-        low_sub = 75.0 if pb.is_on_sale else 50.0
-    else:
-        best_obs = min(pb.effective_price, pb.sticker_price)
-        if best_obs <= low_90d + 1e-6:
+    # 2) Proximity to 90-day historical low (only award 100.0 with >=2 obs & a higher historical price)
+    obs = int(price_obs_count or 0)
+    best_obs = min(pb.effective_price, pb.sticker_price)
+    if low_90d is None or low_90d <= 0 or obs < 2:
+        low_sub = 60.0 if pb.is_on_sale else 50.0
+        is_verified_90d_low = False
+    elif best_obs <= low_90d + 1e-6:
+        has_higher_history = high_90d is not None and high_90d > low_90d + 1e-6
+        if has_higher_history:
             low_sub = 100.0
+            is_verified_90d_low = True
         else:
-            ratio_above = (best_obs - low_90d) / low_90d
-            low_sub = float(np.clip(100.0 * (1.0 - ratio_above / 0.50), 0.0, 100.0))
+            low_sub = 60.0 if pb.is_on_sale else 50.0
+            is_verified_90d_low = False
+    else:
+        ratio_above = (best_obs - low_90d) / low_90d
+        low_sub = float(np.clip(100.0 * (1.0 - ratio_above / 0.50), 0.0, 100.0))
+        is_verified_90d_low = False
 
     # 3) Student promo savings
     if pb.student_code_applied:
@@ -1451,7 +1467,7 @@ def _compute_deal_subscores(
     value_score += _SOURCE_TIER_BONUS.get(src_tier, 5.0)
     fabric_value_sub = float(np.clip(value_score, 0.0, 100.0))
 
-    return rrp_sub, low_sub, promo_sub, fabric_value_sub
+    return rrp_sub, low_sub, promo_sub, fabric_value_sub, is_verified_90d_low
 
 
 # ---------------------------------------------------------------------------
@@ -1459,11 +1475,11 @@ def _compute_deal_subscores(
 # ---------------------------------------------------------------------------
 def classify_bucket(goodness_score: float, deal_score: float) -> Bucket:
     """Classify an item into Unicorn, Grail, Steal, or Standard."""
-    if goodness_score >= 65.0 and deal_score >= 65.0:
+    if goodness_score >= 78.0 and deal_score >= 75.0:
         return "Unicorn"
-    if goodness_score >= 65.0:
+    if goodness_score >= 76.0 and deal_score < 75.0:
         return "Grail"
-    if deal_score >= 65.0 and goodness_score >= 45.0:
+    if deal_score >= 75.0 and 55.0 <= goodness_score < 78.0:
         return "Steal"
     return "Standard"
 
@@ -1494,6 +1510,8 @@ def score_product(
     fit_profile: Optional[FitProfile] = None,
     taste_centroid: Optional[np.ndarray] = None,
     low_90d: Optional[float] = None,
+    high_90d: Optional[float] = None,
+    price_obs_count: Optional[int] = None,
     weights: Optional[LearnedWeights] = None,
     fabric_affinities: Optional[ContextualFabricProfile] = None,
     fit_note_prefs: Optional[ContextualFitNotesProfile] = None,
@@ -1509,8 +1527,18 @@ def score_product(
         wardrobe_items=session.scalars(select(WardrobeItem)).all() if session is not None else None,
     )
 
-    if low_90d is None and session is not None and product.id is not None:
-        low_90d = get_90_day_low(session, product.id)
+    if (
+        (low_90d is None or price_obs_count is None or (low_90d is not None and high_90d is None))
+        and session is not None
+        and product.id is not None
+    ):
+        s_low, s_high, s_cnt = get_90_day_price_stats(session, product.id)
+        if low_90d is None:
+            low_90d = s_low
+        if high_90d is None:
+            high_90d = s_high
+        if price_obs_count is None:
+            price_obs_count = s_cnt
 
     if weights is None and session is not None:
         weights = session.execute(
@@ -1545,8 +1573,8 @@ def score_product(
     if cos_sim is None:
         visual_sub = 50.0
     else:
-        # FashionSigLIP image-image cosines typically sit in ~[0.15, 0.75]
-        visual_sub = float(np.clip(((cos_sim - 0.15) / 0.60) * 100.0, 0.0, 100.0))
+        # Calibrated FashionSigLIP image-image cosines [0.45, 0.80] -> [0, 100]
+        visual_sub = float(np.clip(((cos_sim - 0.45) / 0.35) * 100.0, 0.0, 100.0))
 
     style_sub, matched_details = _compute_style_subscore(product, blob, prof)
     fabric_sub, fabric_badges = _compute_fabric_subscore(product, blob)
@@ -1581,8 +1609,14 @@ def score_product(
     )
 
     # Deal (D) components
-    rrp_sub, low_sub, promo_sub, fabric_val_sub = _compute_deal_subscores(
-        product, blob, pb, low_90d, srcs
+    rrp_sub, low_sub, promo_sub, fabric_val_sub, is_verified_90d_low = _compute_deal_subscores(
+        product,
+        blob,
+        pb,
+        low_90d,
+        srcs,
+        high_90d=high_90d,
+        price_obs_count=price_obs_count,
     )
     deal = round(
         float(
@@ -1611,7 +1645,7 @@ def score_product(
             badges.append(b)
     if pb.student_code_applied:
         badges.append("Student Code Applied")
-    if low_90d is not None and sticker > 0 and min(pb.effective_price, sticker) <= low_90d + 1e-6:
+    if is_verified_90d_low and sticker > 0:
         badges.append("At 90-Day Low")
     if matched_details:
         badges.append("Preferred Collar / Detail")
@@ -1684,7 +1718,7 @@ def score_all_products(
             products, session=session, cache_path=cache_path, engine=vision_engine
         )
 
-    lows = get_90_day_lows(session)
+    stats_map = get_90_day_price_stats_map(session)
     weights = session.execute(
         select(LearnedWeights).where(LearnedWeights.name == "default")
     ).scalar_one_or_none()
@@ -1701,7 +1735,9 @@ def score_all_products(
             sources_cfg=srcs,
             fit_profile=fp,
             taste_centroid=taste_centroid,
-            low_90d=lows.get(p.id),
+            low_90d=stats_map[p.id][0] if p.id in stats_map else None,
+            high_90d=stats_map[p.id][1] if p.id in stats_map else None,
+            price_obs_count=stats_map[p.id][2] if p.id in stats_map else 0,
             weights=weights,
             fabric_affinities=fabric_affinities,
             fit_note_prefs=fit_note_prefs,
@@ -1906,6 +1942,7 @@ def record_feedback(
     anchor_dir: Path = DEFAULT_ANCHOR_DIR,
     cache_path: Path = DEFAULT_CACHE_PATH,
     vision_engine: Optional[FashionSigLIPEngine] = None,
+    rescore_products: bool = True,
 ) -> LearnedWeights:
     """Record user feedback, update Rocchio taste vector, and refit ``LearnedWeights``."""
     act = action if isinstance(action, FeedbackAction) else FeedbackAction(str(action).lower())
@@ -1977,4 +2014,38 @@ def record_feedback(
     lw = fit_vfm_weights(session)
     lw.n_updates = int(lw.n_updates or 0) + 1
     session.flush()
+
+    if rescore_products:
+        prof = profile or load_profile()
+        disc = discounts_cfg or load_discounts()
+        srcs = sources_cfg or load_sources()
+        fp = deduce_fit_profile(
+            prof, wardrobe_items=session.scalars(select(WardrobeItem)).all()
+        )
+        centroid = bytes_to_embedding(lw.taste_embedding) if lw.taste_embedding else None
+        stats_map = get_90_day_price_stats_map(session)
+        fab_aff = load_contextual_fabric_affinities(session)
+        fit_prefs = load_fit_note_preferences(session)
+        styling_prefs = load_styling_usage_preferences(session)
+        for prod in session.scalars(select(Product).order_by(Product.id)).all():
+            stat = stats_map.get(prod.id)
+            score_product(
+                prod,
+                session=session,
+                profile=prof,
+                discounts_cfg=disc,
+                sources_cfg=srcs,
+                fit_profile=fp,
+                taste_centroid=centroid,
+                low_90d=stat[0] if stat is not None else None,
+                high_90d=stat[1] if stat is not None else None,
+                price_obs_count=stat[2] if stat is not None else 0,
+                weights=lw,
+                fabric_affinities=fab_aff,
+                fit_note_prefs=fit_prefs,
+                styling_prefs=styling_prefs,
+                persist=True,
+            )
+        session.flush()
+
     return lw

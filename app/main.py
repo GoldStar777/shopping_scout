@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional, Sequence
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import numpy as np
@@ -91,6 +91,8 @@ from app.ingestor import (
     extract_products_from_html,
     get_90_day_low,
     get_90_day_lows,
+    get_90_day_price_stats,
+    get_90_day_price_stats_map,
     ingest_single_product_url,
     is_blocked_domain,
     run_ingestion,
@@ -98,6 +100,7 @@ from app.ingestor import (
 )
 from app.scoring_engine import (
     _FIT_CATEGORY_FALLBACK,
+    _normalize_size_set,
     ContextualFabricProfile,
     ContextualFitNotesProfile,
     ContextualStylingProfile,
@@ -220,11 +223,12 @@ def _ensure_initial_state(
                 select(LearnedWeights).where(LearnedWeights.name == "default")
             ).scalar_one_or_none()
             centroid = bytes_to_embedding(lw.taste_embedding) if lw and lw.taste_embedding else None
-            lows = get_90_day_lows(session)
+            low_stats = get_90_day_price_stats_map(session)
             fab_aff = load_contextual_fabric_affinities(session)
             fit_note_prefs = load_fit_note_preferences(session)
             styling_prefs = load_styling_usage_preferences(session)
             for prod in unscored:
+                stat = low_stats.get(prod.id)
                 score_product(
                     prod,
                     session=session,
@@ -233,7 +237,9 @@ def _ensure_initial_state(
                     sources_cfg=cfg.sources,
                     fit_profile=fp,
                     taste_centroid=centroid,
-                    low_90d=lows.get(prod.id),
+                    low_90d=stat[0] if stat is not None else None,
+                    high_90d=stat[1] if stat is not None else None,
+                    price_obs_count=stat[2] if stat is not None else 0,
                     weights=lw,
                     fabric_affinities=fab_aff,
                     fit_note_prefs=fit_note_prefs,
@@ -403,19 +409,269 @@ def _feedback_state_map(session: Session) -> dict[int, dict[str, Any]]:
     return state
 
 
+_ALPHA_SIZE_TOKENS = frozenset({"XS", "S", "M", "L", "XL", "XXL", "XXXL", "2XL", "3XL", "4XL", "5XL"})
+_ONE_SIZE_TOKENS = frozenset({"ONESIZE", "OS", "DEFAULTTITLE", "ONE", "FREE"})
+
+_COLOUR_TOKENS: frozenset[str] = frozenset(
+    {
+        "black",
+        "white",
+        "grey",
+        "gray",
+        "navy",
+        "blue",
+        "red",
+        "green",
+        "olive",
+        "khaki",
+        "beige",
+        "stone",
+        "sand",
+        "cream",
+        "ecru",
+        "ivory",
+        "brown",
+        "tan",
+        "camel",
+        "charcoal",
+        "slate",
+        "silver",
+        "gold",
+        "yellow",
+        "orange",
+        "pink",
+        "purple",
+        "burgundy",
+        "maroon",
+        "wine",
+        "teal",
+        "turquoise",
+        "mint",
+        "sage",
+        "forest",
+        "cobalt",
+        "indigo",
+        "denim",
+        "sky",
+        "coral",
+        "rust",
+        "ochre",
+        "plum",
+        "lilac",
+        "taupe",
+        "espresso",
+        "oat",
+        "oatmeal",
+        "chalk",
+        "bone",
+        "ash",
+        "smoke",
+        "graphite",
+        "onyx",
+        "obsidian",
+        "pebble",
+        "fog",
+        "frost",
+        "midnight",
+        "ink",
+        "steel",
+        "zinc",
+        "copper",
+        "bronze",
+        "berry",
+        "crimson",
+        "emerald",
+        "jade",
+        "lime",
+        "mustard",
+        "peach",
+        "rose",
+        "blush",
+        "violet",
+        "lavender",
+        "caviar",
+        "papaya",
+        "gunmetal",
+        "night",
+        "surf",
+        "web",
+        "multi",
+        "camo",
+        "print",
+        "marl",
+        "heather",
+        "washed",
+        "light",
+        "dark",
+        "pale",
+        "deep",
+        "bright",
+        "muted",
+        "soft",
+        "warm",
+        "cool",
+        "metallic",
+        "off",
+        "pure",
+        "jet",
+        "core",
+        "true",
+        "raw",
+        "faded",
+    }
+)
+_COLOUR_MODIFIER_ONLY = frozenset(
+    {"light", "dark", "pale", "deep", "bright", "muted", "soft", "warm", "cool", "off", "pure", "jet", "core", "true", "raw", "faded", "washed", "marl", "heather", "metallic", "the", "and", "with"}
+)
+_TRAILING_COLOUR_RE = re.compile(r"\s*[-–—|/]\s*([A-Za-z0-9 &/]+)$")
+_PAREN_COLOUR_RE = re.compile(r"\s*\(([A-Za-z0-9 &/]+)\)$")
+
+
+def _is_colour_phrase(phrase: str) -> bool:
+    words = [w.lower() for w in re.split(r"[\s/&]+", phrase.strip()) if w and w.lower() not in {"&", "and"}]
+    if not words or len(words) > 5:
+        return False
+    has_primary_colour = any(w in _COLOUR_TOKENS and w not in _COLOUR_MODIFIER_ONLY for w in words)
+    if not has_primary_colour:
+        return False
+    return all(w in _COLOUR_TOKENS or w in _COLOUR_MODIFIER_ONLY for w in words)
+
+
+def _split_base_title_and_colour(title: str) -> tuple[str, Optional[str]]:
+    clean = (title or "").strip()
+    if not clean:
+        return "", None
+    for pat in (_TRAILING_COLOUR_RE, _PAREN_COLOUR_RE):
+        m = pat.search(clean)
+        if m:
+            candidate = m.group(1).strip()
+            if _is_colour_phrase(candidate):
+                base = clean[: m.start()].strip(" -–—|/")
+                if base:
+                    return base, candidate
+    return clean, None
+
+
+def _colour_from_url(url: str) -> Optional[str]:
+    if not url:
+        return None
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    for key in ("colour", "color"):
+        vals = qs.get(key)
+        if vals and vals[0].strip():
+            return vals[0].replace("-", " ").replace("_", " ").strip().title()
+    slug = parsed.path.rstrip("/").split("/")[-1].lower()
+    if not slug:
+        return None
+    tokens = [t for t in re.split(r"[-_]+", slug) if t]
+    # Scan from right to left for contiguous colour tokens (ignoring season/SKU codes like aw26/ss25)
+    found: list[str] = []
+    for tok in reversed(tokens):
+        if tok in _COLOUR_TOKENS and tok not in _COLOUR_MODIFIER_ONLY:
+            found.append(tok)
+        elif found and tok in _COLOUR_MODIFIER_ONLY:
+            found.append(tok)
+        elif found:
+            break
+    if found:
+        return " ".join(reversed(found)).title()
+    return None
+
+
+def _colourway_group_key(product: Product) -> tuple[str, str]:
+    norm_brand = re.sub(r"\s+", " ", (product.brand or product.source_name or "").strip().lower())
+    base_title, _ = _split_base_title_and_colour(product.title or "")
+    norm_title = base_title.replace("’", "'").replace("‘", "'").lower()
+    norm_base = re.sub(r"\s+", " ", re.sub(r"[^\w\s']", " ", norm_title)).strip()
+    return norm_brand, norm_base
+
+
+def _normalize_product_sizes(sizes: Sequence[str], fit_cat: str) -> set[str]:
+    norm = _normalize_size_set(sizes)
+    if fit_cat == "footwear":
+        extra: set[str] = set()
+        for tok in norm:
+            if re.fullmatch(r"\d{1,2}(?:\.5)?", tok):
+                val = float(tok)
+                if 4.0 <= val <= 16.0:
+                    extra.add(f"UK{tok}")
+                elif 35.0 <= val <= 49.0:
+                    extra.add(f"EU{tok}")
+        norm |= extra
+    return norm
+
+
+def _waist_to_alpha_sizes(waist_lo: float, waist_hi: float) -> set[str]:
+    mid = (waist_lo + waist_hi) / 2.0
+    if mid < 29.0:
+        return {"XS"}
+    if mid < 31.5:
+        return {"S"}
+    if mid <= 34.0:
+        return {"M"}
+    if mid <= 37.0:
+        return {"L"}
+    if mid <= 40.0:
+        return {"XL"}
+    return {"XXL", "2XL"}
+
+
+def _effective_recommended_sizes(
+    fit_cat: str,
+    fit_profile: FitProfile,
+    avail_norm: set[str],
+) -> set[str]:
+    target = fit_profile.targets.get(fit_cat)
+    if not target or not target.recommended_sizes:
+        return set()
+    rec_norm = _normalize_size_set(target.recommended_sizes)
+    if not rec_norm:
+        return set()
+    # Bridge letter-sized bottoms (e.g. Gymshark shorts/pants in S/M/L) with waist targets (W32/32x30)
+    if (
+        fit_cat in {"shorts", "smart_trousers", "chinos", "jeans"}
+        and (avail_norm & _ALPHA_SIZE_TOKENS)
+        and not (rec_norm & _ALPHA_SIZE_TOKENS)
+    ):
+        tp_target = fit_profile.targets.get("track_pants")
+        if tp_target and tp_target.recommended_sizes:
+            tp_alpha = _normalize_size_set(tp_target.recommended_sizes) & _ALPHA_SIZE_TOKENS
+            if tp_alpha:
+                rec_norm |= tp_alpha
+        if not (rec_norm & _ALPHA_SIZE_TOKENS) and "waist" in target.measurements:
+            w = target.measurements["waist"]
+            rec_norm |= _waist_to_alpha_sizes(w.min, w.max)
+    return rec_norm
+
+
+def _is_size_mismatch(product: Product, fit_profile: FitProfile) -> bool:
+    if not product.sizes_available:
+        return False
+    cat = (product.category or "other").lower()
+    fit_cat = _FIT_CATEGORY_FALLBACK.get(cat, cat)
+    avail_norm = _normalize_product_sizes(product.sizes_available, fit_cat)
+    if not avail_norm or avail_norm <= _ONE_SIZE_TOKENS:
+        return False
+    rec_norm = _effective_recommended_sizes(fit_cat, fit_profile, avail_norm)
+    if not rec_norm:
+        return False
+    return not bool(avail_norm & rec_norm)
+
+
 def _matching_sizes_for_product(product: Product, fit_profile: FitProfile) -> list[str]:
     if not product.sizes_available:
         return []
     cat = (product.category or "other").lower()
     fit_cat = _FIT_CATEGORY_FALLBACK.get(cat, cat)
-    target = fit_profile.targets.get(fit_cat)
-    if not target or not target.recommended_sizes:
+    avail_norm = _normalize_product_sizes(product.sizes_available, fit_cat)
+    rec_norm = _effective_recommended_sizes(fit_cat, fit_profile, avail_norm)
+    if not rec_norm:
         return []
-    rec_norm = {re.sub(r"\s+", "", s).upper() for s in target.recommended_sizes}
     matches: list[str] = []
     for raw in product.sizes_available:
-        tok = re.sub(r"\s+", "", str(raw)).upper()
-        if tok in rec_norm or any(r in tok for r in rec_norm if len(r) >= 2):
+        raw_norm = _normalize_product_sizes([str(raw)], fit_cat)
+        if raw_norm & rec_norm:
             matches.append(str(raw))
     return matches
 
@@ -449,7 +705,58 @@ def _build_deal_card(
         "target_price": fb_state.get("target_price"),
         "matching_sizes": _matching_sizes_for_product(product, fit_profile),
         "is_off_season": is_off_season,
+        "is_oos": not bool(product.in_stock),
+        "is_size_mismatch": _is_size_mismatch(product, fit_profile),
+        "sibling_colourways": [],
     }
+
+
+def _deal_sort_key(card: dict[str, Any], sort_norm: str) -> tuple[Any, ...]:
+    if sort_norm == "goodness":
+        return (-card["scored"].goodness_score, -card["scored"].deal_score, card["product"].id or 0)
+    if sort_norm == "deal":
+        return (-card["scored"].deal_score, -card["scored"].goodness_score, card["product"].id or 0)
+    if sort_norm == "price_asc":
+        return (card["pb"].effective_price, -card["vfm_utility"], card["product"].id or 0)
+    return (-card["vfm_utility"], -card["scored"].goodness_score, -card["scored"].deal_score, card["product"].id or 0)
+
+
+def _group_colourway_cards(cards: list[dict[str, Any]], sort_norm: str) -> list[dict[str, Any]]:
+    # Prefer in-stock items as primary cards, then rank by the active sort order.
+    ordered = sorted(
+        cards,
+        key=lambda c: (0 if not c["is_oos"] else 1, *_deal_sort_key(c, sort_norm)),
+    )
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    primaries: list[dict[str, Any]] = []
+    for card in ordered:
+        prod = card["product"]
+        key = _colourway_group_key(prod)
+        if not key[1] or key not in groups:
+            card["sibling_colourways"] = []
+            groups[key] = card
+            primaries.append(card)
+            continue
+        primary = groups[key]
+        _, suffix_colour = _split_base_title_and_colour(prod.title or "")
+        colour_label = (
+            suffix_colour
+            or _colour_from_url(prod.url or "")
+            or f"Colourway {len(primary['sibling_colourways']) + 2}"
+        )
+        primary["sibling_colourways"].append(
+            {
+                "product_id": prod.id,
+                "title": prod.title,
+                "colour": colour_label,
+                "url": prod.url,
+                "effective_price": card["pb"].effective_price,
+                "sticker_price": card["pb"].sticker_price,
+                "in_stock": bool(prod.in_stock),
+            }
+        )
+    primaries.sort(key=lambda c: _deal_sort_key(c, sort_norm))
+    return primaries
 
 
 def _build_sparkline_svg(
@@ -544,7 +851,7 @@ def _score_single_card(
 ) -> dict[str, Any]:
     fp = fit_profile or _deduce_fit_profile_for_session(session, cfg.profile)
     centroid = bytes_to_embedding(weights.taste_embedding)
-    low_90d = get_90_day_low(session, product.id)
+    low_90d, high_90d, obs_cnt = get_90_day_price_stats(session, product.id)
     fab_aff = fabric_affinities or load_contextual_fabric_affinities(session)
     fit_prefs = fit_note_prefs or load_fit_note_preferences(session)
     style_prefs = styling_prefs or load_styling_usage_preferences(session)
@@ -557,6 +864,8 @@ def _score_single_card(
         fit_profile=fp,
         taste_centroid=centroid,
         low_90d=low_90d,
+        high_90d=high_90d,
+        price_obs_count=obs_cnt,
         weights=weights,
         fabric_affinities=fab_aff,
         fit_note_prefs=fit_prefs,
@@ -644,11 +953,12 @@ def _rescore_products_for_wardrobe(
     fp = fit_profile or _deduce_fit_profile_for_session(session, cfg.profile)
     lw = _get_weights(session)
     centroid = bytes_to_embedding(lw.taste_embedding)
-    lows = get_90_day_lows(session)
+    stats_map = get_90_day_price_stats_map(session)
     fab_aff = load_contextual_fabric_affinities(session)
     fit_prefs = load_fit_note_preferences(session)
     styling_prefs = load_styling_usage_preferences(session)
     for prod in products:
+        stat = stats_map.get(prod.id)
         score_product(
             prod,
             session=session,
@@ -657,7 +967,9 @@ def _rescore_products_for_wardrobe(
             sources_cfg=cfg.sources,
             fit_profile=fp,
             taste_centroid=centroid,
-            low_90d=lows.get(prod.id),
+            low_90d=stat[0] if stat is not None else None,
+            high_90d=stat[1] if stat is not None else None,
+            price_obs_count=stat[2] if stat is not None else 0,
             weights=lw,
             fabric_affinities=fab_aff,
             fit_note_prefs=fit_prefs,
@@ -761,6 +1073,7 @@ def deals_page(
     sort: str = Query("vfm"),
     q: str = Query(""),
     category: str = Query(""),
+    include_oos: str = Query(""),
     partial: str = Query(""),
     session: Session = Depends(get_db),
 ):
@@ -769,19 +1082,28 @@ def deals_page(
     fp = _deduce_fit_profile_for_session(session, cfg.profile)
     weights = _get_weights(session)
     centroid = bytes_to_embedding(weights.taste_embedding)
-    lows = get_90_day_lows(session)
+    stats_map = get_90_day_price_stats_map(session)
     fb_map = _feedback_state_map(session)
     fab_aff = load_contextual_fabric_affinities(session)
     fit_prefs = load_fit_note_preferences(session)
     styling_prefs = load_styling_usage_preferences(session)
 
+    include_oos_flag = include_oos.strip().lower() in {"1", "true", "yes", "on"}
+    sort_norm = sort.strip().lower()
+    if sort_norm not in {"vfm", "goodness", "deal", "price_asc"}:
+        sort_norm = "vfm"
+
     products = session.scalars(select(Product).order_by(Product.id)).all()
-    all_cards: list[dict[str, Any]] = []
+    eligible_cards: list[dict[str, Any]] = []
     available_categories: set[str] = set()
 
     for prod in products:
         if prod.category:
             available_categories.add(prod.category)
+        stat = stats_map.get(prod.id)
+        low_90d = stat[0] if stat is not None else None
+        high_90d = stat[1] if stat is not None else None
+        obs_cnt = stat[2] if stat is not None else 0
         scored = score_product(
             prod,
             session=session,
@@ -790,16 +1112,21 @@ def deals_page(
             sources_cfg=cfg.sources,
             fit_profile=fp,
             taste_centroid=centroid,
-            low_90d=lows.get(prod.id),
+            low_90d=low_90d,
+            high_90d=high_90d,
+            price_obs_count=obs_cnt,
             weights=weights,
             fabric_affinities=fab_aff,
             fit_note_prefs=fit_prefs,
             styling_prefs=styling_prefs,
             persist=False,
         )
-        all_cards.append(
-            _build_deal_card(prod, scored, fb_map.get(prod.id, {}), lows.get(prod.id), fp)
-        )
+        card = _build_deal_card(prod, scored, fb_map.get(prod.id, {}), low_90d, fp)
+        if not include_oos_flag and (card["is_oos"] or card["is_size_mismatch"]):
+            continue
+        eligible_cards.append(card)
+
+    all_cards = _group_colourway_cards(eligible_cards, sort_norm)
 
     counts = {
         "all": len(all_cards),
@@ -836,6 +1163,11 @@ def deals_page(
             or q_norm in (c["product"].fabric or "").lower()
             or q_norm in (c["product"].source_name or "").lower()
             or q_norm in (c["product"].category or "").lower()
+            or any(
+                q_norm in (sib.get("title") or "").lower()
+                or q_norm in (sib.get("colour") or "").lower()
+                for sib in c.get("sibling_colourways", [])
+            )
         ]
 
     cat_norm = category.strip().lower()
@@ -844,22 +1176,7 @@ def deals_page(
             c for c in filtered if (c["product"].category or "").lower() == cat_norm
         ]
 
-    sort_norm = sort.strip().lower()
-    if sort_norm == "goodness":
-        filtered.sort(key=lambda c: (-c["scored"].goodness_score, -c["scored"].deal_score))
-    elif sort_norm == "deal":
-        filtered.sort(key=lambda c: (-c["scored"].deal_score, -c["scored"].goodness_score))
-    elif sort_norm == "price_asc":
-        filtered.sort(key=lambda c: (c["pb"].effective_price, -c["vfm_utility"]))
-    else:
-        sort_norm = "vfm"
-        filtered.sort(
-            key=lambda c: (
-                -c["vfm_utility"],
-                -c["scored"].goodness_score,
-                -c["scored"].deal_score,
-            )
-        )
+    filtered.sort(key=lambda c: _deal_sort_key(c, sort_norm))
 
     ctx = {
         **_nav_context("deals", weights, cfg),
@@ -869,6 +1186,7 @@ def deals_page(
         "sort": sort_norm,
         "q": q,
         "category": cat_norm,
+        "include_oos": include_oos_flag,
         "categories": sorted(available_categories),
     }
     if partial == "grid" or (request.headers.get("HX-Request") == "true" and partial == "grid"):
@@ -964,17 +1282,21 @@ def post_feedback(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid action: {action}") from exc
 
+    cfg = load_all_configs(config_dir)
     weights = record_feedback(
         session,
         product_id=product_id,
         action=fb_action,
         reason=reason,
+        profile=cfg.profile,
+        discounts_cfg=cfg.discounts,
+        sources_cfg=cfg.sources,
         anchor_dir=anchor_dir,
         cache_path=cache_path,
+        rescore_products=True,
     )
     session.commit()
 
-    cfg = load_all_configs(config_dir)
     card = _score_single_card(session, product, cfg, weights)
     session.commit()
 
@@ -2005,7 +2327,7 @@ def _wishlist_items(
         .where(Product.id.in_(ordered_pids))
     ).all()
     by_id = {p.id: p for p in products}
-    lows = get_90_day_lows(session)
+    stats_map = get_90_day_price_stats_map(session)
     fab_aff = load_contextual_fabric_affinities(session)
     fit_prefs = load_fit_note_preferences(session)
     styling_prefs = load_styling_usage_preferences(session)
@@ -2015,7 +2337,10 @@ def _wishlist_items(
         prod = by_id.get(pid)
         if prod is None:
             continue
-        low_90d = lows.get(prod.id)
+        stat = stats_map.get(prod.id)
+        low_90d = stat[0] if stat is not None else None
+        high_90d = stat[1] if stat is not None else None
+        obs_cnt = stat[2] if stat is not None else 0
         scored = score_product(
             prod,
             session=session,
@@ -2025,6 +2350,8 @@ def _wishlist_items(
             fit_profile=fp,
             taste_centroid=centroid,
             low_90d=low_90d,
+            high_90d=high_90d,
+            price_obs_count=obs_cnt,
             weights=weights,
             fabric_affinities=fab_aff,
             fit_note_prefs=fit_prefs,
@@ -2299,15 +2626,7 @@ async def add_wishlist_url(
         sources_cfg=cfg.sources,
         anchor_dir=anchor_dir,
         cache_path=cache_path,
-    )
-    score_product(
-        prod,
-        session=session,
-        profile=cfg.profile,
-        discounts_cfg=cfg.discounts,
-        sources_cfg=cfg.sources,
-        weights=weights,
-        persist=True,
+        rescore_products=True,
     )
     session.commit()
 
@@ -2484,15 +2803,7 @@ async def add_wishlist_photo(
         anchor_dir=anchor_dir,
         cache_path=cache_path,
         vision_engine=vis,
-    )
-    score_product(
-        prod,
-        session=session,
-        profile=cfg.profile,
-        discounts_cfg=cfg.discounts,
-        sources_cfg=cfg.sources,
-        weights=weights,
-        persist=True,
+        rescore_products=True,
     )
     session.commit()
 

@@ -1141,6 +1141,50 @@ def get_90_day_lows(session: Session, days: int = 90) -> dict[int, float]:
     return {pid: low for pid, low in rows}
 
 
+def get_90_day_price_stats(
+    session: Session, product_id: int, days: int = 90
+) -> tuple[Optional[float], Optional[float], int]:
+    """Return ``(low_90d, high_90d, obs_count)`` for one product in the trailing window."""
+    since = utcnow() - timedelta(days=days)
+    low_90d, high_90d, obs_count = session.execute(
+        select(
+            func.min(PriceHistory.price),
+            func.max(PriceHistory.price),
+            func.count(PriceHistory.id),
+        ).where(
+            PriceHistory.product_id == product_id,
+            PriceHistory.scraped_at >= since,
+            PriceHistory.price.is_not(None),
+        )
+    ).one()
+    return low_90d, high_90d, int(obs_count or 0)
+
+
+def get_90_day_price_stats_map(
+    session: Session, days: int = 90
+) -> dict[int, tuple[float, float, int]]:
+    """Return ``{product_id: (low_90d, high_90d, obs_count)}`` for all products in window."""
+    since = utcnow() - timedelta(days=days)
+    rows = session.execute(
+        select(
+            PriceHistory.product_id,
+            func.min(PriceHistory.price),
+            func.max(PriceHistory.price),
+            func.count(PriceHistory.id),
+        )
+        .where(
+            PriceHistory.scraped_at >= since,
+            PriceHistory.price.is_not(None),
+        )
+        .group_by(PriceHistory.product_id)
+    ).all()
+    return {
+        pid: (float(low), float(high), int(cnt or 0))
+        for pid, low, high, cnt in rows
+        if low is not None and high is not None
+    }
+
+
 def _extract_single_product_from_html(
     html: str,
     source: Source,

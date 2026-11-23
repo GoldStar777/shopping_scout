@@ -162,8 +162,14 @@
       {% endif %}
 
       <!-- Soft Context Badges (Non-Destructive) -->
-      {% if card.badges %}
+      {% if card.badges or card.is_oos or card.is_size_mismatch %}
       <div class="flex flex-wrap gap-1 pt-1">
+        {% if card.is_oos %}
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200">Out of Stock</span>
+        {% endif %}
+        {% if card.is_size_mismatch %}
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">Other Sizes</span>
+        {% endif %}
         {% for badge in card.badges %}
           {% if 'Disliked' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200">{{ badge }}</span>
@@ -178,6 +184,31 @@
           {% endif %}
         {% endfor %}
       </div>
+      {% endif %}
+
+      <!-- Grouped Colourway Variants Pill -->
+      {% if card.sibling_colourways %}
+      <details class="pt-1 group">
+        <summary class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 cursor-pointer list-none select-none">
+          <span>+{{ card.sibling_colourways|length }} colourway{% if card.sibling_colourways|length != 1 %}s{% endif %}</span>
+          <span class="text-slate-400">▾</span>
+        </summary>
+        <ul class="mt-1.5 space-y-1 rounded-lg bg-slate-50 border border-slate-200 p-2 text-[11px]">
+          {% for sib in card.sibling_colourways %}
+          <li class="flex items-center justify-between gap-2">
+            <a
+              href="{{ sib.url }}"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-slate-700 hover:text-slate-900 hover:underline truncate {% if not sib.in_stock %}line-through opacity-60{% endif %}"
+            >
+              {{ sib.colour }}
+            </a>
+            <span class="tabular-nums font-medium text-slate-800 shrink-0">£{{ "%.2f"|format(sib.effective_price) }}</span>
+          </li>
+          {% endfor %}
+        </ul>
+      </details>
       {% endif %}
     </div>
 

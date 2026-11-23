@@ -45,9 +45,12 @@ from app.database import (  # noqa: E402
     WardrobeItem,
     init_db,
 )
-from app.ingestor import _extract_single_product_from_html  # noqa: E402
+from app.ingestor import _extract_single_product_from_html, get_90_day_price_stats_map  # noqa: E402
 from app.main import app  # noqa: E402
 from app.scoring_engine import (  # noqa: E402
+    load_contextual_fabric_affinities,
+    load_fit_note_preferences,
+    load_styling_usage_preferences,
     score_product,
     update_rocchio_taste_vector,
 )
@@ -675,6 +678,45 @@ def _():
                         ).scalar_one_or_none()
                         assert save_fb is not None and save_fb.reason == "target_price:45.00"
                         photo_prod_id = photo_prod.id
+
+                        # Verify persisted Product scores across catalog stay synced with live scores after wishlist changes
+                        cfg_live = load_all_configs(paths["config_dir"])
+                        lw_live = s.execute(
+                            select(LearnedWeights).where(LearnedWeights.name == "default")
+                        ).scalar_one()
+                        stats_live = get_90_day_price_stats_map(s)
+                        fab_live = load_contextual_fabric_affinities(s)
+                        fit_live = load_fit_note_preferences(s)
+                        sty_live = load_styling_usage_preferences(s)
+                        centroid_live = bytes_to_embedding(lw_live.taste_embedding)
+                        for cat_prod in s.scalars(select(Product).order_by(Product.id)).all()[:10]:
+                            st = stats_live.get(cat_prod.id)
+                            fresh = score_product(
+                                cat_prod,
+                                session=s,
+                                profile=cfg_live.profile,
+                                discounts_cfg=cfg_live.discounts,
+                                sources_cfg=cfg_live.sources,
+                                taste_centroid=centroid_live,
+                                low_90d=st[0] if st is not None else None,
+                                high_90d=st[1] if st is not None else None,
+                                price_obs_count=st[2] if st is not None else 0,
+                                weights=lw_live,
+                                fabric_affinities=fab_live,
+                                fit_note_prefs=fit_live,
+                                styling_prefs=sty_live,
+                                persist=False,
+                            )
+                            assert cat_prod.goodness_score == fresh.goodness_score, (
+                                cat_prod.id,
+                                cat_prod.goodness_score,
+                                fresh.goodness_score,
+                            )
+                            assert cat_prod.deal_score == fresh.deal_score, (
+                                cat_prod.id,
+                                cat_prod.deal_score,
+                                fresh.deal_score,
+                            )
 
                     # Find Cheaper Dupe works on the manually added photo item
                     dupes_resp = client.get(f"/api/dupes/{photo_prod_id}")
