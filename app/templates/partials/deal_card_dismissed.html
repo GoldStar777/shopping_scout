@@ -1,0 +1,48 @@
+{% set p = product %}
+<article
+  id="deal-card-{{ p.id }}"
+  class="bg-slate-50 rounded-2xl border border-slate-200 p-6 flex flex-col items-center justify-center text-center gap-1.5 transition-all duration-300 opacity-0 scale-95 overflow-hidden"
+  data-dismissed-card="true"
+>
+  <span class="text-xs font-medium text-slate-600">👎 Passed &amp; learned — updating feed…</span>
+</article>
+<script>
+  (function () {
+    var el = document.getElementById("deal-card-{{ p.id }}");
+    if (el) {
+      requestAnimationFrame(function () {
+        el.style.opacity = "0";
+        el.style.transform = "scale(0.95)";
+        el.style.maxHeight = "0px";
+        el.style.paddingTop = "0px";
+        el.style.paddingBottom = "0px";
+        el.style.margin = "0px";
+        el.style.borderWidth = "0px";
+      });
+      setTimeout(function () {
+        if (el && el.parentNode) {
+          el.remove();
+          if (window.htmx) {
+            htmx.trigger(document.body, "dealsUpdated");
+          }
+        }
+      }, 260);
+    }
+  })();
+</script>
+
+{% if oob_weights is defined and oob_weights %}
+<div
+  id="nav-vfm-weights"
+  hx-swap-oob="true"
+  class="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-xs text-slate-700 tabular-nums"
+  title="Learned Value-for-Money weights (Goodness vs Deal)"
+>
+  <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+  <span>VfM:</span>
+  <strong class="font-semibold">G {{ "%.0f"|format(weights.w_goodness * 100) }}%</strong>
+  <span class="text-slate-400">/</span>
+  <strong class="font-semibold">D {{ "%.0f"|format(weights.w_deal * 100) }}%</strong>
+  <span class="text-slate-400">({{ weights.n_updates }})</span>
+</div>
+{% endif %}

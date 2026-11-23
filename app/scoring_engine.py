@@ -26,9 +26,10 @@ from typing import Literal, Optional, Sequence
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.ai_inspector import parse_pass_feedback_reason
 from app.config_loader import (
     BrandAffinity,
     BrandDiscount,
@@ -41,6 +42,7 @@ from app.config_loader import (
 )
 from app.database import (
     FeedbackAction,
+    LearnedPreferenceRule,
     LearnedWeights,
     Product,
     UserFeedback,
@@ -243,7 +245,16 @@ _FIT_CATEGORY_FALLBACK: dict[str, str] = {
 }
 
 _POSITIVE_REASONS = {"style", "fabric", "fit"}
-_PASS_STYLE_REASONS = {"fleece", "too_slim", "too_loud"}
+_PASS_STYLE_REASONS = {
+    "fleece",
+    "too_slim",
+    "too_loud",
+    "too_boxy",
+    "wrong_fabric",
+    "colour_pattern",
+    "big_logo",
+    "not_my_style",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +290,7 @@ class ScoredProduct:
     low_90d: Optional[float] = None
     vfm_utility: float = 0.0
     subscores: dict[str, float] = field(default_factory=dict)
+    match_reason: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -420,6 +432,11 @@ _GENERATED_BADGE_PREFIXES = (
     "Fabric Feel Caution (",
     "Matches Styling Note (",
     "Styling Caution (",
+    "Avoided Brand:",
+    "Avoided Category:",
+    "Pass Rule:",
+    "Preferred Trait:",
+    "Price Rule:",
 )
 
 
@@ -551,6 +568,99 @@ def _normalize_size_set(sizes: Optional[Sequence[str]]) -> set[str]:
             if m_w.group(2):
                 out.add(f"{m_w.group(1)}X{m_w.group(2)}")
     return out
+
+
+_ALPHA_SIZE_TOKENS = frozenset({"XS", "S", "M", "L", "XL", "XXL", "XXXL", "2XL", "3XL", "4XL", "5XL"})
+_ONE_SIZE_TOKENS = frozenset({"ONESIZE", "OS", "DEFAULTTITLE", "ONE", "FREE"})
+
+
+def _normalize_product_sizes(sizes: Optional[Sequence[str]], fit_cat: str) -> set[str]:
+    norm = _normalize_size_set(sizes)
+    if fit_cat == "footwear":
+        extra: set[str] = set()
+        for tok in norm:
+            if re.fullmatch(r"\d{1,2}(?:\.5)?", tok):
+                val = float(tok)
+                if 4.0 <= val <= 16.0:
+                    extra.add(f"UK{tok}")
+                elif 35.0 <= val <= 49.0:
+                    extra.add(f"EU{tok}")
+        norm |= extra
+    return norm
+
+
+def _waist_to_alpha_sizes(waist_lo: float, waist_hi: float) -> set[str]:
+    mid = (waist_lo + waist_hi) / 2.0
+    if mid < 29.0:
+        return {"XS"}
+    if mid < 31.5:
+        return {"S"}
+    if mid <= 34.0:
+        return {"M"}
+    if mid <= 37.0:
+        return {"L"}
+    if mid <= 40.0:
+        return {"XL"}
+    return {"XXL", "2XL"}
+
+
+def _effective_recommended_sizes(
+    fit_cat: str,
+    fit_profile: FitProfile,
+    avail_norm: set[str],
+) -> set[str]:
+    target = fit_profile.targets.get(fit_cat)
+    if not target or not target.recommended_sizes:
+        return set()
+    rec_norm = _normalize_size_set(target.recommended_sizes)
+    if not rec_norm:
+        return set()
+    # Bridge letter-sized bottoms (e.g. Gymshark shorts/pants in S/M/L) with waist targets (W32/32x30)
+    if (
+        fit_cat in {"shorts", "smart_trousers", "chinos", "jeans"}
+        and (avail_norm & _ALPHA_SIZE_TOKENS)
+        and not (rec_norm & _ALPHA_SIZE_TOKENS)
+    ):
+        tp_target = fit_profile.targets.get("track_pants")
+        if tp_target and tp_target.recommended_sizes:
+            tp_alpha = _normalize_size_set(tp_target.recommended_sizes) & _ALPHA_SIZE_TOKENS
+            if tp_alpha:
+                rec_norm |= tp_alpha
+        if not (rec_norm & _ALPHA_SIZE_TOKENS) and "waist" in target.measurements:
+            w = target.measurements["waist"]
+            rec_norm |= _waist_to_alpha_sizes(w.min, w.max)
+    return rec_norm
+
+
+def is_size_mismatch(product: Product, fit_profile: FitProfile) -> bool:
+    if not product.sizes_available:
+        return False
+    cat = (product.category or "other").lower()
+    fit_cat = _FIT_CATEGORY_FALLBACK.get(cat, cat)
+    avail_norm = _normalize_product_sizes(product.sizes_available, fit_cat)
+    if not avail_norm or avail_norm <= _ONE_SIZE_TOKENS:
+        return False
+    rec_norm = _effective_recommended_sizes(fit_cat, fit_profile, avail_norm)
+    if not rec_norm:
+        return False
+    return not bool(avail_norm & rec_norm)
+
+
+def matching_sizes_for_product(product: Product, fit_profile: FitProfile) -> list[str]:
+    if not product.sizes_available:
+        return []
+    cat = (product.category or "other").lower()
+    fit_cat = _FIT_CATEGORY_FALLBACK.get(cat, cat)
+    avail_norm = _normalize_product_sizes(product.sizes_available, fit_cat)
+    rec_norm = _effective_recommended_sizes(fit_cat, fit_profile, avail_norm)
+    if not rec_norm:
+        return []
+    matches: list[str] = []
+    for raw in product.sizes_available:
+        raw_norm = _normalize_product_sizes([str(raw)], fit_cat)
+        if raw_norm & rec_norm:
+            matches.append(str(raw))
+    return matches
 
 
 def _matches_detail(blob: str, detail: str) -> bool:
@@ -1500,6 +1610,314 @@ def predict_vfm_utility(
     return round(float(np.clip(wg * goodness_score + wd * deal_score, 0.0, 100.0)), 1)
 
 
+_LEARNED_TRAIT_ALIASES: dict[str, tuple[str, ...]] = {
+    "quarter zip": ("quarter zip", "quarter-zip", "1/4 zip", "quarterzip"),
+    "half zip": ("half zip", "half-zip", "1/2 zip", "halfzip"),
+    "slim fit": (
+        "slim fit",
+        "slim-fit",
+        "slim cut",
+        "skinny fit",
+        "skinny",
+        "muscle fit",
+        "super slim",
+        "compression",
+    ),
+    "boxy fit": (
+        "boxy fit",
+        "boxy",
+        "oversized",
+        "baggy",
+        "drop shoulder",
+        "dropped shoulder",
+        "slouchy",
+    ),
+    "large logo": (
+        "large logo",
+        "big logo",
+        "large chest logo",
+        "chest logo",
+        "oversized logo",
+        "graphic logo",
+        "bold logo",
+        "crest logo",
+        "logo print",
+        "large graphic",
+        "graphic print",
+        "graphic",
+    ),
+    "back graphic": (
+        "back graphic",
+        "back print",
+        "printed back",
+        "graphic back",
+        "rear graphic",
+        "rear print",
+        "back logo",
+        "loud back",
+        "on the back",
+        "back detail",
+    ),
+    "cropped": ("cropped", "crop fit", "boxy crop"),
+    "longline": ("longline", "long-line", "oversized length"),
+    "fleece": ("fleece", "brushback", "brushed back", "sherpa", "borg"),
+    "polyester": ("polyester",),
+}
+
+_REASON_CAT_LABELS: dict[str, str] = {
+    "knitwear_top": "knitwear",
+    "shirts": "shirts",
+    "shirt": "shirts",
+    "outerwear": "outerwear",
+    "smart_trousers": "smart trousers",
+    "track_pants": "track pants",
+    "chinos": "chinos",
+    "jeans": "jeans",
+    "shorts": "shorts",
+    "footwear": "footwear",
+    "hoodie_sweatshirt": "sweatshirts",
+    "sweatshirt_hoodie": "sweatshirts",
+    "tshirt": "t-shirts",
+    "polo": "polos",
+    "base_layer": "base layers",
+    "tracksuit": "tracksuits",
+    "accessories": "accessories",
+}
+
+
+def load_learned_preference_rules(session: Optional[Session]) -> list[LearnedPreferenceRule]:
+    """Load persisted Pass-learned preference rules from ``session``."""
+    if session is None:
+        return []
+    return list(
+        session.scalars(
+            select(LearnedPreferenceRule).order_by(LearnedPreferenceRule.id.asc())
+        ).all()
+    )
+
+
+def _single_trait_part_matches(part: str, product: Product, blob: str) -> bool:
+    clean = part.strip().lower()
+    if not clean:
+        return False
+    cat_words = (product.category or "").replace("_", " ").lower()
+    search_space = f"{blob} {cat_words}".strip()
+    variants = _LEARNED_TRAIT_ALIASES.get(clean, (clean,))
+    if any(_term_matches(search_space, var) for var in variants):
+        return True
+    if clean == "slim fit" and any(
+        _term_matches(product.title or "", tok) for tok in ("slim", "skinny", "muscle")
+    ):
+        return True
+    return False
+
+
+def _trait_matches_product(target_value: str, product: Product, blob: str) -> bool:
+    parts = [p.strip() for p in target_value.split("+") if p.strip()]
+    if not parts:
+        return False
+    return all(_single_trait_part_matches(p, product, blob) for p in parts)
+
+
+def _norm_rule_category(cat: Optional[str]) -> str:
+    low = (cat or "").strip().lower()
+    if low == "sweatshirt_hoodie":
+        return "hoodie_sweatshirt"
+    if low == "shirt":
+        return "shirts"
+    return low
+
+
+def _evaluate_learned_preference_rules(
+    product: Product,
+    blob: str,
+    pb: PriceBreakdown,
+    rules: Sequence[LearnedPreferenceRule],
+) -> tuple[float, float, list[str]]:
+    if not rules:
+        return 0.0, 0.0, []
+
+    g_delta = 0.0
+    d_delta = 0.0
+    badges: list[str] = []
+    aff_haystack = _affinity_haystack(product)
+    prod_cat = _norm_rule_category(product.category)
+    ref_price = _CATEGORY_REF_PRICES.get((product.category or "other").lower(), 55.0)
+
+    for rule in rules:
+        rtype = (rule.rule_type or "").strip()
+        target = (rule.target_value or "").strip()
+        if not rtype or not target:
+            continue
+        weight = float(rule.weight or -12.0)
+
+        if rtype == "avoid_brand":
+            if _brand_matches(aff_haystack, target):
+                g_delta += -abs(weight)
+                badge = f"Avoided Brand: {target}"
+                if badge not in badges:
+                    badges.append(badge)
+        elif rtype == "avoid_category":
+            if prod_cat and prod_cat == _norm_rule_category(target):
+                g_delta += -abs(weight)
+                badge = f"Avoided Category: {target.replace('_', ' ')}"
+                if badge not in badges:
+                    badges.append(badge)
+        elif rtype == "avoid_trait":
+            if _trait_matches_product(target, product, blob):
+                g_delta += -abs(weight)
+                badge = f"Pass Rule: Avoid {target}"
+                if badge not in badges:
+                    badges.append(badge)
+        elif rtype == "prefer_trait":
+            if _trait_matches_product(target, product, blob):
+                g_delta += abs(weight)
+                badge = f"Preferred Trait: {target}"
+                if badge not in badges:
+                    badges.append(badge)
+        elif rtype == "max_price_ratio":
+            try:
+                max_ratio = float(target)
+            except ValueError:
+                max_ratio = 0.75
+            if pb.rrp > 0:
+                price_ratio = pb.effective_price / pb.rrp
+            else:
+                price_ratio = pb.effective_price / ref_price if ref_price > 0 else 1.0
+            if price_ratio > max_ratio + 1e-6 and pb.effective_price > ref_price * max_ratio:
+                d_delta += -abs(weight)
+                if "Price Rule: Wants Deeper Discount" not in badges:
+                    badges.append("Price Rule: Wants Deeper Discount")
+
+    return (
+        round(float(np.clip(g_delta, -35.0, 20.0)), 1),
+        round(float(np.clip(d_delta, -25.0, 10.0)), 1),
+        badges[:4],
+    )
+
+
+def _concise_fabric_snippet(fabric: Optional[str]) -> Optional[str]:
+    clean = re.sub(r"\s+", " ", (fabric or "").strip())
+    if not clean:
+        return None
+    part = re.split(r"[|;•]+", clean)[0].strip()
+    if len(part) > 30:
+        sub = part.split(",")[0].strip()
+        part = sub if 4 <= len(sub) <= 30 else part[:27].rstrip() + "…"
+    return part or None
+
+
+def _build_match_reason(
+    product: Product,
+    pb: PriceBreakdown,
+    fit_profile: FitProfile,
+    visual_sub: float,
+    cos_sim: Optional[float],
+    affinity_delta: float,
+    affinity_badges: Sequence[str],
+    matched_details: Sequence[str],
+    badges: Sequence[str],
+    is_verified_90d_low: bool,
+    goodness_score: float,
+    wardrobe_items: Optional[Sequence[WardrobeItem]] = None,
+) -> str:
+    cat_key = (product.category or "other").strip().lower()
+    prod_ctx = _category_context(product.category)[0]
+    title_low = (product.title or "").lower()
+    if "overshirt" in title_low or "shacket" in title_low:
+        cat_noun = "overshirts"
+    else:
+        cat_noun = _REASON_CAT_LABELS.get(cat_key, cat_key.replace("_", " "))
+
+    segments: list[str] = []
+    used_detail = False
+
+    # 1) Strongest positive wardrobe/affinity/visual/style anchor
+    prod_brand_text = " ".join(
+        part for part in (product.brand or "", product.source_name or "") if part
+    ).lower()
+    matched_wi: list[tuple[int, str]] = []
+    same_cat_wi: list[tuple[int, str]] = []
+    for wi in wardrobe_items or ():
+        rating = int(getattr(wi, "rating", 4) or 4)
+        if rating < 4:
+            continue
+        wi_brand = (getattr(wi, "brand", None) or "").strip()
+        wi_ctx = _category_context(getattr(wi, "category", None))[0]
+        if wi_ctx == prod_ctx:
+            same_cat_wi.append((rating, wi_brand))
+        if wi_brand and wi_brand.lower() not in {"unknown", "unknown brand"}:
+            if prod_brand_text and (
+                _brand_matches(prod_brand_text, wi_brand)
+                or (
+                    product.brand
+                    and _brand_matches(wi_brand.lower(), product.brand)
+                )
+            ):
+                matched_wi.append((rating, product.brand or wi_brand))
+
+    if matched_wi:
+        top_rating = max(r for r, _ in matched_wi)
+        brand_label = (product.brand or matched_wi[0][1]).strip()
+        segments.append(f"Matches your {top_rating}★ {brand_label} {cat_noun}")
+    elif affinity_delta > 0 and affinity_badges:
+        ab = affinity_badges[0]
+        ab_clean = re.sub(r"^(?:Loved|Liked)\s+(?:Range|Brand):\s*", "", ab).strip()
+        segments.append(f"Matches your loved {ab_clean}")
+    elif cos_sim is not None and visual_sub >= 55.0:
+        vis_pct = int(round(max(55.0, min(99.0, visual_sub))))
+        anchor_noun = cat_noun if same_cat_wi else "wardrobe anchors"
+        prefix = "High visual match" if vis_pct >= 72 else "Visual match"
+        segments.append(f"{prefix} ({vis_pct}%) to your {anchor_noun}")
+    elif matched_details:
+        segments.append(f"Matches preferred {matched_details[0]}")
+        used_detail = True
+    elif same_cat_wi:
+        top_rating = max(r for r, _ in same_cat_wi)
+        named = [
+            b
+            for _, b in sorted(same_cat_wi, key=lambda x: -x[0])
+            if b and b.lower() not in {"unknown", "unknown brand"}
+        ]
+        if named:
+            uniq_brands = list(dict.fromkeys(named))[:2]
+            segments.append(f"Similar to your {top_rating}★ {' & '.join(uniq_brands)} {cat_noun}")
+        else:
+            segments.append(f"Matches your {top_rating}★ {cat_noun}")
+
+    # 2) Fabric / detail / comfort signal
+    fab_snip = _concise_fabric_snippet(product.fabric)
+    if fab_snip:
+        segments.append(fab_snip)
+    elif "Breathable / Sweat-Safe" in badges:
+        segments.append("Breathable weave")
+    elif matched_details and not used_detail:
+        segments.append(f"{matched_details[0].title()} detail")
+    elif "Thigh-Friendly Cut" in badges:
+        segments.append("Thigh-friendly cut")
+
+    # 3) Size match & deal highlight
+    matched_sizes = matching_sizes_for_product(product, fit_profile)
+    if matched_sizes:
+        segments.append(f"Your size {matched_sizes[0]}")
+
+    if len(segments) < 3:
+        if pb.student_code_applied:
+            segments.append(f"-{int(round(pb.student_discount_pct))}% student discount")
+        elif is_verified_90d_low and pb.effective_price > 0:
+            segments.append("At 90-day low")
+        elif pb.total_discount_pct >= 15.0:
+            segments.append(f"{int(round(pb.total_discount_pct))}% off RRP")
+
+    if not segments:
+        if goodness_score >= 55.0:
+            segments.append(f"Matches your {cat_noun} profile")
+        else:
+            segments.append("Catalog match")
+
+    return " • ".join(segments[:3])
+
+
 def score_product(
     product: Product,
     *,
@@ -1516,15 +1934,19 @@ def score_product(
     fabric_affinities: Optional[ContextualFabricProfile] = None,
     fit_note_prefs: Optional[ContextualFitNotesProfile] = None,
     styling_prefs: Optional[ContextualStylingProfile] = None,
+    learned_rules: Optional[Sequence[LearnedPreferenceRule]] = None,
+    wardrobe_items: Optional[Sequence[WardrobeItem]] = None,
     persist: bool = True,
 ) -> ScoredProduct:
     """Compute Goodness (G), Deal (D), effective price, bucket & soft badges for one product."""
     prof = profile or load_profile()
     disc = discounts_cfg or load_discounts()
     srcs = sources_cfg or load_sources()
+    if wardrobe_items is None and session is not None:
+        wardrobe_items = session.scalars(select(WardrobeItem)).all()
     fp = fit_profile or deduce_fit_profile(
         prof,
-        wardrobe_items=session.scalars(select(WardrobeItem)).all() if session is not None else None,
+        wardrobe_items=wardrobe_items,
     )
 
     if (
@@ -1556,6 +1978,9 @@ def score_product(
 
     if styling_prefs is None and session is not None:
         styling_prefs = load_styling_usage_preferences(session)
+
+    if learned_rules is None and session is not None:
+        learned_rules = load_learned_preference_rules(session)
 
     sticker = float(product.current_price or 0.0)
     pb = calculate_effective_price(
@@ -1589,6 +2014,9 @@ def score_product(
     styling_delta, styling_badges = _compute_styling_usage_adjustment(
         product, blob, styling_prefs
     )
+    learned_g_delta, learned_d_delta, learned_rule_badges = _evaluate_learned_preference_rules(
+        product, blob, pb, learned_rules or ()
+    )
 
     goodness = round(
         float(
@@ -1600,7 +2028,8 @@ def score_product(
                 + affinity_delta
                 + fabric_affinity_delta
                 + fit_notes_delta
-                + styling_delta,
+                + styling_delta
+                + learned_g_delta,
                 0.0,
                 100.0,
             )
@@ -1621,7 +2050,11 @@ def score_product(
     deal = round(
         float(
             np.clip(
-                0.45 * rrp_sub + 0.25 * low_sub + 0.15 * promo_sub + 0.15 * fabric_val_sub,
+                0.45 * rrp_sub
+                + 0.25 * low_sub
+                + 0.15 * promo_sub
+                + 0.15 * fabric_val_sub
+                + learned_d_delta,
                 0.0,
                 100.0,
             )
@@ -1635,6 +2068,7 @@ def score_product(
     badges: list[str] = []
     for b in [
         *affinity_badges,
+        *learned_rule_badges,
         *fabric_affinity_badges,
         *fit_note_badges,
         *styling_badges,
@@ -1653,6 +2087,20 @@ def score_product(
         badges.append("Off-Season Steal")
 
     vfm = predict_vfm_utility(goodness, deal, weights)
+    match_reason = _build_match_reason(
+        product=product,
+        pb=pb,
+        fit_profile=fp,
+        visual_sub=visual_sub,
+        cos_sim=cos_sim,
+        affinity_delta=affinity_delta,
+        affinity_badges=affinity_badges,
+        matched_details=matched_details,
+        badges=badges,
+        is_verified_90d_low=is_verified_90d_low,
+        goodness_score=goodness,
+        wardrobe_items=wardrobe_items,
+    )
 
     if persist:
         product.goodness_score = goodness
@@ -1687,11 +2135,14 @@ def score_product(
             "fabric_affinity": round(fabric_affinity_delta, 1),
             "fit_notes_adj": round(fit_notes_delta, 1),
             "styling_notes_adj": round(styling_delta, 1),
+            "learned_rules_g": round(learned_g_delta, 1),
+            "learned_rules_d": round(learned_d_delta, 1),
             "rrp_discount": round(rrp_sub, 1),
             "historical_low": round(low_sub, 1),
             "student_promo": round(promo_sub, 1),
             "fabric_value": round(fabric_val_sub, 1),
         },
+        match_reason=match_reason,
     )
 
 
@@ -1707,7 +2158,8 @@ def score_all_products(
     prof = load_profile()
     disc = load_discounts()
     srcs = load_sources()
-    fp = deduce_fit_profile(prof, wardrobe_items=session.scalars(select(WardrobeItem)).all())
+    wardrobe_items = session.scalars(select(WardrobeItem)).all()
+    fp = deduce_fit_profile(prof, wardrobe_items=wardrobe_items)
 
     taste_centroid = get_positive_taste_centroid(
         session, anchor_dir=anchor_dir, cache_path=cache_path, engine=vision_engine
@@ -1725,6 +2177,7 @@ def score_all_products(
     fabric_affinities = load_contextual_fabric_affinities(session)
     fit_note_prefs = load_fit_note_preferences(session)
     styling_prefs = load_styling_usage_preferences(session)
+    learned_rules = load_learned_preference_rules(session)
 
     scored = [
         score_product(
@@ -1742,6 +2195,8 @@ def score_all_products(
             fabric_affinities=fabric_affinities,
             fit_note_prefs=fit_note_prefs,
             styling_prefs=styling_prefs,
+            learned_rules=learned_rules,
+            wardrobe_items=wardrobe_items,
             persist=True,
         )
         for p in products
@@ -1816,6 +2271,7 @@ def update_rocchio_taste_vector(
 
     pos_vecs: list[np.ndarray] = []
     neg_vecs: list[np.ndarray] = []
+    has_explicit_trait_pass = False
 
     for fb, prod in rows:
         vec = bytes_to_embedding(prod.embedding)
@@ -1828,9 +2284,19 @@ def update_rocchio_taste_vector(
             pos_vecs.append(vec * WISHLIST_TASTE_WEIGHT)
         elif fb.action == FeedbackAction.PASS:
             reason = (fb.reason or "").strip().lower()
-            # Visual/fabric passes push the taste vector harder than pure price passes
-            weight = 0.25 if reason == "overpriced" else 1.0
-            neg_vecs.append(vec * weight)
+            code_head = reason.split(":", 1)[0].strip()
+            if code_head == "already_have_similar":
+                continue
+            # Visual/trait passes push the taste vector harder (-0.35 repulsion) than pure price passes
+            if code_head == "overpriced":
+                neg_vecs.append(vec * 0.25)
+            elif code_head in _PASS_STYLE_REASONS or (
+                reason and code_head not in {"other", "overpriced", "already_have_similar"}
+            ):
+                has_explicit_trait_pass = True
+                neg_vecs.append(vec * 1.0)
+            else:
+                neg_vecs.append(vec * 1.0)
 
     if base_vec is None and not pos_vecs:
         return get_positive_taste_centroid(
@@ -1851,7 +2317,8 @@ def update_rocchio_taste_vector(
         updated += beta * pos_mean
     if neg_vecs:
         neg_mean = l2_normalize(np.mean(np.stack(neg_vecs, axis=0), axis=0))
-        updated -= gamma * neg_mean
+        effective_gamma = max(gamma, 0.35) if has_explicit_trait_pass else gamma
+        updated -= effective_gamma * neg_mean
 
     if float(np.linalg.norm(updated)) <= 1e-9:
         updated = base_vec if base_vec is not None else pos_vecs[0]
@@ -1901,14 +2368,17 @@ def fit_vfm_weights(session: Session) -> LearnedWeights:
             features.append([g, d])
             labels.append(0)
             sample_weights.append(1.0)
+            code_head = reason.split(":", 1)[0].strip()
             # Reason-aware counterfactual signal:
             # - "overpriced" implies D was too low for that G -> value Deal more
-            # - "fleece"/"too_slim"/"too_loud" implies G was too low -> value Goodness more
-            if reason == "overpriced":
+            # - explicit trait/style reasons imply G was too low -> value Goodness more
+            if code_head == "overpriced":
                 features.append([g, min(1.0, d + 0.35)])
                 labels.append(1)
                 sample_weights.append(0.8)
-            elif reason in _PASS_STYLE_REASONS:
+            elif code_head in _PASS_STYLE_REASONS or (
+                reason and code_head not in {"other", "overpriced", "already_have_similar"}
+            ):
                 features.append([min(1.0, g + 0.35), d])
                 labels.append(1)
                 sample_weights.append(0.8)
@@ -1936,6 +2406,7 @@ def record_feedback(
     action: FeedbackAction | str,
     reason: Optional[str] = None,
     *,
+    reason_text: Optional[str] = None,
     profile: Optional[ProfileConfig] = None,
     discounts_cfg: Optional[DiscountsConfig] = None,
     sources_cfg: Optional[SourcesConfig] = None,
@@ -1944,7 +2415,7 @@ def record_feedback(
     vision_engine: Optional[FashionSigLIPEngine] = None,
     rescore_products: bool = True,
 ) -> LearnedWeights:
-    """Record user feedback, update Rocchio taste vector, and refit ``LearnedWeights``."""
+    """Record user feedback, extract preference rules, update Rocchio, and refit ``LearnedWeights``."""
     act = action if isinstance(action, FeedbackAction) else FeedbackAction(str(action).lower())
     product = session.get(Product, product_id)
     if product is None:
@@ -1975,10 +2446,18 @@ def record_feedback(
         eff_price = pb.effective_price
 
     clean_reason = reason.strip() if reason and reason.strip() else None
+    clean_text = reason_text.strip() if reason_text and reason_text.strip() else None
+    if clean_reason and clean_text:
+        stored_reason = f"{clean_reason}: {clean_text}"[:255]
+    elif clean_reason or clean_text:
+        stored_reason = (clean_reason or clean_text or "")[:255]
+    else:
+        stored_reason = None
+
     fb = UserFeedback(
         product_id=product.id,
         action=act,
-        reason=clean_reason,
+        reason=stored_reason,
         goodness_at_time=g_now,
         deal_at_time=d_now,
         price_at_time=eff_price,
@@ -2001,6 +2480,51 @@ def record_feedback(
                     product_id=product.id,
                 )
             )
+    elif act == FeedbackAction.PASS:
+        product_context = {
+            "title": product.title,
+            "brand": product.brand,
+            "sub_range": None,
+            "category": product.category,
+            "fabric": product.fabric,
+            "colour": None,
+        }
+        extracted_rules = parse_pass_feedback_reason(
+            clean_reason,
+            clean_text,
+            product_context,
+        )
+        for rule_dict in extracted_rules:
+            r_type = str(rule_dict["rule_type"])
+            r_target = str(rule_dict["target_value"])
+            r_source = str(rule_dict.get("source_text") or stored_reason or "")
+            r_weight = float(rule_dict["weight"])
+            existing_rule = session.scalars(
+                select(LearnedPreferenceRule).where(
+                    LearnedPreferenceRule.rule_type == r_type,
+                    func.lower(LearnedPreferenceRule.target_value) == r_target.lower(),
+                )
+            ).first()
+            if existing_rule is not None:
+                if r_source:
+                    existing_rule.source_text = r_source
+                if r_weight < 0:
+                    existing_rule.weight = round(
+                        max(-25.0, min(float(existing_rule.weight), r_weight) - 2.0), 2
+                    )
+                else:
+                    existing_rule.weight = round(
+                        min(15.0, max(float(existing_rule.weight), r_weight) + 1.0), 2
+                    )
+            else:
+                session.add(
+                    LearnedPreferenceRule(
+                        rule_type=r_type,
+                        target_value=r_target,
+                        source_text=r_source or None,
+                        weight=r_weight,
+                    )
+                )
 
     session.flush()
 
@@ -2019,14 +2543,14 @@ def record_feedback(
         prof = profile or load_profile()
         disc = discounts_cfg or load_discounts()
         srcs = sources_cfg or load_sources()
-        fp = deduce_fit_profile(
-            prof, wardrobe_items=session.scalars(select(WardrobeItem)).all()
-        )
+        wardrobe_items = session.scalars(select(WardrobeItem)).all()
+        fp = deduce_fit_profile(prof, wardrobe_items=wardrobe_items)
         centroid = bytes_to_embedding(lw.taste_embedding) if lw.taste_embedding else None
         stats_map = get_90_day_price_stats_map(session)
         fab_aff = load_contextual_fabric_affinities(session)
         fit_prefs = load_fit_note_preferences(session)
         styling_prefs = load_styling_usage_preferences(session)
+        learned_rules = load_learned_preference_rules(session)
         for prod in session.scalars(select(Product).order_by(Product.id)).all():
             stat = stats_map.get(prod.id)
             score_product(
@@ -2044,6 +2568,8 @@ def record_feedback(
                 fabric_affinities=fab_aff,
                 fit_note_prefs=fit_prefs,
                 styling_prefs=styling_prefs,
+                learned_rules=learned_rules,
+                wardrobe_items=wardrobe_items,
                 persist=True,
             )
         session.flush()

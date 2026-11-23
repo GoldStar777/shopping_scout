@@ -93,6 +93,17 @@
           />
           <span>Include OOS / Other Sizes</span>
         </label>
+
+        <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-700 cursor-pointer hover:bg-slate-100 select-none" title="Reveal items already owned, saved to Wishlist, or passed">
+          <input
+            type="checkbox"
+            name="include_hidden"
+            value="1"
+            {% if include_hidden %}checked{% endif %}
+            class="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+          />
+          <span>Show Saved / Passed</span>
+        </label>
       </div>
     </form>
   </section>

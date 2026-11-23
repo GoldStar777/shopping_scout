@@ -1191,7 +1191,7 @@ def _():
                     assert wl_add.status_code == 200, wl_add.text
                     assert "Matches Loved Fabric Feel (Loungewear)" in wl_add.text
 
-                    deals_resp = client.get("/deals?q=Hollister")
+                    deals_resp = client.get("/deals?q=Hollister&include_hidden=1")
                     assert deals_resp.status_code == 200
                     assert "Matches Loved Fabric Feel (Loungewear)" in deals_resp.text
                     assert "Fabric Feel Affinity" in deals_resp.text

@@ -86,6 +86,14 @@
             </span>
           </div>
           {% endif %}
+          {% if card.subscores.learned_rules_g is defined and card.subscores.learned_rules_g != 0 %}
+          <div class="flex justify-between border-t border-slate-700 pt-1">
+            <span>Pass Rules Adj.</span>
+            <span class="tabular-nums {% if card.subscores.learned_rules_g > 0 %}text-emerald-300{% else %}text-rose-300{% endif %}">
+              {{ "%+.1f"|format(card.subscores.learned_rules_g) }}
+            </span>
+          </div>
+          {% endif %}
         </div>
       </div>
 
@@ -100,6 +108,14 @@
           <div class="flex justify-between"><span>90-Day Low Proximity</span><span class="tabular-nums">{{ card.subscores.historical_low }}</span></div>
           <div class="flex justify-between"><span>Student Promo Boost</span><span class="tabular-nums">{{ card.subscores.student_promo }}</span></div>
           <div class="flex justify-between"><span>Fabric Value Tier</span><span class="tabular-nums">{{ card.subscores.fabric_value }}</span></div>
+          {% if card.subscores.learned_rules_d is defined and card.subscores.learned_rules_d != 0 %}
+          <div class="flex justify-between border-t border-slate-700 pt-1">
+            <span>Price Rule Adj.</span>
+            <span class="tabular-nums {% if card.subscores.learned_rules_d > 0 %}text-emerald-300{% else %}text-rose-300{% endif %}">
+              {{ "%+.1f"|format(card.subscores.learned_rules_d) }}
+            </span>
+          </div>
+          {% endif %}
         </div>
       </div>
     </div>
@@ -120,6 +136,17 @@
           {{ p.title }}
         </a>
       </h2>
+
+      {% if card.match_reason %}
+      <div
+        class="px-2.5 py-1.5 rounded-xl bg-indigo-50/80 border border-indigo-100 text-[11px] text-indigo-900 leading-snug flex items-start gap-1.5"
+        data-match-reason
+        title="Why This Matched"
+      >
+        <span class="text-indigo-500 shrink-0 mt-0.5" aria-hidden="true">✦</span>
+        <span>{{ card.match_reason }}</span>
+      </div>
+      {% endif %}
 
       <!-- Sticker Price vs Effective Student Price -->
       <div class="pt-1 flex flex-wrap items-baseline gap-2 tabular-nums">
@@ -162,8 +189,15 @@
       {% endif %}
 
       <!-- Soft Context Badges (Non-Destructive) -->
-      {% if card.badges or card.is_oos or card.is_size_mismatch %}
+      {% if card.badges or card.is_oos or card.is_size_mismatch or card.is_hidden %}
       <div class="flex flex-wrap gap-1 pt-1">
+        {% if card.is_owned %}
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">Owned</span>
+        {% elif card.is_saved %}
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200">Saved</span>
+        {% elif card.last_action == 'pass' %}
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-200 text-slate-700 border border-slate-300">Passed</span>
+        {% endif %}
         {% if card.is_oos %}
         <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200">Out of Stock</span>
         {% endif %}
@@ -171,11 +205,11 @@
         <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">Other Sizes</span>
         {% endif %}
         {% for badge in card.badges %}
-          {% if 'Disliked' in badge %}
+          {% if 'Disliked' in badge or 'Avoided' in badge or 'Pass Rule' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200">{{ badge }}</span>
-          {% elif 'Loved' in badge %}
+          {% elif 'Loved' in badge or 'Preferred Trait' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">{{ badge }}</span>
-          {% elif 'Warm' in badge or 'Check Thigh' in badge or 'Caution' in badge or '(Fit Note)' in badge %}
+          {% elif 'Warm' in badge or 'Check Thigh' in badge or 'Caution' in badge or '(Fit Note)' in badge or 'Price Rule' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">{{ badge }}</span>
           {% elif 'Liked' in badge or 'Breathable' in badge or 'Thigh-Friendly' in badge or '90-Day Low' in badge or 'Student' in badge or 'Comfort Note' in badge or 'Matches Styling Note' in badge %}
           <span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">{{ badge }}</span>

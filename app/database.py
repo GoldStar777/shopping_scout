@@ -191,6 +191,25 @@ class LearnedWeights(Base):
     )
 
 
+class LearnedPreferenceRule(Base):
+    """Persistent user-learned preference rules extracted from Pass & Teach feedback."""
+
+    __tablename__ = "learned_preference_rules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    rule_type: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    target_value: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    source_text: Mapped[Optional[str]] = mapped_column(Text)
+    weight: Mapped[float] = mapped_column(Float, nullable=False, default=-12.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    def __repr__(self) -> str:
+        return (
+            f"<LearnedPreferenceRule {self.id} {self.rule_type}={self.target_value!r} "
+            f"weight={self.weight:+.1f}>"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Engine / session helpers
 # ---------------------------------------------------------------------------

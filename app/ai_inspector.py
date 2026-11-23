@@ -525,6 +525,29 @@ class _GeminiSizeGuideSchema(BaseModel):
     notes: str = ""
 
 
+PreferenceRuleType = Literal[
+    "avoid_trait",
+    "prefer_trait",
+    "avoid_brand",
+    "avoid_category",
+    "max_price_ratio",
+]
+
+
+class _GeminiPreferenceRuleItem(BaseModel):
+    """One structured preference rule extracted from user Pass feedback."""
+
+    rule_type: PreferenceRuleType
+    target_value: str
+    weight: float = -12.0
+
+
+class _GeminiPassRulesSchema(BaseModel):
+    """Structured JSON schema for plain-English Pass feedback parsing."""
+
+    rules: list[_GeminiPreferenceRuleItem] = Field(default_factory=list)
+
+
 def compute_engine_badge(
     source: str,
     *,
@@ -4195,6 +4218,498 @@ def inspect_garment_url(
         use_cache=use_cache,
         cache_path=cache_path,
     )
+
+
+# ---------------------------------------------------------------------------
+# Pass & Teach Plain-English Reason Parser (Gemini Flash-Lite + Offline Fallback)
+# ---------------------------------------------------------------------------
+_PASS_GARMENT_TOKENS: tuple[tuple[str, str], ...] = (
+    ("quarter-zips", "quarter zip"),
+    ("quarter zips", "quarter zip"),
+    ("quarter-zip", "quarter zip"),
+    ("quarter zip", "quarter zip"),
+    ("1/4 zip", "quarter zip"),
+    ("half-zips", "half zip"),
+    ("half zips", "half zip"),
+    ("half-zip", "half zip"),
+    ("half zip", "half zip"),
+    ("1/2 zip", "half zip"),
+    ("sweatshirts", "sweatshirt"),
+    ("sweatshirt", "sweatshirt"),
+    ("hoodies", "hoodie"),
+    ("hoodie", "hoodie"),
+    ("polo shirts", "polo"),
+    ("polo shirt", "polo"),
+    ("polos", "polo"),
+    ("polo", "polo"),
+    ("overshirts", "overshirt"),
+    ("overshirt", "overshirt"),
+    ("shackets", "overshirt"),
+    ("shacket", "overshirt"),
+    ("turtlenecks", "turtleneck"),
+    ("turtleneck", "turtleneck"),
+    ("roll necks", "turtleneck"),
+    ("roll neck", "turtleneck"),
+    ("cardigans", "cardigan"),
+    ("cardigan", "cardigan"),
+    ("joggers", "joggers"),
+    ("jogger", "joggers"),
+    ("track pants", "track pants"),
+    ("chinos", "chinos"),
+    ("chino", "chinos"),
+    ("puffers", "puffer"),
+    ("puffer", "puffer"),
+    ("gilets", "gilet"),
+    ("gilet", "gilet"),
+    ("blazers", "blazer"),
+    ("blazer", "blazer"),
+    ("cargos", "cargo"),
+    ("cargo", "cargo"),
+    ("jumpers", "jumper"),
+    ("jumper", "jumper"),
+    ("sweaters", "jumper"),
+    ("sweater", "jumper"),
+    ("shorts", "shorts"),
+    ("jeans", "jeans"),
+)
+
+_PASS_FABRIC_TOKENS: tuple[tuple[str, str], ...] = (
+    ("french terry", "french terry"),
+    ("merino wool", "merino"),
+    ("merino", "merino"),
+    ("cashmere", "cashmere"),
+    ("lambswool", "wool"),
+    ("polyester", "polyester"),
+    ("polyamide", "polyamide"),
+    ("acrylic", "acrylic"),
+    ("fleece", "fleece"),
+    ("sherpa", "sherpa"),
+    ("borg", "borg"),
+    ("nylon", "nylon"),
+    ("viscose", "viscose"),
+    ("elastane", "elastane"),
+    ("cotton", "cotton"),
+    ("linen", "linen"),
+    ("wool", "wool"),
+    ("corduroy", "corduroy"),
+    ("denim", "denim"),
+    ("velour", "velour"),
+    ("loopback", "loopback"),
+    ("mesh", "mesh"),
+)
+
+_PASS_PATTERN_TOKENS: tuple[str, ...] = (
+    "camouflage",
+    "camo",
+    "neon",
+    "floral",
+    "paisley",
+    "tie-dye",
+    "tie dye",
+    "leopard",
+    "checkered",
+    "tartan",
+    "plaid",
+    "striped",
+    "polka dot",
+    "colourblock",
+    "colorblock",
+)
+
+_PASS_COLOUR_TOKENS: tuple[str, ...] = (
+    "black",
+    "white",
+    "grey",
+    "gray",
+    "navy",
+    "blue",
+    "red",
+    "green",
+    "olive",
+    "khaki",
+    "beige",
+    "stone",
+    "cream",
+    "brown",
+    "tan",
+    "yellow",
+    "orange",
+    "pink",
+    "purple",
+    "burgundy",
+    "maroon",
+    "teal",
+    "mint",
+    "mustard",
+    "lilac",
+    "coral",
+)
+
+_PASS_CATEGORY_PHRASES: tuple[tuple[str, str], ...] = (
+    ("hoodie_sweatshirt", "hoodie_sweatshirt"),
+    ("hoodies", "hoodie_sweatshirt"),
+    ("hoodie", "hoodie_sweatshirt"),
+    ("sweatshirts", "hoodie_sweatshirt"),
+    ("sweatshirt", "hoodie_sweatshirt"),
+    ("tracksuits", "tracksuit"),
+    ("tracksuit", "tracksuit"),
+    ("track pants", "track_pants"),
+    ("joggers", "track_pants"),
+    ("polos", "polo"),
+    ("polo", "polo"),
+    ("shorts", "shorts"),
+    ("jeans", "jeans"),
+    ("chinos", "chinos"),
+    ("smart trousers", "smart_trousers"),
+    ("trousers", "smart_trousers"),
+    ("t-shirts", "tshirt"),
+    ("tshirts", "tshirt"),
+    ("outerwear", "outerwear"),
+    ("footwear", "footwear"),
+    ("accessories", "accessories"),
+)
+
+_PASS_AVOID_MARKERS = re.compile(
+    r"\b(?:don't\s+like|dont\s+like|do\s+not\s+like|dislike|hate|avoid|never|no|not\s+a\s+fan|not\s+into|skip|stop\s+showing|can't\s+stand|cant\s+stand|too)\b",
+    re.I,
+)
+_PASS_PREFER_MARKERS = re.compile(
+    r"\b(?:prefer|love|want|rather\s+have|only\s+want|only\s+like)\b",
+    re.I,
+)
+_BACK_GRAPHIC_RE = re.compile(
+    r"\b(?:on\s+the\s+back|back\s+graphic|back\s+print|back\s+logo|rear\s+print|rear\s+graphic|loud\s+back|big\s+back)\b",
+    re.I,
+)
+_BIG_LOGO_RE = re.compile(
+    r"\b(?:big\s+logo|large\s+logo|large\s+chest\s+logo|huge\s+logo|chest\s+logo|oversized\s+logo|loud\s+logo|too\s+much\s+branding|heavy\s+branding|branding|graphic\s+print|too\s+loud|flashy|loud\s+print)\b",
+    re.I,
+)
+_SLIM_FIT_RE = re.compile(
+    r"\b(?:too\s+slim|slim\s+fit|slim-fit|too\s+tight|tight\s+fit|skinny|muscle\s+fit|spray\s+on|compression|too\s+fitted|fitted)\b",
+    re.I,
+)
+_BOXY_FIT_RE = re.compile(
+    r"\b(?:too\s+boxy|boxy\s+fit|boxy|oversized|too\s+baggy|baggy|drop\s+shoulder|dropped\s+shoulder|too\s+wide|too\s+loose)\b",
+    re.I,
+)
+_CROPPED_FIT_RE = re.compile(r"\b(?:cropped|too\s+short|short\s+body|short\s+length)\b", re.I)
+_LONGLINE_FIT_RE = re.compile(r"\b(?:longline|long-line|too\s+long)\b", re.I)
+_OVERPRICED_RE = re.compile(
+    r"\b(?:overpriced|too\s+expensive|too\s+pricey|pricey|not\s+enough\s+discount|deeper\s+sale|deeper\s+discount)\b",
+    re.I,
+)
+
+_ALLOWED_RULE_TYPES: frozenset[str] = frozenset(
+    {"avoid_trait", "prefer_trait", "avoid_brand", "avoid_category", "max_price_ratio"}
+)
+
+
+def _normalize_parsed_rules(
+    raw_rules: Sequence[dict[str, Any]],
+    *,
+    source_text: str,
+) -> list[dict[str, Any]]:
+    seen: set[tuple[str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for item in raw_rules:
+        rtype = str(item.get("rule_type") or "").strip()
+        target = re.sub(r"\s+", " ", str(item.get("target_value") or "")).strip()[:200]
+        if rtype not in _ALLOWED_RULE_TYPES or not target:
+            continue
+        try:
+            weight = float(item.get("weight", -12.0))
+        except (TypeError, ValueError):
+            weight = -12.0
+
+        if rtype == "prefer_trait":
+            weight = float(np.clip(abs(weight), 4.0, 15.0))
+        elif rtype == "max_price_ratio":
+            try:
+                ratio = float(target)
+            except ValueError:
+                ratio = 0.75
+            ratio = float(np.clip(ratio, 0.30, 0.95))
+            target = f"{ratio:.2f}"
+            weight = float(np.clip(-abs(weight), -25.0, -4.0))
+        else:
+            weight = float(np.clip(-abs(weight), -25.0, -4.0))
+
+        dedupe_key = (rtype, target.lower())
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        out.append(
+            {
+                "rule_type": rtype,
+                "target_value": target,
+                "weight": round(weight, 2),
+                "source_text": source_text,
+            }
+        )
+    return out
+
+
+def _extract_tokens_from_text(
+    text: str,
+    mapping: Sequence[tuple[str, str]],
+) -> list[str]:
+    low = (text or "").lower()
+    found: list[str] = []
+    for pat, canonical in mapping:
+        if re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", low):
+            if canonical not in found:
+                found.append(canonical)
+    return found
+
+
+def _fallback_parse_pass_reason(
+    reason_code: Optional[str],
+    reason_text: Optional[str],
+    product_context: Optional[dict[str, Any]] = None,
+) -> list[dict[str, Any]]:
+    ctx = product_context or {}
+    clean_code = (reason_code or "").strip().lower()
+    clean_text = (reason_text or "").strip()
+    source_text = clean_text or clean_code
+
+    ctx_brand = str(ctx.get("brand") or "").strip()
+    ctx_fabric = str(ctx.get("fabric") or "").strip()
+    ctx_title = str(ctx.get("title") or "").strip()
+    ctx_colour = str(ctx.get("colour") or "").strip()
+
+    rules: list[dict[str, Any]] = []
+
+    if clean_text:
+        clauses = [
+            c.strip()
+            for c in re.split(r"[.;!\n]+|\b(?:but|yet|however)\b", clean_text, flags=re.I)
+            if c and c.strip()
+        ]
+        for clause in clauses:
+            low = clause.lower()
+            clause_rules_before = len(rules)
+
+            # Handle "prefer X over Y" / "rather X than Y"
+            m_over = re.search(
+                r"\b(?:prefer|rather\s+have|want)\s+(.+?)\s+(?:over|instead\s+of|rather\s+than|than)\s+(.+)$",
+                low,
+            )
+            if m_over:
+                pos_part, neg_part = m_over.group(1), m_over.group(2)
+                for fab in _extract_tokens_from_text(pos_part, _PASS_FABRIC_TOKENS):
+                    rules.append({"rule_type": "prefer_trait", "target_value": fab, "weight": 8.0})
+                for fab in _extract_tokens_from_text(neg_part, _PASS_FABRIC_TOKENS):
+                    rules.append({"rule_type": "avoid_trait", "target_value": fab, "weight": -12.0})
+                if len(rules) > clause_rules_before:
+                    continue
+
+            is_prefer = bool(_PASS_PREFER_MARKERS.search(low)) and not bool(
+                _PASS_AVOID_MARKERS.search(low)
+            )
+            garments = _extract_tokens_from_text(low, _PASS_GARMENT_TOKENS)
+            fabrics = _extract_tokens_from_text(low, _PASS_FABRIC_TOKENS)
+
+            # 1) Compound garment + fabric (e.g., "don't like quarter zips in polyester")
+            if garments and fabrics and not is_prefer:
+                for g_tok in garments[:2]:
+                    for f_tok in fabrics[:2]:
+                        rules.append(
+                            {
+                                "rule_type": "avoid_trait",
+                                "target_value": f"{g_tok} + {f_tok}",
+                                "weight": -16.0,
+                            }
+                        )
+            elif fabrics:
+                for f_tok in fabrics:
+                    if is_prefer:
+                        rules.append({"rule_type": "prefer_trait", "target_value": f_tok, "weight": 8.0})
+                    else:
+                        rules.append({"rule_type": "avoid_trait", "target_value": f_tok, "weight": -12.0})
+
+            # 2) Fit traits
+            if _SLIM_FIT_RE.search(low):
+                rules.append({"rule_type": "avoid_trait", "target_value": "slim fit", "weight": -12.0})
+            if _BOXY_FIT_RE.search(low):
+                rules.append({"rule_type": "avoid_trait", "target_value": "boxy fit", "weight": -12.0})
+            if _CROPPED_FIT_RE.search(low):
+                rules.append({"rule_type": "avoid_trait", "target_value": "cropped", "weight": -12.0})
+            if _LONGLINE_FIT_RE.search(low):
+                rules.append({"rule_type": "avoid_trait", "target_value": "longline", "weight": -10.0})
+
+            # 3) Graphics / Logos / Back prints
+            if _BACK_GRAPHIC_RE.search(low):
+                rules.append({"rule_type": "avoid_trait", "target_value": "back graphic", "weight": -14.0})
+            elif _BIG_LOGO_RE.search(low):
+                rules.append({"rule_type": "avoid_trait", "target_value": "large logo", "weight": -12.0})
+
+            # 4) Price sensitivity
+            if _OVERPRICED_RE.search(low):
+                rules.append({"rule_type": "max_price_ratio", "target_value": "0.70", "weight": -10.0})
+
+            # 5) Explicit brand avoidance
+            if _PASS_AVOID_MARKERS.search(low):
+                if ctx_brand and re.search(rf"(?<![a-z0-9]){re.escape(ctx_brand.lower())}(?![a-z0-9])", low):
+                    rules.append({"rule_type": "avoid_brand", "target_value": ctx_brand, "weight": -15.0})
+                elif re.search(r"\b(?:this\s+brand|the\s+brand|avoid\s+brand)\b", low) and ctx_brand:
+                    rules.append({"rule_type": "avoid_brand", "target_value": ctx_brand, "weight": -15.0})
+                else:
+                    for pat, label in _KNOWN_BRANDS:
+                        if re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", low):
+                            rules.append({"rule_type": "avoid_brand", "target_value": label, "weight": -15.0})
+                            break
+
+            # 6) Explicit standalone category rejection (when not qualified by fabric/fit/logo)
+            if (
+                not fabrics
+                and len(rules) == clause_rules_before
+                and _PASS_AVOID_MARKERS.search(low)
+            ):
+                for cat_pat, cat_code in _PASS_CATEGORY_PHRASES:
+                    if re.search(rf"(?<![a-z0-9]){re.escape(cat_pat)}(?![a-z0-9])", low):
+                        rules.append({"rule_type": "avoid_category", "target_value": cat_code, "weight": -14.0})
+                        break
+
+            # 7) Pattern & colour avoidance
+            for pat in _PASS_PATTERN_TOKENS:
+                if re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", low):
+                    rules.append({"rule_type": "avoid_trait", "target_value": pat, "weight": -11.0})
+            if _PASS_AVOID_MARKERS.search(low):
+                for col in _PASS_COLOUR_TOKENS:
+                    if re.search(rf"(?<![a-z0-9]){re.escape(col)}(?![a-z0-9])", low):
+                        rules.append({"rule_type": "avoid_trait", "target_value": col, "weight": -10.0})
+
+        # 8) Generic phrase fallback if plain-English note yielded no structured rules
+        if not rules:
+            cleaned_phrase = re.sub(
+                r"^(?:i\s+)?(?:don't\s+like|dont\s+like|do\s+not\s+like|dislike|hate|avoid|never|no|not\s+into|not\s+a\s+fan\s+of|too)\s+",
+                "",
+                clean_text.strip(),
+                flags=re.I,
+            ).strip(" .,:;!?")
+            if cleaned_phrase and cleaned_phrase.lower() not in {"other", "not my style", "already have similar"}:
+                rules.append(
+                    {
+                        "rule_type": "avoid_trait",
+                        "target_value": cleaned_phrase.lower()[:120],
+                        "weight": -10.0,
+                    }
+                )
+
+    if not rules and clean_code:
+        if clean_code == "too_slim":
+            rules.append({"rule_type": "avoid_trait", "target_value": "slim fit", "weight": -10.0})
+        elif clean_code == "too_boxy":
+            rules.append({"rule_type": "avoid_trait", "target_value": "boxy fit", "weight": -10.0})
+        elif clean_code == "fleece":
+            rules.append({"rule_type": "avoid_trait", "target_value": "fleece", "weight": -10.0})
+        elif clean_code == "wrong_fabric":
+            fab_tokens = _extract_tokens_from_text(ctx_fabric or ctx_title, _PASS_FABRIC_TOKENS)
+            if fab_tokens:
+                rules.append({"rule_type": "avoid_trait", "target_value": fab_tokens[0], "weight": -10.0})
+        elif clean_code in {"big_logo", "too_loud"}:
+            rules.append({"rule_type": "avoid_trait", "target_value": "large logo", "weight": -10.0})
+        elif clean_code == "colour_pattern":
+            col_src = f"{ctx_colour} {ctx_title}".lower()
+            matched_pat = [
+                p
+                for p in _PASS_PATTERN_TOKENS
+                if re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", col_src)
+            ]
+            if matched_pat:
+                rules.append({"rule_type": "avoid_trait", "target_value": matched_pat[0], "weight": -8.0})
+            else:
+                for col in _PASS_COLOUR_TOKENS:
+                    if re.search(rf"(?<![a-z0-9]){re.escape(col)}(?![a-z0-9])", col_src):
+                        rules.append({"rule_type": "avoid_trait", "target_value": col, "weight": -8.0})
+                        break
+        elif clean_code == "overpriced":
+            rules.append({"rule_type": "max_price_ratio", "target_value": "0.75", "weight": -8.0})
+
+    return _normalize_parsed_rules(rules, source_text=source_text)
+
+
+def parse_pass_feedback_reason(
+    reason_code: Optional[str],
+    reason_text: Optional[str],
+    product_context: Optional[dict[str, Any]] = None,
+    *,
+    api_key: Optional[str] = None,
+    client: Any = None,
+    timeout_ms: int = 10_000,
+) -> list[dict[str, Any]]:
+    """Extract structured LearnedPreferenceRule dicts from plain-English Pass feedback.
+
+    Uses Gemini Flash-Lite (10s timeout) when ``reason_text`` is provided and a key/client
+    is available, falling back cleanly to deterministic keyword/phrase extraction offline.
+    Privacy rule: sends ONLY ``reason_code``, ``reason_text``, and anonymized product fields.
+    """
+    clean_code = (reason_code or "").strip().lower()
+    clean_text = (reason_text or "").strip()
+    ctx = product_context or {}
+    safe_context = {
+        k: str(ctx[k]).strip()[:200]
+        for k in ("title", "brand", "sub_range", "category", "fabric", "colour")
+        if ctx.get(k) is not None and str(ctx.get(k)).strip()
+    }
+    source_text = clean_text or clean_code
+
+    key = _resolve_api_key(api_key)
+    if clean_text and not is_gemini_in_cooldown() and (client is not None or key):
+        from google import genai
+        from google.genai import types
+
+        prompt = (
+            "You extract concise menswear preference rules from a user's Pass feedback on one garment.\n"
+            "Return JSON matching the schema with a list of `rules`. Each rule has:\n"
+            "- rule_type: one of 'avoid_trait', 'prefer_trait', 'avoid_brand', 'avoid_category', 'max_price_ratio'\n"
+            "- target_value: concise lowercase phrase. For compound garment+fabric dislikes like "
+            "'don't like quarter zips in polyester', combine with ' + ' (e.g. 'quarter zip + polyester') "
+            "instead of banning the garment or fabric separately.\n"
+            "  For fit use 'slim fit' or 'boxy fit'; for back prints use 'back graphic'; for chest/big logos use 'large logo'; "
+            "for avoid_category use canonical category ('hoodie_sweatshirt', 'knitwear_top', 'shirts', 'polo', "
+            "'outerwear', 'smart_trousers', 'track_pants', 'jeans', 'shorts', 'footwear', 'accessories'); "
+            "for max_price_ratio use a decimal ratio string like '0.70'.\n"
+            "- weight: negative float between -18.0 and -6.0 for avoid_* / max_price_ratio, positive float 6.0..12.0 for prefer_trait.\n"
+            "Extract ONLY rules supported by the user note and garment context; return [] if generic.\n\n"
+            f"Feedback payload:\n{json.dumps({'reason_code': clean_code, 'reason_text': clean_text, 'product': safe_context}, ensure_ascii=False)}"
+        )
+
+        local_client = None
+        active_client = client
+        if active_client is None:
+            local_client = genai.Client(
+                api_key=key,
+                http_options=types.HttpOptions(timeout=max(10_000, int(timeout_ms))),
+            )
+            active_client = local_client
+        try:
+            payload, _ = _call_gemini_structured(
+                [prompt],
+                api_key=key,
+                client=active_client,
+                preferred_model=DEFAULT_GEMINI_LITE_MODEL,
+                response_schema=_GeminiPassRulesSchema,
+                skip_transient_retry=True,
+            )
+            raw_rules = payload.get("rules") if isinstance(payload, dict) else None
+            if isinstance(raw_rules, list) and raw_rules:
+                normalized = _normalize_parsed_rules(raw_rules, source_text=source_text)
+                if normalized:
+                    return normalized
+        except Exception as exc:
+            if _is_rate_limit_error(exc):
+                record_gemini_cooldown()
+            log.debug("Gemini Pass feedback parsing failed; using deterministic fallback: %s", exc)
+        finally:
+            if local_client is not None and hasattr(local_client, "close"):
+                try:
+                    local_client.close()
+                except Exception:
+                    pass
+
+    return _fallback_parse_pass_reason(clean_code, clean_text, safe_context)
 
 
 if __name__ == "__main__":

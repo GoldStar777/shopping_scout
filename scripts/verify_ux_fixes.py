@@ -61,6 +61,7 @@ from app.ai_inspector import (  # noqa: E402
     inspect_garment_url,
     is_gemini_in_cooldown,
     is_screenshot_filename,
+    parse_pass_feedback_reason,
     record_gemini_cooldown,
     reset_gemini_cooldown,
     reset_gemini_model_cache,
@@ -73,6 +74,7 @@ from app.config_loader import CONFIG_DIR, ProfileConfig, Source, load_all_config
 from app.database import (  # noqa: E402
     DEFAULT_DB_PATH,
     FeedbackAction,
+    LearnedPreferenceRule,
     LearnedWeights,
     PriceHistory,
     Product,
@@ -111,11 +113,13 @@ from app.scoring_engine import (  # noqa: E402
     classify_bucket,
     load_contextual_fabric_affinities,
     load_fit_note_preferences,
+    load_learned_preference_rules,
     load_styling_usage_preferences,
     learn_contextual_fabric_affinities,
     learn_styling_usage_preferences,
     parse_styling_usage_cues,
     parse_unified_wardrobe_notes,
+    record_feedback,
     score_all_products,
     score_product,
 )
@@ -3990,11 +3994,36 @@ def _():
 
         # (c), (d), (e) Full /deals filtering, colourway grouping & score sync on DB copy
         paths = _copy_workspace_to_temp(td_path / "ws")
+        fix_eng = init_db(paths["db_path"])
+        try:
+            with Session(fix_eng) as fs:
+                apex_row = fs.scalars(
+                    select(Product).where(Product.title == "Apex Shorts").order_by(Product.id)
+                ).first()
+                assert apex_row is not None
+                apex_row.in_stock = True
+                apex_row.sizes_available = ["XS", "S", "M", "L", "XL"]
+
+                arrival_rows = fs.scalars(
+                    select(Product).where(Product.title == "Arrival T-Shirt").order_by(Product.id)
+                ).all()
+                assert len(arrival_rows) >= 5
+                for idx, a_row in enumerate(arrival_rows):
+                    a_row.in_stock = idx < 5
+                    a_row.sizes_available = ["xs", "s", "m"] if idx < 5 else []
+
+                fs.commit()
+                raw_in_stock_count = len(
+                    fs.scalars(select(Product.id).where(Product.in_stock.is_(True))).all()
+                )
+        finally:
+            fix_eng.dispose()
+
         with _ScopedAppWorkspace(paths):
             with TestClient(app) as client:
                 # Live DB already contains OOS id=69 (Golf Club Essential Polo - White),
                 # size-mismatch id=66 (Unisex Waterproof Jacket - Black ['S']) / id=77 (['2XL','3XL']),
-                # letter-sized shorts id=8 (Apex Shorts ['xs'..'3xl']),
+                # letter-sized shorts (Apex Shorts ['XS'..'XL']),
                 # and duplicate colourways (Arrival T-Shirt, Men's Hooded Lightweight Coat - Black/Grey).
                 deals_default = client.get("/deals")
                 assert deals_default.status_code == 200
@@ -4014,7 +4043,9 @@ def _():
                 assert q_arrival.text.count("<article") == 1, q_arrival.text.count("<article")
                 assert "+4 colourways" in q_arrival.text
                 arrival_cards = re.findall(r'id="deal-card-\d+"', deals_body)
-                assert len(arrival_cards) < 60, f"Expected colourways to collapse, got {len(arrival_cards)} cards"
+                assert len(arrival_cards) < raw_in_stock_count, (
+                    f"Expected colourways & size filters to collapse cards below {raw_in_stock_count}, got {len(arrival_cards)}"
+                )
                 assert "Men's Hooded Lightweight Coat - Black" in deals_body
                 assert "+1 colourway" in deals_body
                 # Searching for sibling colour still finds grouped primary card
@@ -4729,6 +4760,431 @@ def _():
             assert str(ROOT / "scripts" / "daily_scrape.py") in plist_data["ProgramArguments"]
 
     return "Product.last_seen preservation, OOS reconciliation, 12h PriceHistory dedupe & daily scraper plist OK"
+
+
+# ------------------------------------------------------------------ Check 17
+@check("Daily Deals feed hygiene (Owned/Wishlist/Passed exclusion), Pass & Teach rules, Rocchio -0.35 & match_reason pills")
+def _():
+    import html as html_lib
+    import google.genai as real_genai
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        paths = _copy_workspace_to_temp(td_path)
+        vis = get_vision_engine()
+
+        # (a) Verify LearnedPreferenceRule auto-migration and offline + Gemini Flash-Lite Pass parsing
+        prev_key = os.environ.pop("GEMINI_API_KEY", None)
+        try:
+            reset_gemini_cooldown()
+            rules_poly_qz = parse_pass_feedback_reason(
+                "wrong_fabric",
+                "don't like quarter zips in polyester",
+                {"title": "Tech Quarter-Zip Pullover", "brand": "Castore", "category": "knitwear_top", "fabric": "100% Polyester"},
+                api_key="",
+            )
+            assert any(
+                r["rule_type"] == "avoid_trait" and r["target_value"] == "quarter zip + polyester"
+                for r in rules_poly_qz
+            ), rules_poly_qz
+
+            rules_back = parse_pass_feedback_reason(
+                "big_logo",
+                "too loud on the back",
+                {"title": "Graphic Tee", "brand": "Hollister", "category": "tshirt"},
+                api_key="",
+            )
+            assert any(
+                r["rule_type"] == "avoid_trait" and r["target_value"] == "back graphic"
+                for r in rules_back
+            ), rules_back
+
+            # Mocked Gemini Flash-Lite path verifies 10s timeout + structured output
+            captured_gemini: list[dict] = []
+            orig_client_cls = real_genai.Client
+
+            class _PassSpyClient:
+                def __init__(self, *, api_key=None, http_options=None, **kwargs):
+                    captured_gemini.append({"api_key": api_key, "http_options": http_options})
+                    self.models = SimpleNamespace(generate_content=self._gen)
+
+                def _gen(self, *, model, contents, config):
+                    del contents, config
+                    captured_gemini[-1]["model"] = model
+                    return SimpleNamespace(
+                        text='{"rules":[{"rule_type":"avoid_trait","target_value":"quarter zip + polyester","weight":-16.0}]}'
+                    )
+
+                def close(self):
+                    return None
+
+            try:
+                real_genai.Client = _PassSpyClient  # type: ignore[misc]
+                rules_gem = parse_pass_feedback_reason(
+                    "",
+                    "don't like quarter zips in polyester",
+                    {"title": "Tech Quarter-Zip", "brand": "Castore", "fabric": "100% Polyester"},
+                    api_key="spy-key",
+                )
+                assert len(captured_gemini) == 1
+                assert captured_gemini[0]["model"] == DEFAULT_GEMINI_LITE_MODEL
+                assert captured_gemini[0]["http_options"].timeout == 10_000
+                assert rules_gem == [
+                    {
+                        "rule_type": "avoid_trait",
+                        "target_value": "quarter zip + polyester",
+                        "weight": -16.0,
+                        "source_text": "don't like quarter zips in polyester",
+                    }
+                ], rules_gem
+            finally:
+                real_genai.Client = orig_client_cls  # type: ignore[misc]
+        finally:
+            if prev_key is not None:
+                os.environ["GEMINI_API_KEY"] = prev_key
+
+        # (b) Seed isolated workspace DB to test exclusion, rule scoring, Rocchio -0.35, HTMX dismiss & match_reason
+        eng = init_db(paths["db_path"])
+        try:
+            cols = {c["name"] for c in inspect(eng).get_columns("learned_preference_rules")}
+            assert {"id", "rule_type", "target_value", "source_text", "weight", "created_at"} <= cols, cols
+
+            dim = 768
+            v_pos = np.zeros(dim, dtype=np.float32)
+            v_pos[0] = 1.0
+            v_reject = np.zeros(dim, dtype=np.float32)
+            v_reject[1] = 1.0
+            v_reject_b = np.zeros(dim, dtype=np.float32)
+            v_reject_b[0] = 0.2
+            v_reject_b[1] = float(np.sqrt(1.0 - 0.04))
+
+            with Session(eng) as s:
+                s.query(PriceHistory).delete()
+                s.query(UserFeedback).delete()
+                s.query(LearnedPreferenceRule).delete()
+                s.query(WardrobeItem).delete()
+                s.query(Product).delete()
+                s.flush()
+
+                # Benchmark wardrobe anchor (5-star Crew Clothing knitwear) + another item to match by URL/title
+                wi_crew = WardrobeItem(
+                    name="Padstow Merino Half-Zip",
+                    brand="Crew Clothing",
+                    category="knitwear_top",
+                    size_label="M",
+                    fit_rating=5,
+                    fit_feedback="ideal",
+                    rating=5,
+                    is_benchmark=False,
+                    use_as_visual_anchor=True,
+                    embedding=l2_normalize(v_pos).tobytes(),
+                )
+                wi_url_only = WardrobeItem(
+                    name="Unrelated Local Label",
+                    brand="OtherLabel",
+                    category="shirts",
+                    size_label="M",
+                    rating=4,
+                    notes="Bought from https://www.crewclothing.co.uk/products/owned-by-url?variant=999",
+                    use_as_visual_anchor=False,
+                )
+                wi_brand_title = WardrobeItem(
+                    name="Signature Oxford Shirt!",
+                    brand="Crew Clothing",
+                    category="shirts",
+                    size_label="M",
+                    rating=4,
+                    use_as_visual_anchor=False,
+                )
+                s.add_all([wi_crew, wi_url_only, wi_brand_title])
+
+                p_fresh_merino = Product(
+                    url="https://crewclothing.co.uk/products/fresh-merino-quarter-zip",
+                    source_name="Crew Clothing Mens Sale",
+                    brand="Crew Clothing",
+                    title="Fresh Merino Quarter-Zip Jumper",
+                    category="knitwear_top",
+                    gender="mens",
+                    fabric="100% Cotton & Merino",
+                    current_price=48.0,
+                    rrp=95.0,
+                    sizes_available=["S", "M", "L"],
+                    in_stock=True,
+                    embedding=l2_normalize(v_pos).tobytes(),
+                )
+                p_poly_qz_target = Product(
+                    url="https://castore.com/products/reject-poly-quarter-zip",
+                    source_name="Castore Steal of the Day",
+                    brand="Castore",
+                    title="Pro Performance Quarter-Zip Pullover",
+                    category="knitwear_top",
+                    gender="mens",
+                    fabric="100% Polyester",
+                    current_price=40.0,
+                    rrp=80.0,
+                    sizes_available=["M", "L"],
+                    in_stock=True,
+                    embedding=l2_normalize(v_reject).tobytes(),
+                )
+                p_poly_qz_future = Product(
+                    url="https://castore.com/products/future-poly-quarter-zip",
+                    source_name="Castore Steal of the Day",
+                    brand="Castore",
+                    title="Apex Quarter Zip Fleece Top",
+                    category="knitwear_top",
+                    gender="mens",
+                    fabric="100% Polyester",
+                    current_price=42.0,
+                    rrp=85.0,
+                    sizes_available=["M", "L"],
+                    in_stock=True,
+                    embedding=l2_normalize(v_reject_b).tobytes(),
+                )
+                p_poly_tee_safe = Product(
+                    url="https://castore.com/products/safe-poly-tee",
+                    source_name="Castore Steal of the Day",
+                    brand="Castore",
+                    title="Lightweight Training T-Shirt",
+                    category="tshirt",
+                    gender="mens",
+                    fabric="100% Polyester",
+                    current_price=20.0,
+                    rrp=40.0,
+                    sizes_available=["M"],
+                    in_stock=True,
+                    embedding=l2_normalize(v_pos).tobytes(),
+                )
+                p_owned_fb = Product(
+                    url="https://example.com/p/owned-via-feedback",
+                    source_name="Reiss Sale",
+                    brand="Reiss",
+                    title="Owned Feedback Blazer",
+                    category="outerwear",
+                    gender="mens",
+                    current_price=120.0,
+                    rrp=240.0,
+                    sizes_available=["M"],
+                    in_stock=True,
+                )
+                p_owned_url = Product(
+                    url="http://crewclothing.co.uk/products/owned-by-url/",
+                    source_name="Crew Clothing Mens Sale",
+                    brand="Crew Clothing",
+                    title="Owned By Normalized URL Chino",
+                    category="chinos",
+                    gender="mens",
+                    current_price=45.0,
+                    rrp=75.0,
+                    sizes_available=["32x30"],
+                    in_stock=True,
+                )
+                p_owned_bt = Product(
+                    url="https://example.com/p/owned-by-brand-title",
+                    source_name="Crew Clothing Mens Sale",
+                    brand="  crew clothing ",
+                    title="Signature Oxford Shirt",
+                    category="shirts",
+                    gender="mens",
+                    current_price=35.0,
+                    rrp=65.0,
+                    sizes_available=["M"],
+                    in_stock=True,
+                )
+                p_saved_wl = Product(
+                    url="https://example.com/p/wishlist-saved-coat",
+                    source_name="Reiss Sale",
+                    brand="Reiss",
+                    title="Saved Wishlist Wool Overcoat",
+                    category="outerwear",
+                    gender="mens",
+                    current_price=140.0,
+                    rrp=280.0,
+                    sizes_available=["M"],
+                    in_stock=True,
+                )
+                p_passed = Product(
+                    url="https://example.com/p/already-passed-hoodie",
+                    source_name="Gymshark Outlet",
+                    brand="Gymshark",
+                    title="Already Passed Hoodie",
+                    category="hoodie_sweatshirt",
+                    gender="mens",
+                    current_price=28.0,
+                    rrp=55.0,
+                    sizes_available=["M"],
+                    in_stock=True,
+                )
+                s.add_all(
+                    [
+                        p_fresh_merino,
+                        p_poly_qz_target,
+                        p_poly_qz_future,
+                        p_poly_tee_safe,
+                        p_owned_fb,
+                        p_owned_url,
+                        p_owned_bt,
+                        p_saved_wl,
+                        p_passed,
+                    ]
+                )
+                s.flush()
+                s.add_all(
+                    [
+                        UserFeedback(product_id=p_owned_fb.id, action=FeedbackAction.OWNED),
+                        UserFeedback(product_id=p_saved_wl.id, action=FeedbackAction.SAVE),
+                        UserFeedback(product_id=p_passed.id, action=FeedbackAction.PASS, reason="too_boxy"),
+                    ]
+                )
+                s.commit()
+
+                cfg_now = load_all_configs(paths["config_dir"])
+                score_all_products(
+                    s,
+                    embed_missing=False,
+                    anchor_dir=paths["anchor_dir"],
+                    cache_path=paths["cache_path"],
+                    vision_engine=vis,
+                )
+                s.commit()
+
+                fresh_id = p_fresh_merino.id
+                poly_target_id = p_poly_qz_target.id
+                poly_future_id = p_poly_qz_future.id
+                poly_tee_id = p_poly_tee_safe.id
+                poly_future_g_before = float(p_poly_qz_future.goodness_score)
+                fresh_merino_g_before = float(p_fresh_merino.goodness_score)
+                poly_tee_g_before = float(p_poly_tee_safe.goodness_score)
+
+                sp_fresh = score_product(
+                    p_fresh_merino,
+                    session=s,
+                    profile=cfg_now.profile,
+                    discounts_cfg=cfg_now.discounts,
+                    sources_cfg=cfg_now.sources,
+                    persist=False,
+                )
+                assert "5★" in sp_fresh.match_reason and "Crew Clothing" in sp_fresh.match_reason, sp_fresh.match_reason
+                assert "Your size M" in sp_fresh.match_reason, sp_fresh.match_reason
+        finally:
+            eng.dispose()
+
+        with _ScopedAppWorkspace(paths):
+            with TestClient(app) as client:
+                # 1) Default GET / and GET /deals exclude Owned, Wishlist-saved, and Passed items
+                for route in ("/", "/deals"):
+                    resp = client.get(route)
+                    assert resp.status_code == 200
+                    body = html_lib.unescape(resp.text)
+                    assert "Show Saved / Passed" in body
+                    assert "Fresh Merino Quarter-Zip Jumper" in body
+                    assert "Pro Performance Quarter-Zip Pullover" in body
+                    assert "Owned Feedback Blazer" not in body
+                    assert "Owned By Normalized URL Chino" not in body
+                    assert "Signature Oxford Shirt" not in body
+                    assert "Saved Wishlist Wool Overcoat" not in body
+                    assert "Already Passed Hoodie" not in body
+                    # Transparent match_reason pill rendered on deal cards
+                    assert "data-match-reason" in body
+                    assert "Matches your 5★ Crew Clothing" in body
+                    # All 8 new Pass & Teach quick-tap labels + input present
+                    for label in (
+                        "Too Slim / Tight",
+                        "Too Boxy / Oversized",
+                        "Wrong Fabric",
+                        "Colour / Pattern",
+                        "Big Logo / Graphic",
+                        "Overpriced",
+                        "Already Have Similar",
+                        "Not My Style",
+                        "Pass & Teach",
+                    ):
+                        assert label in body, f"Missing Pass UI label {label!r}"
+
+                # 2) include_hidden=1 restores Owned, Saved, and Passed items
+                resp_hidden = client.get("/deals", params={"include_hidden": "1"})
+                assert resp_hidden.status_code == 200
+                hidden_body = html_lib.unescape(resp_hidden.text)
+                for hidden_title in (
+                    "Owned Feedback Blazer",
+                    "Owned By Normalized URL Chino",
+                    "Signature Oxford Shirt",
+                    "Saved Wishlist Wool Overcoat",
+                    "Already Passed Hoodie",
+                ):
+                    assert hidden_title in hidden_body, f"Expected {hidden_title!r} when include_hidden=1"
+
+                # 3) HTMX Pass & Teach with plain-English note dismisses card, persists LearnedPreferenceRule,
+                #    strengthens Rocchio repulsion (-0.35), and lowers future matching garment scores immediately
+                prev_key = os.environ.pop("GEMINI_API_KEY", None)
+                try:
+                    with Session(app.state.engine) as s:
+                        lw_before = s.scalar(select(LearnedWeights).where(LearnedWeights.name == "default"))
+                        centroid_before = bytes_to_embedding(lw_before.taste_embedding)
+
+                    pass_resp = client.post(
+                        f"/api/feedback/{poly_target_id}",
+                        data={
+                            "action": "pass",
+                            "reason": "wrong_fabric",
+                            "reason_text": "don't like quarter zips in polyester",
+                            "dismiss": "1",
+                            "include_hidden": "0",
+                        },
+                    )
+                    assert pass_resp.status_code == 200
+                    assert 'data-dismissed-card="true"' in pass_resp.text
+                    assert "hx-swap-oob" in pass_resp.text
+
+                    # Verify passed card is now excluded from default /deals
+                    after_deals = html_lib.unescape(client.get("/deals").text)
+                    assert "Pro Performance Quarter-Zip Pullover" not in after_deals
+
+                    # Verify LearnedPreferenceRule created, matching polyester quarter-zip dropped sharply,
+                    # while merino quarter-zip and polyester t-shirt were NOT penalized by the compound rule
+                    with Session(app.state.engine) as s:
+                        rules = load_learned_preference_rules(s)
+                        assert any(
+                            r.rule_type == "avoid_trait" and r.target_value == "quarter zip + polyester"
+                            for r in rules
+                        ), rules
+                        poly_future_now = s.get(Product, poly_future_id)
+                        fresh_now = s.get(Product, fresh_id)
+                        poly_tee_now = s.get(Product, poly_tee_id)
+                        assert poly_future_now.goodness_score <= poly_future_g_before - 12.0, (
+                            poly_future_g_before,
+                            poly_future_now.goodness_score,
+                        )
+                        assert any("Pass Rule: Avoid quarter zip + polyester" in t for t in (poly_future_now.tags or []))
+                        assert not any("Pass Rule:" in t for t in (fresh_now.tags or []))
+                        assert not any("Pass Rule:" in t for t in (poly_tee_now.tags or []))
+                        assert fresh_now.goodness_score >= fresh_merino_g_before - 2.0
+                        assert poly_tee_now.goodness_score >= poly_tee_g_before - 2.0
+
+                        # Verify Rocchio repulsion pushed centroid away from rejected embedding (gamma=0.35)
+                        lw_after = s.scalar(select(LearnedWeights).where(LearnedWeights.name == "default"))
+                        centroid_after = bytes_to_embedding(lw_after.taste_embedding)
+                        sim_before = cosine_similarity(centroid_before, v_reject)
+                        sim_after = cosine_similarity(centroid_after, v_reject)
+                        assert sim_after < sim_before - 0.15, (sim_before, sim_after)
+                finally:
+                    if prev_key is not None:
+                        os.environ["GEMINI_API_KEY"] = prev_key
+
+                # 4) Passing inside include_hidden=1 keeps card inline without dismissal
+                r_keep = client.post(
+                    f"/api/feedback/{fresh_id}",
+                    data={
+                        "action": "pass",
+                        "reason": "overpriced",
+                        "dismiss": "0",
+                        "include_hidden": "1",
+                    },
+                )
+                assert r_keep.status_code == 200
+                assert "data-dismissed-card" not in r_keep.text
+                assert "Passed (overpriced)" in r_keep.text
+
+    return "Feed hygiene (Owned/Wishlist/Passed), Pass & Teach rules, Rocchio -0.35, HTMX dismiss & match_reason pills OK"
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ from app.config_loader import (
 from app.database import (
     DEFAULT_DB_PATH,
     FeedbackAction,
+    LearnedPreferenceRule,
     LearnedWeights,
     PriceHistory,
     Product,
@@ -106,9 +107,12 @@ from app.scoring_engine import (
     ContextualStylingProfile,
     ScoredProduct,
     calculate_effective_price,
+    is_size_mismatch,
     load_contextual_fabric_affinities,
     load_fit_note_preferences,
+    load_learned_preference_rules,
     load_styling_usage_preferences,
+    matching_sizes_for_product,
     predict_vfm_utility,
     record_feedback,
     score_all_products,
@@ -146,11 +150,14 @@ INSPECT_ENDPOINT_TIMEOUT_SECONDS = 45.0
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 PASS_REASONS: list[tuple[str, str]] = [
-    ("fleece", "Fleece / Too Warm"),
-    ("too_slim", "Too Slim"),
-    ("too_loud", "Too Loud"),
+    ("too_slim", "Too Slim / Tight"),
+    ("too_boxy", "Too Boxy / Oversized"),
+    ("wrong_fabric", "Wrong Fabric"),
+    ("colour_pattern", "Colour / Pattern"),
+    ("big_logo", "Big Logo / Graphic"),
     ("overpriced", "Overpriced"),
-    ("other", "Other"),
+    ("already_have_similar", "Already Have Similar"),
+    ("not_my_style", "Not My Style"),
 ]
 
 WARDROBE_CATEGORIES: list[str] = list(VALID_INSPECTOR_CATEGORIES)
@@ -218,7 +225,8 @@ def _ensure_initial_state(
             )
         ).all()
         if unscored:
-            fp = _deduce_fit_profile_for_session(session, cfg.profile)
+            wardrobe_items = session.scalars(select(WardrobeItem)).all()
+            fp = deduce_fit_profile(cfg.profile, wardrobe_items=wardrobe_items)
             lw = session.execute(
                 select(LearnedWeights).where(LearnedWeights.name == "default")
             ).scalar_one_or_none()
@@ -227,6 +235,7 @@ def _ensure_initial_state(
             fab_aff = load_contextual_fabric_affinities(session)
             fit_note_prefs = load_fit_note_preferences(session)
             styling_prefs = load_styling_usage_preferences(session)
+            learned_rules = load_learned_preference_rules(session)
             for prod in unscored:
                 stat = low_stats.get(prod.id)
                 score_product(
@@ -244,6 +253,8 @@ def _ensure_initial_state(
                     fabric_affinities=fab_aff,
                     fit_note_prefs=fit_note_prefs,
                     styling_prefs=styling_prefs,
+                    learned_rules=learned_rules,
+                    wardrobe_items=wardrobe_items,
                     persist=True,
                 )
         session.commit()
@@ -587,93 +598,65 @@ def _colourway_group_key(product: Product) -> tuple[str, str]:
     return norm_brand, norm_base
 
 
-def _normalize_product_sizes(sizes: Sequence[str], fit_cat: str) -> set[str]:
-    norm = _normalize_size_set(sizes)
-    if fit_cat == "footwear":
-        extra: set[str] = set()
-        for tok in norm:
-            if re.fullmatch(r"\d{1,2}(?:\.5)?", tok):
-                val = float(tok)
-                if 4.0 <= val <= 16.0:
-                    extra.add(f"UK{tok}")
-                elif 35.0 <= val <= 49.0:
-                    extra.add(f"EU{tok}")
-        norm |= extra
-    return norm
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"')]+", re.I)
 
 
-def _waist_to_alpha_sizes(waist_lo: float, waist_hi: float) -> set[str]:
-    mid = (waist_lo + waist_hi) / 2.0
-    if mid < 29.0:
-        return {"XS"}
-    if mid < 31.5:
-        return {"S"}
-    if mid <= 34.0:
-        return {"M"}
-    if mid <= 37.0:
-        return {"L"}
-    if mid <= 40.0:
-        return {"XL"}
-    return {"XXL", "2XL"}
+def _normalize_match_url(raw: Optional[str]) -> str:
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    try:
+        canon = canonical_url(clean)
+    except Exception:
+        canon = clean
+    parsed = urlparse(canon)
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = parsed.path.rstrip("/").lower()
+    if parsed.scheme and host:
+        return f"{host}{path}"
+    return canon.lower().rstrip("/")
 
 
-def _effective_recommended_sizes(
-    fit_cat: str,
-    fit_profile: FitProfile,
-    avail_norm: set[str],
-) -> set[str]:
-    target = fit_profile.targets.get(fit_cat)
-    if not target or not target.recommended_sizes:
-        return set()
-    rec_norm = _normalize_size_set(target.recommended_sizes)
-    if not rec_norm:
-        return set()
-    # Bridge letter-sized bottoms (e.g. Gymshark shorts/pants in S/M/L) with waist targets (W32/32x30)
-    if (
-        fit_cat in {"shorts", "smart_trousers", "chinos", "jeans"}
-        and (avail_norm & _ALPHA_SIZE_TOKENS)
-        and not (rec_norm & _ALPHA_SIZE_TOKENS)
-    ):
-        tp_target = fit_profile.targets.get("track_pants")
-        if tp_target and tp_target.recommended_sizes:
-            tp_alpha = _normalize_size_set(tp_target.recommended_sizes) & _ALPHA_SIZE_TOKENS
-            if tp_alpha:
-                rec_norm |= tp_alpha
-        if not (rec_norm & _ALPHA_SIZE_TOKENS) and "waist" in target.measurements:
-            w = target.measurements["waist"]
-            rec_norm |= _waist_to_alpha_sizes(w.min, w.max)
-    return rec_norm
+def _normalize_identity_text(raw: Optional[str]) -> str:
+    s = (raw or "").replace("’", "'").replace("‘", "'").strip().lower()
+    s = re.sub(r"[^\w\s']", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _wardrobe_owned_lookup(
+    wardrobe_items: Sequence[WardrobeItem],
+) -> tuple[set[int], set[str], set[tuple[str, str]]]:
+    owned_pids: set[int] = set()
+    owned_urls: set[str] = set()
+    owned_brand_titles: set[tuple[str, str]] = set()
+    for wi in wardrobe_items:
+        if wi.product_id is not None:
+            owned_pids.add(int(wi.product_id))
+        if wi.product is not None and wi.product.url:
+            norm_u = _normalize_match_url(wi.product.url)
+            if norm_u:
+                owned_urls.add(norm_u)
+        for text_field in (wi.notes, wi.user_notes):
+            if text_field:
+                for m in _URL_IN_TEXT_RE.finditer(text_field):
+                    norm_u = _normalize_match_url(m.group(0))
+                    if norm_u:
+                        owned_urls.add(norm_u)
+        nb = _normalize_identity_text(wi.brand)
+        nt = _normalize_identity_text(wi.name)
+        if nb and nt and nb not in {"unknown", "unknown brand"}:
+            owned_brand_titles.add((nb, nt))
+    return owned_pids, owned_urls, owned_brand_titles
 
 
 def _is_size_mismatch(product: Product, fit_profile: FitProfile) -> bool:
-    if not product.sizes_available:
-        return False
-    cat = (product.category or "other").lower()
-    fit_cat = _FIT_CATEGORY_FALLBACK.get(cat, cat)
-    avail_norm = _normalize_product_sizes(product.sizes_available, fit_cat)
-    if not avail_norm or avail_norm <= _ONE_SIZE_TOKENS:
-        return False
-    rec_norm = _effective_recommended_sizes(fit_cat, fit_profile, avail_norm)
-    if not rec_norm:
-        return False
-    return not bool(avail_norm & rec_norm)
+    return is_size_mismatch(product, fit_profile)
 
 
 def _matching_sizes_for_product(product: Product, fit_profile: FitProfile) -> list[str]:
-    if not product.sizes_available:
-        return []
-    cat = (product.category or "other").lower()
-    fit_cat = _FIT_CATEGORY_FALLBACK.get(cat, cat)
-    avail_norm = _normalize_product_sizes(product.sizes_available, fit_cat)
-    rec_norm = _effective_recommended_sizes(fit_cat, fit_profile, avail_norm)
-    if not rec_norm:
-        return []
-    matches: list[str] = []
-    for raw in product.sizes_available:
-        raw_norm = _normalize_product_sizes([str(raw)], fit_cat)
-        if raw_norm & rec_norm:
-            matches.append(str(raw))
-    return matches
+    return matching_sizes_for_product(product, fit_profile)
 
 
 def _build_deal_card(
@@ -689,6 +672,10 @@ def _build_deal_card(
         or "Warm / Loungewear Only" in scored.badges
         or cat in {"outerwear", "knitwear_top"}
     )
+    is_saved = bool(fb_state.get("is_saved"))
+    is_owned = bool(fb_state.get("is_owned"))
+    last_action = fb_state.get("last_action")
+    is_hidden = is_owned or is_saved or (last_action == "pass")
     return {
         "product": product,
         "scored": scored,
@@ -697,12 +684,14 @@ def _build_deal_card(
         "subscores": scored.subscores,
         "bucket": scored.bucket,
         "vfm_utility": scored.vfm_utility,
+        "match_reason": scored.match_reason,
         "low_90d": low_90d,
-        "is_saved": bool(fb_state.get("is_saved")),
-        "is_owned": bool(fb_state.get("is_owned")),
-        "last_action": fb_state.get("last_action"),
+        "is_saved": is_saved,
+        "is_owned": is_owned,
+        "last_action": last_action,
         "pass_reason": fb_state.get("pass_reason"),
         "target_price": fb_state.get("target_price"),
+        "is_hidden": is_hidden,
         "matching_sizes": _matching_sizes_for_product(product, fit_profile),
         "is_off_season": is_off_season,
         "is_oos": not bool(product.in_stock),
@@ -848,13 +837,17 @@ def _score_single_card(
     fabric_affinities: Optional[ContextualFabricProfile] = None,
     fit_note_prefs: Optional[ContextualFitNotesProfile] = None,
     styling_prefs: Optional[ContextualStylingProfile] = None,
+    learned_rules: Optional[Sequence[LearnedPreferenceRule]] = None,
+    wardrobe_items: Optional[Sequence[WardrobeItem]] = None,
 ) -> dict[str, Any]:
-    fp = fit_profile or _deduce_fit_profile_for_session(session, cfg.profile)
+    w_items = wardrobe_items if wardrobe_items is not None else session.scalars(select(WardrobeItem)).all()
+    fp = fit_profile or deduce_fit_profile(cfg.profile, wardrobe_items=w_items)
     centroid = bytes_to_embedding(weights.taste_embedding)
     low_90d, high_90d, obs_cnt = get_90_day_price_stats(session, product.id)
     fab_aff = fabric_affinities or load_contextual_fabric_affinities(session)
     fit_prefs = fit_note_prefs or load_fit_note_preferences(session)
     style_prefs = styling_prefs or load_styling_usage_preferences(session)
+    rules = learned_rules if learned_rules is not None else load_learned_preference_rules(session)
     scored = score_product(
         product,
         session=session,
@@ -870,6 +863,8 @@ def _score_single_card(
         fabric_affinities=fab_aff,
         fit_note_prefs=fit_prefs,
         styling_prefs=style_prefs,
+        learned_rules=rules,
+        wardrobe_items=w_items,
         persist=True,
     )
     fb_map = _feedback_state_map(session)
@@ -950,13 +945,15 @@ def _rescore_products_for_wardrobe(
     products = session.scalars(select(Product).order_by(Product.id)).all()
     if not products:
         return
-    fp = fit_profile or _deduce_fit_profile_for_session(session, cfg.profile)
+    wardrobe_items = session.scalars(select(WardrobeItem).order_by(WardrobeItem.id.asc())).all()
+    fp = fit_profile or deduce_fit_profile(cfg.profile, wardrobe_items=wardrobe_items)
     lw = _get_weights(session)
     centroid = bytes_to_embedding(lw.taste_embedding)
     stats_map = get_90_day_price_stats_map(session)
     fab_aff = load_contextual_fabric_affinities(session)
     fit_prefs = load_fit_note_preferences(session)
     styling_prefs = load_styling_usage_preferences(session)
+    learned_rules = load_learned_preference_rules(session)
     for prod in products:
         stat = stats_map.get(prod.id)
         score_product(
@@ -974,6 +971,8 @@ def _rescore_products_for_wardrobe(
             fabric_affinities=fab_aff,
             fit_note_prefs=fit_prefs,
             styling_prefs=styling_prefs,
+            learned_rules=learned_rules,
+            wardrobe_items=wardrobe_items,
             persist=True,
         )
     session.flush()
@@ -1074,12 +1073,19 @@ def deals_page(
     q: str = Query(""),
     category: str = Query(""),
     include_oos: str = Query(""),
+    include_hidden: str = Query(""),
     partial: str = Query(""),
     session: Session = Depends(get_db),
 ):
     config_dir, _, _ = _get_paths(request)
     cfg = load_all_configs(config_dir)
-    fp = _deduce_fit_profile_for_session(session, cfg.profile)
+    wardrobe_items = session.scalars(
+        select(WardrobeItem)
+        .options(selectinload(WardrobeItem.product))
+        .order_by(WardrobeItem.id.asc())
+    ).all()
+    fp = deduce_fit_profile(cfg.profile, wardrobe_items=wardrobe_items)
+    owned_pids, owned_urls, owned_brand_titles = _wardrobe_owned_lookup(wardrobe_items)
     weights = _get_weights(session)
     centroid = bytes_to_embedding(weights.taste_embedding)
     stats_map = get_90_day_price_stats_map(session)
@@ -1087,8 +1093,10 @@ def deals_page(
     fab_aff = load_contextual_fabric_affinities(session)
     fit_prefs = load_fit_note_preferences(session)
     styling_prefs = load_styling_usage_preferences(session)
+    learned_rules = load_learned_preference_rules(session)
 
     include_oos_flag = include_oos.strip().lower() in {"1", "true", "yes", "on"}
+    include_hidden_flag = include_hidden.strip().lower() in {"1", "true", "yes", "on"}
     sort_norm = sort.strip().lower()
     if sort_norm not in {"vfm", "goodness", "deal", "price_asc"}:
         sort_norm = "vfm"
@@ -1119,10 +1127,32 @@ def deals_page(
             fabric_affinities=fab_aff,
             fit_note_prefs=fit_prefs,
             styling_prefs=styling_prefs,
+            learned_rules=learned_rules,
+            wardrobe_items=wardrobe_items,
             persist=False,
         )
-        card = _build_deal_card(prod, scored, fb_map.get(prod.id, {}), low_90d, fp)
+        fb_state = dict(fb_map.get(prod.id, {}))
+        prod_norm_url = _normalize_match_url(prod.url)
+        prod_brand_title = (
+            _normalize_identity_text(prod.brand),
+            _normalize_identity_text(prod.title),
+        )
+        if (
+            prod.id in owned_pids
+            or (prod_norm_url and prod_norm_url in owned_urls)
+            or (
+                prod_brand_title[0]
+                and prod_brand_title[1]
+                and prod_brand_title in owned_brand_titles
+            )
+        ):
+            fb_state["is_owned"] = True
+            if not fb_state.get("last_action"):
+                fb_state["last_action"] = "owned"
+        card = _build_deal_card(prod, scored, fb_state, low_90d, fp)
         if not include_oos_flag and (card["is_oos"] or card["is_size_mismatch"]):
+            continue
+        if not include_hidden_flag and card["is_hidden"]:
             continue
         eligible_cards.append(card)
 
@@ -1187,6 +1217,7 @@ def deals_page(
         "q": q,
         "category": cat_norm,
         "include_oos": include_oos_flag,
+        "include_hidden": include_hidden_flag,
         "categories": sorted(available_categories),
     }
     if partial == "grid" or (request.headers.get("HX-Request") == "true" and partial == "grid"):
@@ -1271,6 +1302,9 @@ def post_feedback(
     product_id: int,
     action: str = Form(...),
     reason: Optional[str] = Form(None),
+    reason_text: Optional[str] = Form(None),
+    dismiss: str = Form(""),
+    include_hidden: str = Form(""),
     session: Session = Depends(get_db),
 ):
     config_dir, anchor_dir, cache_path = _get_paths(request)
@@ -1289,6 +1323,7 @@ def post_feedback(
         product_id=product_id,
         action=fb_action,
         reason=reason,
+        reason_text=reason_text,
         profile=cfg.profile,
         discounts_cfg=cfg.discounts,
         sources_cfg=cfg.sources,
@@ -1297,6 +1332,21 @@ def post_feedback(
         rescore_products=True,
     )
     session.commit()
+
+    dismiss_flag = dismiss.strip().lower() in {"1", "true", "yes", "on"}
+    include_hidden_flag = include_hidden.strip().lower() in {"1", "true", "yes", "on"}
+
+    if fb_action == FeedbackAction.PASS and dismiss_flag and not include_hidden_flag:
+        return templates.TemplateResponse(
+            request=request,
+            name="partials/deal_card_dismissed.html",
+            context={
+                "product": product,
+                "weights": weights,
+                "pass_label": (reason_text or reason or "Passed").strip(),
+                "oob_weights": True,
+            },
+        )
 
     card = _score_single_card(session, product, cfg, weights)
     session.commit()
@@ -1308,6 +1358,7 @@ def post_feedback(
             "card": card,
             "weights": weights,
             "pass_reasons": PASS_REASONS,
+            "include_hidden": include_hidden_flag,
             "oob_weights": True,
         },
     )
@@ -2332,6 +2383,8 @@ def _wishlist_items(
     fab_aff = load_contextual_fabric_affinities(session)
     fit_prefs = load_fit_note_preferences(session)
     styling_prefs = load_styling_usage_preferences(session)
+    learned_rules = load_learned_preference_rules(session)
+    wardrobe_items = session.scalars(select(WardrobeItem)).all()
 
     items: list[dict[str, Any]] = []
     for pid in ordered_pids:
@@ -2357,6 +2410,8 @@ def _wishlist_items(
             fabric_affinities=fab_aff,
             fit_note_prefs=fit_prefs,
             styling_prefs=styling_prefs,
+            learned_rules=learned_rules,
+            wardrobe_items=wardrobe_items,
             persist=False,
         )
         pb = scored.price_breakdown

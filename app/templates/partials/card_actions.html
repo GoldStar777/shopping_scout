@@ -1,14 +1,18 @@
 {% set p = card.product %}
+{% set is_hidden_view = include_hidden|default(false) %}
+{% set pass_target = "#card-actions-" ~ p.id if is_hidden_view else "#deal-card-" ~ p.id %}
+{% set pass_dismiss = "0" if is_hidden_view else "1" %}
+{% set pass_inc_hidden = "1" if is_hidden_view else "0" %}
 <div id="card-actions-{{ p.id }}" class="pt-3 border-t border-slate-100 space-y-2">
   {% if card.last_action %}
   <div class="flex items-center justify-between text-[11px] px-2 py-1 rounded-lg {% if card.last_action == 'pass' %}bg-slate-100 text-slate-600{% elif card.last_action == 'owned' %}bg-indigo-50 text-indigo-700{% else %}bg-rose-50 text-rose-700{% endif %}">
-    <span>
+    <span class="truncate">
       {% if card.last_action == 'save' %}❤️ Saved to Wishlist
       {% elif card.last_action == 'owned' %}👕 Marked Owned in Wardrobe
       {% elif card.last_action == 'pass' %}👎 Passed ({{ card.pass_reason or 'other' }})
       {% endif %}
     </span>
-    <span class="tabular-nums font-medium">VfM {{ "%.1f"|format(card.vfm_utility) }}</span>
+    <span class="tabular-nums font-medium shrink-0 ml-2">VfM {{ "%.1f"|format(card.vfm_utility) }}</span>
   </div>
   {% endif %}
 
@@ -17,7 +21,7 @@
     <button
       type="button"
       hx-post="/api/feedback/{{ p.id }}"
-      hx-vals='{"action": "save"}'
+      hx-vals='{"action": "save", "include_hidden": "{{ pass_inc_hidden }}"}'
       hx-target="#card-actions-{{ p.id }}"
       hx-swap="outerHTML"
       class="px-2 py-1.5 rounded-lg text-[11px] font-medium border transition cursor-pointer flex items-center justify-center gap-1 {% if card.is_saved %}bg-rose-50 border-rose-200 text-rose-700{% else %}bg-white border-slate-200 text-slate-700 hover:bg-rose-50 hover:border-rose-200{% endif %}"
@@ -30,7 +34,7 @@
     <button
       type="button"
       hx-post="/api/feedback/{{ p.id }}"
-      hx-vals='{"action": "owned"}'
+      hx-vals='{"action": "owned", "include_hidden": "{{ pass_inc_hidden }}"}'
       hx-target="#card-actions-{{ p.id }}"
       hx-swap="outerHTML"
       class="px-2 py-1.5 rounded-lg text-[11px] font-medium border transition cursor-pointer flex items-center justify-center gap-1 {% if card.is_owned %}bg-indigo-50 border-indigo-200 text-indigo-700{% else %}bg-white border-slate-200 text-slate-700 hover:bg-indigo-50 hover:border-indigo-200{% endif %}"
@@ -52,22 +56,54 @@
     </button>
   </div>
 
-  <!-- Pass + Quick Reason Tags -->
-  <div class="flex flex-wrap items-center gap-1 pt-0.5">
-    <span class="text-[10px] text-slate-400 mr-0.5">👎 Pass:</span>
-    {% for r_code, r_label in pass_reasons %}
-    <button
-      type="button"
-      hx-post="/api/feedback/{{ p.id }}"
-      hx-vals='{"action": "pass", "reason": "{{ r_code }}"}'
-      hx-target="#card-actions-{{ p.id }}"
-      hx-swap="outerHTML"
-      class="px-1.5 py-0.5 rounded text-[10px] border transition cursor-pointer {% if card.pass_reason == r_code %}bg-slate-800 text-white border-slate-800{% else %}bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-200{% endif %}"
-    >
-      {{ r_code }}
-    </button>
-    {% endfor %}
-  </div>
+  <!-- Instagram-Reels-style Pass & Teach Popover -->
+  <details class="pt-0.5 group">
+    <summary class="w-full px-2.5 py-1.5 rounded-lg text-[11px] font-medium border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 transition cursor-pointer flex items-center justify-between list-none select-none">
+      <span>👎 Pass &amp; Teach</span>
+      <span class="text-[10px] text-slate-400">Why? ▾</span>
+    </summary>
+    <div class="mt-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+      <div class="flex flex-wrap gap-1">
+        {% for r_code, r_label in pass_reasons %}
+        <button
+          type="button"
+          hx-post="/api/feedback/{{ p.id }}"
+          hx-vals='{"action": "pass", "reason": "{{ r_code }}", "dismiss": "{{ pass_dismiss }}", "include_hidden": "{{ pass_inc_hidden }}"}'
+          hx-target="{{ pass_target }}"
+          hx-swap="outerHTML"
+          class="px-2 py-0.5 rounded-full text-[10px] font-medium border transition cursor-pointer {% if card.pass_reason == r_code %}bg-slate-800 text-white border-slate-800{% else %}bg-white text-slate-700 border-slate-200 hover:bg-slate-200{% endif %}"
+        >
+          {{ r_label }}
+        </button>
+        {% endfor %}
+      </div>
+
+      <form
+        hx-post="/api/feedback/{{ p.id }}"
+        hx-target="{{ pass_target }}"
+        hx-swap="outerHTML"
+        class="flex items-center gap-1.5"
+      >
+        <input type="hidden" name="action" value="pass" />
+        <input type="hidden" name="reason" value="" />
+        <input type="hidden" name="dismiss" value="{{ pass_dismiss }}" />
+        <input type="hidden" name="include_hidden" value="{{ pass_inc_hidden }}" />
+        <input
+          type="text"
+          name="reason_text"
+          placeholder="e.g. don't like quarter zips in polyester"
+          aria-label="Plain-English reason for passing"
+          class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900"
+        />
+        <button
+          type="submit"
+          class="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold transition cursor-pointer shrink-0"
+        >
+          Pass &amp; Teach
+        </button>
+      </form>
+    </div>
+  </details>
 </div>
 
 {% if oob_weights is defined and oob_weights %}
