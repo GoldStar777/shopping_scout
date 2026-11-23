@@ -35,13 +35,14 @@
           </div>
         </a>
 
-        <!-- 5 Navigation Tabs -->
+        <!-- Navigation Tabs -->
         <nav class="flex items-center gap-1 overflow-x-auto py-1" aria-label="Main navigation">
           {% set tabs = [
             ('deals', '/deals', 'Daily Deals'),
             ('wardrobe', '/wardrobe', 'My Wardrobe'),
             ('wishlist', '/wishlist', 'My Wishlist'),
             ('scout', '/scout', 'Scout & Dupes'),
+            ('sources', '/sources', 'Brands & Sources'),
             ('profile', '/profile', 'Profile & Rules')
           ] %}
           {% for key, href, label in tabs %}

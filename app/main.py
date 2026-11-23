@@ -7,6 +7,7 @@ Run locally on http://127.0.0.1:8420:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import uuid
@@ -40,6 +41,7 @@ from app.ai_inspector import (
     inspect_garment_image,
     inspect_garment_url,
     is_screenshot_filename,
+    resolve_brand_and_subrange,
     resolve_brand_size_guide,
 )
 from app.config_loader import (
@@ -70,16 +72,20 @@ from app.database import (
 from app.fit_engine import (
     FIT_RATING_SCALE,
     FitProfile,
+    canonical_brand_display,
     combine_wardrobe_notes,
     deduce_fit_profile,
     deduce_single_garment_measurements,
+    detect_brand_from_text,
     fit_feedback_to_rating,
     fit_rating_short_label,
+    normalize_brand_key,
     normalize_fit_feedback,
     parse_plain_english_size,
 )
 from app.ingestor import (
     USER_AGENT,
+    Ingestor,
     RuleEngine,
     ScrapedProduct,
     SourceBlocked,
@@ -100,8 +106,11 @@ from app.ingestor import (
     save_products,
 )
 from app.scoring_engine import (
+    _AFFINITY_DELTA,
     _FIT_CATEGORY_FALLBACK,
+    _brand_matches,
     _normalize_size_set,
+    _term_matches,
     ContextualFabricProfile,
     ContextualFitNotesProfile,
     ContextualStylingProfile,
@@ -131,6 +140,7 @@ from app.vision_engine import (
     cosine_similarity,
     embed_anchor_images,
     embed_product,
+    embed_products_batch,
     embedding_to_bytes,
     find_visual_dupes,
     get_positive_taste_centroid,
@@ -4100,6 +4110,902 @@ def update_discounts_config(
         True,
         f"Saved config/discounts.yaml ({len(validated.brand_discounts)} brand rules).",
         yaml_text=written,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Brands & Sources Studio (/sources + Resolver / Affinity / Rule APIs)
+# ---------------------------------------------------------------------------
+_STUDIO_SUBRANGE_BRANDS: tuple[tuple[str, str, str], ...] = (
+    ("m&s autograph", "M&S", "Autograph"),
+    ("marks & spencer autograph", "M&S", "Autograph"),
+    ("m&s goodmove", "M&S", "GoodMove"),
+    ("marks & spencer goodmove", "M&S", "GoodMove"),
+    ("m&s blue harbour", "M&S", "Blue Harbour"),
+    ("next self", "Next", "Self"),
+    ("uniqlo airism", "Uniqlo", "AIRism"),
+    ("uniqlo dry-ex", "Uniqlo", "DRY-EX"),
+    ("uniqlo heattech", "Uniqlo", "Heattech"),
+    ("nike acg", "Nike", "ACG"),
+    ("adidas terrex", "Adidas", "Terrex"),
+    ("adidas originals", "Adidas", "Originals"),
+    ("polo ralph lauren", "Ralph Lauren", "Polo"),
+)
+
+_STUDIO_BRAND_CANONICAL: dict[str, str] = {
+    "m&s": "M&S",
+    "m & s": "M&S",
+    "marks & spencer": "M&S",
+    "marks and spencer": "M&S",
+    "marksandspencer": "M&S",
+    "abercrombie": "Abercrombie & Fitch",
+    "abercrombie & fitch": "Abercrombie & Fitch",
+    "abercrombie and fitch": "Abercrombie & Fitch",
+    "lyle & scott": "Lyle & Scott",
+    "lyle and scott": "Lyle & Scott",
+    "tm lewin": "TM Lewin",
+    "t.m. lewin": "TM Lewin",
+    "t.m.lewin": "TM Lewin",
+    "crew clothing": "Crew Clothing",
+    "wax london": "Wax London",
+    "percival": "Percival",
+    "folk": "Folk Clothing",
+    "folk clothing": "Folk Clothing",
+    "boohooman": "boohooMAN",
+    "under armour": "Under Armour",
+    "new balance": "New Balance",
+    "the north face": "The North Face",
+    "carhartt wip": "Carhartt WIP",
+    "charles tyrwhitt": "Charles Tyrwhitt",
+    "massimo dutti": "Massimo Dutti",
+    "moss bros": "Moss Bros",
+    "fred perry": "Fred Perry",
+    "ralph lauren": "Ralph Lauren",
+    "uniqlo": "Uniqlo",
+    "nike": "Nike",
+    "adidas": "Adidas",
+    "reiss": "Reiss",
+    "cos": "COS",
+    "arket": "Arket",
+    "gymshark": "Gymshark",
+    "castore": "Castore",
+    "asics": "Asics",
+    "canterbury": "Canterbury",
+    "hollister": "Hollister",
+    "barbour": "Barbour",
+    "lululemon": "Lululemon",
+    "patagonia": "Patagonia",
+    "next": "Next",
+}
+
+_RULE_TYPE_LABELS: dict[str, str] = {
+    "avoid_trait": "Avoid Trait",
+    "prefer_trait": "Prefer Trait",
+    "avoid_brand": "Avoid Brand",
+    "avoid_category": "Avoid Category",
+    "max_price_ratio": "Max Price Ratio",
+}
+
+_TIER_LABELS: dict[str, str] = {
+    "high_end_high_street": "High-End High Street",
+    "high_street": "High Street",
+    "sportswear": "Sportswear",
+    "specialist_sport": "Specialist Sport",
+    "value_staple": "Value Staple",
+    "discount_aggregator": "Discount Aggregator",
+    "budget_trend": "Budget Trend",
+}
+
+
+def _parse_bool_flag(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+
+async def _read_flex_payload(request: Request) -> dict[str, Any]:
+    payload: dict[str, Any] = {k: v for k, v in request.query_params.items()}
+    ct = (request.headers.get("content-type") or "").lower()
+    if "application/json" in ct:
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                payload.update(body)
+        except Exception:
+            pass
+    elif "application/x-www-form-urlencoded" in ct or "multipart/form-data" in ct:
+        try:
+            form = await request.form()
+            for k, v in form.items():
+                if isinstance(v, str):
+                    payload[k] = v
+        except Exception:
+            pass
+    else:
+        raw_body = await request.body()
+        if raw_body:
+            try:
+                body = json.loads(raw_body)
+                if isinstance(body, dict):
+                    payload.update(body)
+            except Exception:
+                pass
+    return payload
+
+
+def _split_studio_brand(raw_brand: Optional[str], title: str = "") -> tuple[str, str]:
+    cleaned = re.sub(r"\s+", " ", (raw_brand or "").strip())
+    if not cleaned and title:
+        detected = detect_brand_from_text(title)
+        cleaned = detected.strip()
+    if not cleaned:
+        return "", ""
+    low = cleaned.lower()
+    for pat, p_brand, sub_r in _STUDIO_SUBRANGE_BRANDS:
+        if low == pat or pat in low:
+            return p_brand, sub_r
+    if low in _STUDIO_BRAND_CANONICAL:
+        return _STUDIO_BRAND_CANONICAL[low], ""
+    disp = canonical_brand_display(cleaned)
+    low_disp = disp.lower()
+    if low_disp in _STUDIO_BRAND_CANONICAL:
+        return _STUDIO_BRAND_CANONICAL[low_disp], ""
+    return disp, ""
+
+
+def _studio_context(session: Session, config_dir: Path) -> dict[str, Any]:
+    cfg = load_all_configs(config_dir)
+    weights = _get_weights(session)
+
+    # Discounts lookup
+    active_portals = {
+        sp.provider.strip().lower(): bool(sp.active)
+        for sp in cfg.discounts.student_portals
+    }
+
+    def _portal_is_active(portal_str: str) -> bool:
+        low_p = portal_str.lower()
+        for p_name, is_act in active_portals.items():
+            if p_name in low_p and is_act:
+                return True
+        return bool(any(active_portals.values()))
+
+    discount_by_brand: dict[str, dict[str, Any]] = {}
+    for bd in cfg.discounts.brand_discounts:
+        canon_b, _ = _split_studio_brand(bd.brand)
+        key_b = (canon_b or bd.brand).strip().lower()
+        discount_by_brand[key_b] = {
+            "brand": bd.brand,
+            "discount_pct": bd.discount_pct,
+            "portal": bd.portal,
+            "applies_to_sale": bd.applies_to_sale,
+            "portal_active": _portal_is_active(bd.portal),
+        }
+
+    # Wardrobe items aggregation
+    wardrobe_items = session.scalars(select(WardrobeItem).order_by(WardrobeItem.id.asc())).all()
+    owned_by_key: dict[tuple[str, str], list[int]] = {}
+    owned_by_parent: dict[str, list[int]] = {}
+    brand_display_names: dict[str, str] = {}
+
+    for wi in wardrobe_items:
+        p_brand, sub_r = _split_studio_brand(wi.brand, wi.name)
+        if not p_brand:
+            continue
+        b_low = p_brand.lower()
+        brand_display_names.setdefault(b_low, p_brand)
+        rating_val = int(wi.rating or 4)
+        owned_by_parent.setdefault(b_low, []).append(rating_val)
+        owned_by_key.setdefault((b_low, sub_r.lower()), []).append(rating_val)
+
+    # Products aggregation (for brand directory AND source health)
+    all_products = session.scalars(select(Product).order_by(Product.id.asc())).all()
+    live_products_by_parent: dict[str, list[Product]] = {}
+    source_stats: dict[str, dict[str, Any]] = {}
+
+    for prod in all_products:
+        src_name = (prod.source_name or "").strip()
+        if src_name:
+            st = source_stats.setdefault(
+                src_name,
+                {
+                    "total_count": 0,
+                    "live_in_stock_count": 0,
+                    "in_stock_scores": [],
+                    "all_scores": [],
+                    "last_seen": None,
+                },
+            )
+            st["total_count"] += 1
+            if prod.goodness_score is not None:
+                st["all_scores"].append(float(prod.goodness_score))
+            if prod.in_stock:
+                st["live_in_stock_count"] += 1
+                if prod.goodness_score is not None:
+                    st["in_stock_scores"].append(float(prod.goodness_score))
+            if prod.last_seen is not None:
+                if st["last_seen"] is None or prod.last_seen > st["last_seen"]:
+                    st["last_seen"] = prod.last_seen
+
+        if prod.in_stock:
+            p_brand, _ = _split_studio_brand(prod.brand, prod.title)
+            if p_brand:
+                b_low = p_brand.lower()
+                brand_display_names.setdefault(b_low, p_brand)
+                live_products_by_parent.setdefault(b_low, []).append(prod)
+
+    # Build Unified Preferred & Surfaced Brand Directory
+    brand_cards: list[dict[str, Any]] = []
+    pinned_keys: set[tuple[str, str]] = set()
+    pinned_parents: set[str] = set()
+
+    for rule in cfg.profile.brand_affinities:
+        canon_brand, inferred_sub = _split_studio_brand(rule.brand)
+        canon_brand = canon_brand or rule.brand.strip()
+        sub_r = (rule.sub_range or inferred_sub or "").strip()
+        b_low = canon_brand.lower()
+        sr_low = sub_r.lower()
+        key = (b_low, sr_low)
+        pinned_keys.add(key)
+        if not sr_low:
+            pinned_parents.add(b_low)
+        brand_display_names.setdefault(b_low, canon_brand)
+
+        # Owned items matching this card
+        if sr_low:
+            ratings = list(owned_by_key.get(key, []))
+            for wi in wardrobe_items:
+                wi_parent, wi_sub = _split_studio_brand(wi.brand, wi.name)
+                if wi_parent.lower() == b_low and wi_sub.lower() != sr_low:
+                    if _term_matches(f"{wi.brand or ''} {wi.name}", sub_r):
+                        ratings.append(int(wi.rating or 4))
+        else:
+            ratings = list(owned_by_parent.get(b_low, []))
+
+        # Live deals matching this card
+        parent_prods = live_products_by_parent.get(b_low, [])
+        if sr_low:
+            matched_prods = [
+                p
+                for p in parent_prods
+                if _term_matches(
+                    f"{p.title or ''} {p.brand or ''} {p.source_name or ''} {p.url or ''}",
+                    sub_r,
+                )
+            ]
+        else:
+            matched_prods = list(parent_prods)
+            # Also scan all in-stock products by brand alias matching in case Product.brand differs
+            for prod in all_products:
+                if not prod.in_stock or prod in matched_prods:
+                    continue
+                hay = f"{prod.brand or ''} {prod.title or ''} {prod.source_name or ''}".lower()
+                if _brand_matches(hay, canon_brand):
+                    matched_prods.append(prod)
+
+        owned_count = len(ratings)
+        avg_rating = round(sum(ratings) / owned_count, 1) if owned_count else None
+        live_deals = len(matched_prods)
+        g_vals = [float(p.goodness_score) for p in matched_prods if p.goodness_score is not None]
+        avg_goodness = round(sum(g_vals) / len(g_vals), 1) if g_vals else None
+
+        boost = (
+            float(rule.boost)
+            if getattr(rule, "boost", None) is not None
+            else _AFFINITY_DELTA.get(rule.sentiment, 0.0)
+        )
+
+        why_pills: list[dict[str, str]] = []
+        sent_label = rule.sentiment.title()
+        sent_tone = (
+            "indigo"
+            if rule.sentiment == "love"
+            else ("emerald" if rule.sentiment == "like" else "rose")
+        )
+        why_pills.append(
+            {"text": f"Pinned {sent_label} ({boost:+g})", "tone": sent_tone}
+        )
+        if owned_count:
+            why_pills.append(
+                {
+                    "text": f"{owned_count} owned item{'s' if owned_count != 1 else ''} ({avg_rating:.1f}★)",
+                    "tone": "amber",
+                }
+            )
+        if live_deals:
+            why_pills.append(
+                {
+                    "text": f"{live_deals} live deal{'s' if live_deals != 1 else ''}",
+                    "tone": "slate",
+                }
+            )
+
+        brand_cards.append(
+            {
+                "brand": canon_brand,
+                "sub_range": sub_r,
+                "display_name": f"{canon_brand} · {sub_r}" if sub_r else canon_brand,
+                "is_pinned": True,
+                "sentiment": rule.sentiment,
+                "boost": boost,
+                "notes": rule.notes or "",
+                "owned_count": owned_count,
+                "avg_rating": avg_rating,
+                "live_deals": live_deals,
+                "avg_goodness": avg_goodness,
+                "student_discount": discount_by_brand.get(b_low),
+                "why_pills": why_pills,
+                "why_summary": " • ".join(p["text"] for p in why_pills),
+            }
+        )
+
+    # Surface non-pinned owned & active catalog brands
+    extra_brand_keys = (set(owned_by_parent) | set(live_products_by_parent)) - pinned_parents
+    for b_low in sorted(extra_brand_keys):
+        disp_brand = brand_display_names.get(b_low, canonical_brand_display(b_low))
+        ratings = owned_by_parent.get(b_low, [])
+        matched_prods = live_products_by_parent.get(b_low, [])
+        owned_count = len(ratings)
+        live_deals = len(matched_prods)
+        if owned_count == 0 and live_deals == 0:
+            continue
+        avg_rating = round(sum(ratings) / owned_count, 1) if owned_count else None
+        g_vals = [float(p.goodness_score) for p in matched_prods if p.goodness_score is not None]
+        avg_goodness = round(sum(g_vals) / len(g_vals), 1) if g_vals else None
+
+        why_pills = []
+        if owned_count:
+            why_pills.append(
+                {
+                    "text": f"{owned_count} owned item{'s' if owned_count != 1 else ''} ({avg_rating:.1f}★)",
+                    "tone": "amber",
+                }
+            )
+        if live_deals:
+            why_pills.append(
+                {
+                    "text": f"{live_deals} live deal{'s' if live_deals != 1 else ''}",
+                    "tone": "slate",
+                }
+            )
+        brand_cards.append(
+            {
+                "brand": disp_brand,
+                "sub_range": "",
+                "display_name": disp_brand,
+                "is_pinned": False,
+                "sentiment": None,
+                "boost": None,
+                "notes": "",
+                "owned_count": owned_count,
+                "avg_rating": avg_rating,
+                "live_deals": live_deals,
+                "avg_goodness": avg_goodness,
+                "student_discount": discount_by_brand.get(b_low),
+                "why_pills": why_pills,
+                "why_summary": " • ".join(p["text"] for p in why_pills),
+            }
+        )
+
+    def _brand_sort_key(card: dict[str, Any]) -> tuple:
+        if card["is_pinned"]:
+            sent_rank = 0 if card["sentiment"] == "love" else (1 if card["sentiment"] == "like" else 4)
+            boost_key = -(card["boost"] or 0.0)
+        elif card["owned_count"] > 0:
+            sent_rank = 2
+            boost_key = 0.0
+        else:
+            sent_rank = 3
+            boost_key = 0.0
+        return (
+            sent_rank,
+            boost_key,
+            -card["owned_count"],
+            -(card["avg_rating"] or 0.0),
+            -card["live_deals"],
+            card["display_name"].lower(),
+        )
+
+    brand_cards.sort(key=_brand_sort_key)
+
+    # Build Source Health Cards
+    source_cards: list[dict[str, Any]] = []
+    for src in cfg.sources.whitelisted_sources:
+        st = source_stats.get(src.name, {})
+        total_cnt = int(st.get("total_count", 0))
+        live_cnt = int(st.get("live_in_stock_count", 0))
+        scores = st.get("in_stock_scores") or st.get("all_scores") or []
+        avg_g = round(sum(scores) / len(scores), 1) if scores else None
+        last_seen = st.get("last_seen")
+        blocked = is_blocked_domain(str(src.url), cfg.sources.blocked_domains)
+        if blocked:
+            status = "blocked"
+            status_label = "Blocked"
+        elif not src.enabled:
+            status = "disabled"
+            status_label = "Disabled"
+        elif total_cnt > 0:
+            status = "active"
+            status_label = "Active"
+        else:
+            status = "ready"
+            status_label = "Awaiting Scrape"
+
+        scrape_method = (
+            "Shopify JSON" if src.type in ("shopify", "shopify_or_crawl") else "SPA Browser"
+        )
+        tier_label = _TIER_LABELS.get(src.tier, src.tier.replace("_", " ").title())
+        source_cards.append(
+            {
+                "name": src.name,
+                "url": str(src.url),
+                "domain": src.domain,
+                "type": src.type,
+                "scrape_method": scrape_method,
+                "tier": src.tier,
+                "tier_label": tier_label,
+                "gender": src.gender or "mixed",
+                "enabled": bool(src.enabled),
+                "is_blocked": blocked,
+                "status": status,
+                "status_label": status_label,
+                "live_in_stock_count": live_cnt,
+                "total_count": total_cnt,
+                "avg_goodness": avg_g,
+                "last_scraped": last_seen.strftime("%b %d, %H:%M") if last_seen else "Never scraped",
+            }
+        )
+
+    # Active Pass & Teach Rules
+    raw_rules = session.scalars(
+        select(LearnedPreferenceRule).order_by(
+            LearnedPreferenceRule.created_at.desc(),
+            LearnedPreferenceRule.id.desc(),
+        )
+    ).all()
+    learned_rules = [
+        {
+            "id": r.id,
+            "rule_type": r.rule_type,
+            "type_label": _RULE_TYPE_LABELS.get(r.rule_type, r.rule_type.replace("_", " ").title()),
+            "target_value": r.target_value,
+            "weight": float(r.weight),
+            "source_text": r.source_text or "",
+            "created_label": r.created_at.strftime("%b %d, %H:%M") if r.created_at else "",
+        }
+        for r in raw_rules
+    ]
+
+    summary = {
+        "pinned_count": len(cfg.profile.brand_affinities),
+        "surfaced_count": len(brand_cards),
+        "active_sources": len(cfg.sources.active_sources),
+        "total_sources": len(cfg.sources.whitelisted_sources),
+        "live_deals_total": sum(c["live_in_stock_count"] for c in source_cards),
+        "learned_rules_count": len(learned_rules),
+    }
+
+    return {
+        **_nav_context("sources", weights, cfg),
+        "cfg": cfg,
+        "preferred_brands": brand_cards,
+        "source_cards": source_cards,
+        "learned_rules": learned_rules,
+        "summary": summary,
+    }
+
+
+@app.get("/sources", response_class=HTMLResponse)
+def sources_studio_page(request: Request, session: Session = Depends(get_db)):
+    config_dir, _, _ = _get_paths(request)
+    ctx = _studio_context(session, config_dir)
+    return templates.TemplateResponse(request=request, name="sources.html", context=ctx)
+
+
+@app.post("/api/brands/add")
+async def api_add_brand(
+    request: Request,
+    session: Session = Depends(get_db),
+):
+    payload = await _read_flex_payload(request)
+    user_input = str(
+        payload.get("user_input") or payload.get("query") or payload.get("brand") or ""
+    ).strip()
+    if not user_input:
+        return JSONResponse({"ok": False, "detail": "user_input is required"}, status_code=422)
+
+    affinity_raw = str(payload.get("affinity") or payload.get("sentiment") or "love").strip().lower()
+    if affinity_raw not in {"love", "like", "dislike"}:
+        return JSONResponse(
+            {"ok": False, "detail": "affinity must be 'love', 'like', or 'dislike'"},
+            status_code=422,
+        )
+
+    explicit_boost: Optional[float] = None
+    if payload.get("boost") not in (None, ""):
+        try:
+            explicit_boost = float(payload["boost"])
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "detail": "boost must be numeric"}, status_code=422)
+
+    add_source = _parse_bool_flag(payload.get("add_source"), False)
+    scrape_now = _parse_bool_flag(payload.get("scrape_now"), add_source)
+    notes_override = str(payload.get("notes") or "").strip()
+
+    config_dir, anchor_dir, cache_path = _get_paths(request)
+    engine = _get_engine(request)
+
+    resolved = await asyncio.to_thread(
+        resolve_brand_and_subrange,
+        user_input,
+        affinity=affinity_raw,
+        probe_urls=bool(add_source),
+    )
+
+    canonical_brand = str(resolved.get("canonical_brand") or user_input).strip()
+    sub_range = str(resolved.get("sub_range") or "").strip()
+    boost_val = (
+        explicit_boost
+        if explicit_boost is not None
+        else float(resolved.get("suggested_boost", _AFFINITY_DELTA.get(affinity_raw, 12.0)))
+    )
+    notes_val = notes_override or str(resolved.get("rationale") or "").strip() or None
+
+    cfg = load_all_configs(config_dir)
+    profile_path = config_dir / "profile.yaml"
+    prof_data = cfg.profile.model_dump(mode="json", exclude_none=True)
+    affinities = list(prof_data.get("brand_affinities", []))
+
+    try:
+        new_rule = BrandAffinity(
+            brand=canonical_brand,
+            sub_range=sub_range or None,
+            sentiment=affinity_raw,  # type: ignore[arg-type]
+            boost=boost_val,
+            notes=notes_val,
+        )
+    except ValidationError as exc:
+        return JSONResponse({"ok": False, "detail": str(exc)}, status_code=422)
+
+    rule_dict = new_rule.model_dump(mode="json", exclude_none=True)
+    target_key = (canonical_brand.lower(), sub_range.lower())
+    match_idx = next(
+        (
+            i
+            for i, item in enumerate(affinities)
+            if (
+                (_split_studio_brand(item.get("brand"))[0] or str(item.get("brand") or "")).strip().lower(),
+                str(item.get("sub_range") or "").strip().lower(),
+            )
+            == target_key
+        ),
+        None,
+    )
+    if match_idx is not None:
+        affinities[match_idx] = rule_dict
+        action_verb = "Updated"
+    else:
+        affinities.append(rule_dict)
+        action_verb = "Added"
+
+    prof_data["brand_affinities"] = affinities
+    validated_profile = ProfileConfig.model_validate(prof_data)
+    _write_yaml_text(
+        profile_path,
+        validated_profile.model_dump(mode="json", exclude_none=True),
+    )
+
+    source_added: Optional[dict[str, Any]] = None
+    scraped_info: Optional[dict[str, Any]] = None
+    if add_source:
+        sources_cfg = load_all_configs(config_dir).sources
+        verified_cands = [
+            c for c in (resolved.get("candidate_sale_urls") or []) if c.get("verified")
+        ]
+        if verified_cands:
+            best_cand = verified_cands[0]
+            cand_url = str(best_cand["url"]).strip()
+            if not is_blocked_domain(cand_url, sources_cfg.blocked_domains):
+                norm_cand = cand_url.rstrip("/").lower()
+                existing_src = next(
+                    (
+                        s
+                        for s in sources_cfg.whitelisted_sources
+                        if str(s.url).rstrip("/").lower() == norm_cand
+                    ),
+                    None,
+                )
+                target_source_name: Optional[str] = None
+                if existing_src is None:
+                    base_name = (
+                        f"{canonical_brand} {sub_range} Sale".strip()
+                        if sub_range
+                        else f"{canonical_brand} Mens Sale"
+                    )
+                    existing_names = {s.name.lower() for s in sources_cfg.whitelisted_sources}
+                    candidate_name = base_name
+                    suffix = 2
+                    while candidate_name.lower() in existing_names:
+                        candidate_name = f"{base_name} ({suffix})"
+                        suffix += 1
+
+                    src_payload = sources_cfg.model_dump(mode="json", exclude_none=True)
+                    src_payload["whitelisted_sources"].append(
+                        {
+                            "name": candidate_name,
+                            "url": cand_url,
+                            "type": best_cand["scrape_type"],
+                            "tier": resolved.get("tier") or "high_street",
+                            "enabled": True,
+                            "gender": "mens",
+                        }
+                    )
+                    validated_sources = SourcesConfig.model_validate(src_payload)
+                    _write_yaml_text(
+                        config_dir / "sources.yaml",
+                        validated_sources.model_dump(mode="json", exclude_none=True),
+                    )
+                    target_source_name = candidate_name
+                    source_added = {
+                        "name": candidate_name,
+                        "url": cand_url,
+                        "type": best_cand["scrape_type"],
+                        "tier": resolved.get("tier") or "high_street",
+                    }
+                    sources_cfg = validated_sources
+                else:
+                    target_source_name = existing_src.name
+
+                if scrape_now and target_source_name:
+                    target_src_obj = next(
+                        (s for s in sources_cfg.whitelisted_sources if s.name == target_source_name),
+                        None,
+                    )
+                    if target_src_obj is not None:
+                        async with Ingestor(
+                            sources_cfg=sources_cfg,
+                            engine=engine,
+                            max_shopify_pages=1,
+                            max_products_per_source=40,
+                            detail_fabric_limit=10,
+                        ) as ing:
+                            res = await ing.ingest_source(target_src_obj, hydrate_fabric=True)
+                        scraped_info = {
+                            "name": res.source_name,
+                            "status": res.status,
+                            "scraped": res.scraped,
+                            "saved": res.saved,
+                            "note": res.note,
+                        }
+                        if res.saved > 0:
+                            unembedded = session.scalars(
+                                select(Product).where(
+                                    Product.source_name == res.source_name,
+                                    Product.embedding.is_(None),
+                                )
+                            ).all()
+                            if unembedded:
+                                embed_products_batch(
+                                    unembedded, session=session, cache_path=cache_path
+                                )
+
+    cfg = load_all_configs(config_dir)
+    _rescore_products_for_wardrobe(session, cfg)
+    rescored_count = session.scalar(select(func.count()).select_from(Product)) or 0
+    session.commit()
+
+    display_label = f"{canonical_brand} {sub_range}".strip()
+    return JSONResponse(
+        {
+            "ok": True,
+            "action": action_verb.lower(),
+            "resolved": resolved,
+            "affinity": {
+                "brand": canonical_brand,
+                "sub_range": sub_range,
+                "affinity": affinity_raw,
+                "sentiment": affinity_raw,
+                "boost": boost_val,
+                "notes": notes_val or "",
+            },
+            "source_added": source_added,
+            "scraped": scraped_info,
+            "rescored_count": int(rescored_count),
+            "message": f"{action_verb} {display_label} ({affinity_raw.title()} {boost_val:+g} G) and re-scored {rescored_count} items.",
+        }
+    )
+
+
+@app.delete("/api/brands/affinity")
+async def api_delete_brand_affinity(
+    request: Request,
+    session: Session = Depends(get_db),
+):
+    payload = await _read_flex_payload(request)
+    brand = str(payload.get("brand") or "").strip()
+    sub_range = str(payload.get("sub_range") or "").strip()
+    if not brand:
+        return JSONResponse({"ok": False, "detail": "brand is required"}, status_code=422)
+
+    config_dir, _, _ = _get_paths(request)
+    profile_path = config_dir / "profile.yaml"
+    cfg = load_all_configs(config_dir)
+    prof_data = cfg.profile.model_dump(mode="json", exclude_none=True)
+    affinities = list(prof_data.get("brand_affinities", []))
+
+    canon_target, inferred_sub = _split_studio_brand(brand)
+    norm_sub = (sub_range or inferred_sub or "").strip().lower()
+    target_brands = {brand.lower(), (canon_target or brand).lower()}
+
+    idx = next(
+        (
+            i
+            for i, item in enumerate(affinities)
+            if (
+                str(item.get("brand") or "").strip().lower() in target_brands
+                or (_split_studio_brand(item.get("brand"))[0] or "").strip().lower() in target_brands
+            )
+            and str(item.get("sub_range") or "").strip().lower() == norm_sub
+        ),
+        None,
+    )
+    if idx is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Brand affinity '{brand}' ({sub_range or 'brand-wide'}) not found",
+        )
+
+    removed = affinities.pop(idx)
+    prof_data["brand_affinities"] = affinities
+    validated = ProfileConfig.model_validate(prof_data)
+    _write_yaml_text(profile_path, validated.model_dump(mode="json", exclude_none=True))
+
+    cfg = load_all_configs(config_dir)
+    _rescore_products_for_wardrobe(session, cfg)
+    session.commit()
+
+    return JSONResponse(
+        {
+            "ok": True,
+            "removed": {
+                "brand": removed.get("brand"),
+                "sub_range": removed.get("sub_range") or "",
+            },
+            "remaining": len(validated.brand_affinities),
+        }
+    )
+
+
+@app.delete("/api/learned-rules/{rule_id}")
+def api_delete_learned_rule(
+    request: Request,
+    rule_id: int,
+    session: Session = Depends(get_db),
+):
+    rule = session.get(LearnedPreferenceRule, rule_id)
+    if rule is None:
+        raise HTTPException(status_code=404, detail=f"Learned rule {rule_id} not found")
+
+    deleted_info = {
+        "id": rule.id,
+        "rule_type": rule.rule_type,
+        "target_value": rule.target_value,
+    }
+    session.delete(rule)
+    session.flush()
+
+    config_dir, _, _ = _get_paths(request)
+    cfg = load_all_configs(config_dir)
+    _rescore_products_for_wardrobe(session, cfg)
+    session.commit()
+
+    remaining = session.scalar(select(func.count()).select_from(LearnedPreferenceRule)) or 0
+    return JSONResponse(
+        {
+            "ok": True,
+            "deleted_id": rule_id,
+            "deleted": deleted_info,
+            "remaining": int(remaining),
+        }
+    )
+
+
+@app.post("/api/sources/toggle")
+async def api_toggle_source(request: Request):
+    payload = await _read_flex_payload(request)
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        return JSONResponse({"ok": False, "detail": "source name is required"}, status_code=422)
+
+    config_dir, _, _ = _get_paths(request)
+    path = config_dir / "sources.yaml"
+    cfg = load_all_configs(config_dir)
+    current = cfg.sources.model_dump(mode="json", exclude_none=True)
+
+    target_low = name.lower()
+    matched = None
+    for src in current["whitelisted_sources"]:
+        if src["name"].strip().lower() == target_low:
+            src["enabled"] = not bool(src.get("enabled", True))
+            matched = src
+            break
+    if matched is None:
+        raise HTTPException(status_code=404, detail=f"Source '{name}' not found")
+
+    validated = SourcesConfig.model_validate(current)
+    _write_yaml_text(path, validated.model_dump(mode="json", exclude_none=True))
+    return JSONResponse(
+        {
+            "ok": True,
+            "name": matched["name"],
+            "enabled": bool(matched["enabled"]),
+            "active_sources": len(validated.active_sources),
+            "total_sources": len(validated.whitelisted_sources),
+        }
+    )
+
+
+@app.post("/api/sources/scrape")
+async def api_scrape_source_now(
+    request: Request,
+    session: Session = Depends(get_db),
+):
+    payload = await _read_flex_payload(request)
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        return JSONResponse({"ok": False, "detail": "source name is required"}, status_code=422)
+
+    config_dir, _, cache_path = _get_paths(request)
+    engine = _get_engine(request)
+    cfg = load_all_configs(config_dir)
+
+    target_src = next(
+        (s for s in cfg.sources.whitelisted_sources if s.name.strip().lower() == name.lower()),
+        None,
+    )
+    if target_src is None:
+        raise HTTPException(status_code=404, detail=f"Source '{name}' not found")
+    if is_blocked_domain(str(target_src.url), cfg.sources.blocked_domains):
+        return JSONResponse(
+            {"ok": False, "detail": f"Source domain {target_src.domain} is blocked"},
+            status_code=400,
+        )
+
+    async with Ingestor(
+        sources_cfg=cfg.sources,
+        engine=engine,
+        max_shopify_pages=1,
+        max_products_per_source=60,
+        detail_fabric_limit=15,
+    ) as ing:
+        res = await ing.ingest_source(target_src, hydrate_fabric=True)
+
+    if res.saved > 0:
+        unembedded = session.scalars(
+            select(Product).where(
+                Product.source_name == target_src.name,
+                Product.embedding.is_(None),
+            )
+        ).all()
+        if unembedded:
+            embed_products_batch(unembedded, session=session, cache_path=cache_path)
+
+    _rescore_products_for_wardrobe(session, cfg)
+    session.commit()
+
+    return JSONResponse(
+        {
+            "ok": res.status == "ok",
+            "name": target_src.name,
+            "status": res.status,
+            "scraped": res.scraped,
+            "saved": res.saved,
+            "note": res.note,
+        }
     )
 
 

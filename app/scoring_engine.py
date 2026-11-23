@@ -519,7 +519,11 @@ def _compute_brand_affinity(
         )
     )
     winner = matches[0]
-    delta = _AFFINITY_DELTA.get(winner.sentiment, 0.0)
+    delta = (
+        float(winner.boost)
+        if getattr(winner, "boost", None) is not None
+        else _AFFINITY_DELTA.get(winner.sentiment, 0.0)
+    )
     label = _AFFINITY_LABEL.get(winner.sentiment, "Preferred")
     if winner.sub_range:
         badge = f"{label} Range: {winner.brand} {winner.sub_range}"

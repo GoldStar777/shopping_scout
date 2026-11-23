@@ -548,6 +548,16 @@ class _GeminiPassRulesSchema(BaseModel):
     rules: list[_GeminiPreferenceRuleItem] = Field(default_factory=list)
 
 
+class _GeminiBrandResolveSchema(BaseModel):
+    """Structured JSON schema for brand and sub-range normalization."""
+
+    canonical_brand: str
+    sub_range: str = ""
+    tier: str = "high_street"
+    rationale: str = ""
+    candidate_domains: list[str] = Field(default_factory=list)
+
+
 def compute_engine_badge(
     source: str,
     *,
@@ -4710,6 +4720,800 @@ def parse_pass_feedback_reason(
                     pass
 
     return _fallback_parse_pass_reason(clean_code, clean_text, safe_context)
+
+
+# ---------------------------------------------------------------------------
+# Brand & Sub-Range Resolver + UK Sale Feed Discovery
+# ---------------------------------------------------------------------------
+_VALID_BRAND_TIERS: frozenset[str] = frozenset(
+    {
+        "high_end_high_street",
+        "high_street",
+        "sportswear",
+        "specialist_sport",
+        "value_staple",
+        "discount_aggregator",
+        "budget_trend",
+    }
+)
+
+_BRAND_AFFINITY_BOOST_MAP: dict[str, float] = {
+    "love": 12.0,
+    "like": 6.0,
+    "dislike": -10.0,
+}
+
+# (canonical_brand_lower, sub_range_lower) -> (canonical_brand, canonical_sub_range, tier, rationale, domains, known_sale_urls)
+_BRAND_CATALOG_META: dict[str, dict[str, Any]] = {
+    "m&s": {
+        "brand": "M&S",
+        "tier": "high_street",
+        "rationale": "Reliable British high-street wardrobe staples spanning merino knitwear, chinos, and smart-casual outerwear.",
+        "domains": ("www.marksandspencer.com",),
+        "urls": ("https://www.marksandspencer.com/l/offers/mens",),
+    },
+    "uniqlo": {
+        "brand": "Uniqlo",
+        "tier": "value_staple",
+        "rationale": "Functional Japanese everyday essentials known for consistent proportions and technical fabrics.",
+        "domains": ("www.uniqlo.com",),
+        "urls": ("https://www.uniqlo.com/uk/en/men/limited-offers",),
+    },
+    "percival": {
+        "brand": "Percival",
+        "tier": "high_end_high_street",
+        "rationale": "Contemporary London menswear mixing tailored overshirts, textured knitwear, and modern British tailoring.",
+        "domains": ("www.percivalclo.com",),
+        "urls": ("https://www.percivalclo.com/collections/sale",),
+    },
+    "wax london": {
+        "brand": "Wax London",
+        "tier": "high_end_high_street",
+        "rationale": "London-based contemporary label celebrated for textured overshirts, relaxed trousers, and tactile weaves.",
+        "domains": ("waxlondon.com",),
+        "urls": ("https://waxlondon.com/collections/mens-sale", "https://waxlondon.com/collections/sale"),
+    },
+    "folk clothing": {
+        "brand": "Folk Clothing",
+        "tier": "high_end_high_street",
+        "rationale": "Understated London menswear focused on architectural cuts, natural yarns, and subtle textural details.",
+        "domains": ("www.folkclothing.com",),
+        "urls": ("https://www.folkclothing.com/collections/mens-sale",),
+    },
+    "folk": {
+        "brand": "Folk Clothing",
+        "tier": "high_end_high_street",
+        "rationale": "Understated London menswear focused on architectural cuts, natural yarns, and subtle textural details.",
+        "domains": ("www.folkclothing.com",),
+        "urls": ("https://www.folkclothing.com/collections/mens-sale",),
+    },
+    "nike": {
+        "brand": "Nike",
+        "tier": "sportswear",
+        "rationale": "Performance and lifestyle athleticwear combining technical synthetics, sneakers, and heritage silhouettes.",
+        "domains": ("www.nike.com",),
+        "urls": ("https://www.nike.com/gb/w/mens-sale-3yaepznik1",),
+    },
+    "adidas": {
+        "brand": "Adidas",
+        "tier": "sportswear",
+        "rationale": "Classic athletic apparel and footwear spanning breathable training layers and archival sportswear.",
+        "domains": ("www.adidas.co.uk",),
+        "urls": ("https://www.adidas.co.uk/men-outlet",),
+    },
+    "reiss": {
+        "brand": "Reiss",
+        "tier": "high_end_high_street",
+        "rationale": "Sleek modern British tailoring and refined neutral-toned smart-casual knitwear and outerwear.",
+        "domains": ("www.reiss.com",),
+        "urls": ("https://www.reiss.com/shop/feat-sale/gender-men",),
+    },
+    "cos": {
+        "brand": "COS",
+        "tier": "high_end_high_street",
+        "rationale": "Architectural minimalist menswear featuring clean proportions, crisp poplins, and merino essentials.",
+        "domains": ("www.cos.com",),
+        "urls": ("https://www.cos.com/en_gbp/men/sale.html",),
+    },
+    "arket": {
+        "brand": "Arket",
+        "tier": "high_end_high_street",
+        "rationale": "Nordic functional wardrobe staples crafted from heavyweight organic cottons, wool blends, and clean weaves.",
+        "domains": ("www.arket.com",),
+        "urls": ("https://www.arket.com/en_gbp/men/sale.html",),
+    },
+    "massimo dutti": {
+        "brand": "Massimo Dutti",
+        "tier": "high_end_high_street",
+        "rationale": "Refined European smart-casual tailoring, fine knitwear, and neutral earth-tone outerwear.",
+        "domains": ("www.massimodutti.com",),
+        "urls": ("https://www.massimodutti.com/gb/men-sale-n1400",),
+    },
+    "crew clothing": {
+        "brand": "Crew Clothing",
+        "tier": "high_street",
+        "rationale": "British coastal smart-casual shirting, quarter-zips, and relaxed cotton knitwear.",
+        "domains": ("www.crewclothing.co.uk",),
+        "urls": ("https://www.crewclothing.co.uk/collections/all-mens-clothing-sale",),
+    },
+    "lyle & scott": {
+        "brand": "Lyle & Scott",
+        "tier": "high_street",
+        "rationale": "Scottish heritage knitwear, classic polos, and smart-casual outerwear.",
+        "domains": ("www.lyleandscott.com",),
+        "urls": ("https://www.lyleandscott.com/collections/sale",),
+    },
+    "tm lewin": {
+        "brand": "TM Lewin",
+        "tier": "high_street",
+        "rationale": "Tailored Jermyn Street shirts, chinos, and sharp smart-casual menswear staples.",
+        "domains": ("www.tmlewin.co.uk",),
+        "urls": ("https://www.tmlewin.co.uk/collections/mens-sale",),
+    },
+    "charles tyrwhitt": {
+        "brand": "Charles Tyrwhitt",
+        "tier": "high_street",
+        "rationale": "Structured British tailoring, breathable non-iron poplins, and smart-casual chinos.",
+        "domains": ("www.charlestyrwhitt.com",),
+        "urls": ("https://www.charlestyrwhitt.com/uk/clearance/",),
+    },
+    "gymshark": {
+        "brand": "Gymshark",
+        "tier": "sportswear",
+        "rationale": "Athletic performance training gear and fitted stretch activewear.",
+        "domains": ("uk.gymshark.com",),
+        "urls": ("https://uk.gymshark.com/collections/outlet/mens",),
+    },
+    "castore": {
+        "brand": "Castore",
+        "tier": "sportswear",
+        "rationale": "Engineered UK performance sportswear with lightweight stretch and moisture-wicking weaves.",
+        "domains": ("castore.com",),
+        "urls": ("https://castore.com/collections/steal-of-the-day",),
+    },
+    "under armour": {
+        "brand": "Under Armour",
+        "tier": "sportswear",
+        "rationale": "Technical sweat-wicking athletic apparel and training footwear.",
+        "domains": ("www.underarmour.co.uk",),
+        "urls": ("https://www.underarmour.co.uk/en-gb/c/outlet/mens/",),
+    },
+    "asics": {
+        "brand": "Asics",
+        "tier": "specialist_sport",
+        "rationale": "Precision-cushioned court, running, and athletic performance footwear and apparel.",
+        "domains": ("www.asics.com",),
+        "urls": ("https://www.asics.com/gb/en-gb/outlet-mens/c/ao10500000/",),
+    },
+    "canterbury": {
+        "brand": "Canterbury",
+        "tier": "specialist_sport",
+        "rationale": "Durable heritage rugby and court training staples engineered for athletic builds.",
+        "domains": ("www.canterbury.com",),
+        "urls": ("https://www.canterbury.com/clearance.list",),
+    },
+    "new balance": {
+        "brand": "New Balance",
+        "tier": "sportswear",
+        "rationale": "Heritage suede runners and clean athleisure staples built for everyday comfort.",
+        "domains": ("www.newbalance.co.uk",),
+        "urls": ("https://www.newbalance.co.uk/men/outlet/",),
+    },
+    "abercrombie & fitch": {
+        "brand": "Abercrombie & Fitch",
+        "tier": "high_street",
+        "rationale": "Relaxed modern essentials with washed poplins, tailored trousers, and textured knits.",
+        "domains": ("www.abercrombie.com",),
+        "urls": ("https://www.abercrombie.com/shop/uk/mens-clearance",),
+    },
+    "hollister": {
+        "brand": "Hollister",
+        "tier": "high_street",
+        "rationale": "Casual everyday tees, lightweight hoodies, and laid-back weekend staples.",
+        "domains": ("www.hollisterco.com",),
+        "urls": ("https://www.hollisterco.com/shop/uk/mens-clearance",),
+    },
+    "barbour": {
+        "brand": "Barbour",
+        "tier": "high_end_high_street",
+        "rationale": "Heritage British waxed outerwear, quilted layers, and country-smart knitwear.",
+        "domains": ("www.barbour.com",),
+        "urls": ("https://www.barbour.com/uk/mens/offers",),
+    },
+    "fred perry": {
+        "brand": "Fred Perry",
+        "tier": "high_street",
+        "rationale": "Iconic British piqué polos, zip-through track tops, and sharp knitwear.",
+        "domains": ("www.fredperry.com",),
+        "urls": ("https://www.fredperry.com/men/sale",),
+    },
+    "carhartt wip": {
+        "brand": "Carhartt WIP",
+        "tier": "high_end_high_street",
+        "rationale": "Contemporary workwear-inspired overshirts, heavyweight canvas jackets, and relaxed-fit trousers.",
+        "domains": ("www.carhartt-wip.com",),
+        "urls": ("https://www.carhartt-wip.com/en/men-sale",),
+    },
+    "ralph lauren": {
+        "brand": "Ralph Lauren",
+        "tier": "high_end_high_street",
+        "rationale": "Preppy heritage menswear anchored by oxford cloth shirting, cable knits, and piqué polos.",
+        "domains": ("www.ralphlauren.co.uk",),
+        "urls": ("https://www.ralphlauren.co.uk/en/men/sale/1020",),
+    },
+    "lululemon": {
+        "brand": "Lululemon",
+        "tier": "specialist_sport",
+        "rationale": "Four-way stretch tailored commuter trousers and breathable technical athletic staples.",
+        "domains": ("www.lululemon.co.uk",),
+        "urls": ("https://www.lululemon.co.uk/en-gb/c/men/we-made-too-much",),
+    },
+    "patagonia": {
+        "brand": "Patagonia",
+        "tier": "specialist_sport",
+        "rationale": "Durable outdoor technical layers, weatherproof shells, and sustainable everyday staples.",
+        "domains": ("eu.patagonia.com",),
+        "urls": ("https://eu.patagonia.com/gb/en/shop/web-specials-mens",),
+    },
+    "the north face": {
+        "brand": "The North Face",
+        "tier": "specialist_sport",
+        "rationale": "Technical alpine outerwear, weather-sealed shells, and outdoor utility apparel.",
+        "domains": ("www.thenorthface.co.uk",),
+        "urls": ("https://www.thenorthface.co.uk/shop/en-gb/tnf-gb/men-outlet",),
+    },
+    "next": {
+        "brand": "Next",
+        "tier": "high_street",
+        "rationale": "Accessible British high-street wardrobe staples across tailoring, casual shirting, and chinos.",
+        "domains": ("www.next.co.uk",),
+        "urls": ("https://www.next.co.uk/clearance/gender-men",),
+    },
+    "moss bros": {
+        "brand": "Moss Bros",
+        "tier": "high_street",
+        "rationale": "Contemporary UK tailoring, wool-blend blazers, and smart-casual pleated trousers.",
+        "domains": ("www.moss.co.uk",),
+        "urls": ("https://www.moss.co.uk/sale",),
+    },
+    "boohooman": {
+        "brand": "boohooMAN",
+        "tier": "budget_trend",
+        "rationale": "Trend-led budget menswear across casual separates and seasonal sale drops.",
+        "domains": ("www.boohooman.com",),
+        "urls": ("https://www.boohooman.com/categories/mens-sale",),
+    },
+}
+
+_SUBRANGE_RESOLVER_RULES: tuple[dict[str, Any], ...] = (
+    {
+        "patterns": ("autograph",),
+        "brand": "M&S",
+        "sub_range": "Autograph",
+        "tier": "high_end_high_street",
+        "rationale": "Elevated quiet-luxury UK tailoring, merino knitwear, and structured smart-casual staples from M&S Autograph.",
+        "domains": ("www.marksandspencer.com",),
+        "urls": ("https://www.marksandspencer.com/l/autograph?filter=Categories%253DSubCategory_32834717",),
+    },
+    {
+        "patterns": ("goodmove", "good move"),
+        "brand": "M&S",
+        "sub_range": "GoodMove",
+        "tier": "sportswear",
+        "rationale": "Breathable, quick-dry technical activewear and stretch athleisure designed for comfort and movement.",
+        "domains": ("www.marksandspencer.com",),
+        "urls": ("https://www.marksandspencer.com/l/goodmove/mens",),
+    },
+    {
+        "patterns": ("blue harbour",),
+        "brand": "M&S",
+        "sub_range": "Blue Harbour",
+        "tier": "high_street",
+        "rationale": "Classic coastal-inspired casual cotton shirts, polos, and relaxed weekend essentials from M&S.",
+        "domains": ("www.marksandspencer.com",),
+        "urls": ("https://www.marksandspencer.com/l/men/blue-harbour",),
+    },
+    {
+        "patterns": ("next self",),
+        "brand": "Next",
+        "sub_range": "Self",
+        "tier": "high_street",
+        "rationale": "Minimalist, elevated everyday menswear with clean silhouettes and soft contemporary fabrics.",
+        "domains": ("www.next.co.uk",),
+        "urls": ("https://www.next.co.uk/shop/gender-men-brand-self",),
+    },
+    {
+        "patterns": ("airism",),
+        "brand": "Uniqlo",
+        "sub_range": "AIRism",
+        "tier": "value_staple",
+        "rationale": "Ultra-breathable, moisture-wicking Japanese innerwear and smooth lightweight everyday tops.",
+        "domains": ("www.uniqlo.com",),
+        "urls": ("https://www.uniqlo.com/uk/en/men/airism",),
+    },
+    {
+        "patterns": ("dry-ex", "dry ex"),
+        "brand": "Uniqlo",
+        "sub_range": "DRY-EX",
+        "tier": "value_staple",
+        "rationale": "Fast-drying technical knit polos and athletic tees engineered for warm-weather breathability.",
+        "domains": ("www.uniqlo.com",),
+        "urls": ("https://www.uniqlo.com/uk/en/men/sport-utility-wear",),
+    },
+    {
+        "patterns": ("heattech",),
+        "brand": "Uniqlo",
+        "sub_range": "Heattech",
+        "tier": "value_staple",
+        "rationale": "Lightweight heat-retaining Japanese base layers for cold-weather layering.",
+        "domains": ("www.uniqlo.com",),
+        "urls": ("https://www.uniqlo.com/uk/en/men/heattech",),
+    },
+    {
+        "patterns": ("acg", "all conditions gear"),
+        "brand": "Nike",
+        "sub_range": "ACG",
+        "tier": "specialist_sport",
+        "rationale": "Nike All Conditions Gear technical outdoor menswear built with weather-resistant shells and utility cuts.",
+        "domains": ("www.nike.com",),
+        "urls": ("https://www.nike.com/gb/w/mens-acg-sale-3yaepznik1z93si",),
+    },
+    {
+        "patterns": ("terrex",),
+        "brand": "Adidas",
+        "sub_range": "Terrex",
+        "tier": "specialist_sport",
+        "rationale": "Technical trail and outdoor performance apparel engineered for rugged, breathable protection.",
+        "domains": ("www.adidas.co.uk",),
+        "urls": ("https://www.adidas.co.uk/terrex-men-outlet",),
+    },
+    {
+        "patterns": ("originals",),
+        "brand": "Adidas",
+        "sub_range": "Originals",
+        "tier": "sportswear",
+        "rationale": "Heritage archival sportswear blending classic track silhouettes with retro streetwear details.",
+        "domains": ("www.adidas.co.uk",),
+        "urls": ("https://www.adidas.co.uk/men-originals-outlet",),
+    },
+    {
+        "patterns": ("protek",),
+        "brand": "Castore",
+        "sub_range": "Protek",
+        "tier": "specialist_sport",
+        "rationale": "Technical stretch weather-protective training layers from Castore.",
+        "domains": ("castore.com",),
+        "urls": ("https://castore.com/collections/steal-of-the-day",),
+    },
+    {
+        "patterns": ("polo ralph lauren", "ralph lauren polo"),
+        "brand": "Ralph Lauren",
+        "sub_range": "Polo",
+        "tier": "high_end_high_street",
+        "rationale": "Preppy heritage menswear anchored by oxford cloth shirting, cable knits, and piqué polos.",
+        "domains": ("www.ralphlauren.co.uk",),
+        "urls": ("https://www.ralphlauren.co.uk/en/men/sale/1020",),
+    },
+)
+
+_BRAND_RESOLVE_ALIASES: tuple[tuple[str, str], ...] = (
+    ("marks & spencer", "M&S"),
+    ("marks and spencer", "M&S"),
+    ("m & s", "M&S"),
+    ("m&s", "M&S"),
+    ("abercrombie & fitch", "Abercrombie & Fitch"),
+    ("abercrombie and fitch", "Abercrombie & Fitch"),
+    ("abercrombie", "Abercrombie & Fitch"),
+    ("folk clothing", "Folk Clothing"),
+    ("folk", "Folk Clothing"),
+    ("wax london", "Wax London"),
+    ("crew clothing", "Crew Clothing"),
+    ("charles tyrwhitt", "Charles Tyrwhitt"),
+    ("massimo dutti", "Massimo Dutti"),
+    ("lyle & scott", "Lyle & Scott"),
+    ("lyle and scott", "Lyle & Scott"),
+    ("t.m. lewin", "TM Lewin"),
+    ("tm lewin", "TM Lewin"),
+    ("carhartt wip", "Carhartt WIP"),
+    ("under armour", "Under Armour"),
+    ("new balance", "New Balance"),
+    ("the north face", "The North Face"),
+    ("ralph lauren", "Ralph Lauren"),
+    ("fred perry", "Fred Perry"),
+    ("moss bros", "Moss Bros"),
+    ("boohooman", "boohooMAN"),
+    ("percival", "Percival"),
+    ("uniqlo", "Uniqlo"),
+    ("nike", "Nike"),
+    ("adidas", "Adidas"),
+    ("reiss", "Reiss"),
+    ("cos", "COS"),
+    ("arket", "Arket"),
+    ("gymshark", "Gymshark"),
+    ("castore", "Castore"),
+    ("asics", "Asics"),
+    ("canterbury", "Canterbury"),
+    ("hollister", "Hollister"),
+    ("barbour", "Barbour"),
+    ("lululemon", "Lululemon"),
+    ("patagonia", "Patagonia"),
+    ("next", "Next"),
+)
+
+
+def _normalize_brand_tier(raw_tier: Optional[str]) -> str:
+    cleaned = re.sub(r"[\s-]+", "_", (raw_tier or "").strip().lower())
+    if cleaned in _VALID_BRAND_TIERS:
+        return cleaned
+    if "luxury" in cleaned or "premium" in cleaned or "contemporary" in cleaned:
+        return "high_end_high_street"
+    if "outdoor" in cleaned or "technical" in cleaned or "specialist" in cleaned:
+        return "specialist_sport"
+    if "sport" in cleaned or "athletic" in cleaned or "active" in cleaned:
+        return "sportswear"
+    if "value" in cleaned or "basic" in cleaned or "essential" in cleaned:
+        return "value_staple"
+    if "budget" in cleaned:
+        return "budget_trend"
+    return "high_street"
+
+
+def _clean_brand_title_case(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return ""
+    tokens = []
+    for tok in cleaned.split(" "):
+        if tok.upper() in {"M&S", "COS", "ACG", "WIP", "TM"}:
+            tokens.append(tok.upper())
+        elif tok.islower() or tok.isupper():
+            tokens.append(tok.capitalize())
+        else:
+            tokens.append(tok)
+    return " ".join(tokens)
+
+
+def _fallback_resolve_brand_and_subrange(user_input: str) -> dict[str, Any]:
+    raw = re.sub(r"\s+", " ", (user_input or "").strip())
+    low = raw.lower()
+    if not raw:
+        return {
+            "canonical_brand": "",
+            "sub_range": "",
+            "tier": "high_street",
+            "rationale": "",
+            "candidate_domains": [],
+            "seed_urls": [],
+        }
+
+    # 1) Check exact sub-range patterns first
+    for rule in _SUBRANGE_RESOLVER_RULES:
+        for pat in rule["patterns"]:
+            if re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", low):
+                return {
+                    "canonical_brand": rule["brand"],
+                    "sub_range": rule["sub_range"],
+                    "tier": rule["tier"],
+                    "rationale": rule["rationale"],
+                    "candidate_domains": list(rule["domains"]),
+                    "seed_urls": list(rule.get("urls", ())),
+                }
+
+    # 2) Check known canonical brands
+    for pat, canonical in _BRAND_RESOLVE_ALIASES:
+        if re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", low):
+            meta = _BRAND_CATALOG_META.get(canonical.lower(), {})
+            remainder = re.sub(
+                rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", "", raw, count=1, flags=re.I
+            ).strip(" -–—:/")
+            # Only treat trailing words as a sub-range when they aren't generic filler
+            if remainder.lower() in {"mens", "men", "menswear", "uk", "sale", "outlet", "clothing"}:
+                remainder = ""
+            sub_range = _clean_brand_title_case(remainder) if remainder else ""
+            if sub_range.upper() in {"ACG", "AIRISM", "DRY-EX"}:
+                sub_range = {"ACG": "ACG", "AIRISM": "AIRism", "DRY-EX": "DRY-EX"}[sub_range.upper()]
+            tier = meta.get("tier", "high_street")
+            rationale = meta.get(
+                "rationale",
+                f"Curated UK menswear pieces from {canonical}{' ' + sub_range if sub_range else ''}.",
+            )
+            return {
+                "canonical_brand": meta.get("brand", canonical),
+                "sub_range": sub_range,
+                "tier": tier,
+                "rationale": rationale,
+                "candidate_domains": list(meta.get("domains", ())),
+                "seed_urls": list(meta.get("urls", ())),
+            }
+
+    # 3) Unknown brand — preserve clean casing, brand-wide
+    canonical = _clean_brand_title_case(raw)
+    slug = re.sub(r"[^a-z0-9]+", "", canonical.lower())
+    domains = [f"www.{slug}.co.uk", f"www.{slug}.com"] if slug else []
+    return {
+        "canonical_brand": canonical,
+        "sub_range": "",
+        "tier": "high_street",
+        "rationale": f"Contemporary UK menswear label {canonical} tracked for smart-casual and seasonal sale value.",
+        "candidate_domains": domains,
+        "seed_urls": [],
+    }
+
+
+def _probe_candidate_sale_urls(
+    canonical_brand: str,
+    sub_range: str,
+    candidate_domains: Sequence[str],
+    *,
+    seed_urls: Sequence[str] = (),
+    timeout_s: float = 4.0,
+    http_client: Any = None,
+) -> list[dict[str, Any]]:
+    """Probe 2-3 likely UK menswear sale / Shopify JSON collection feeds safely."""
+    del sub_range
+    bases: list[str] = []
+    seen_hosts: set[str] = set()
+
+    def _add_host(raw_host: str) -> None:
+        host = (raw_host or "").strip().lower()
+        host = re.sub(r"^https?://", "", host).split("/", 1)[0]
+        if not host or "." not in host or host in seen_hosts:
+            return
+        seen_hosts.add(host)
+        bases.append(f"https://{host}")
+
+    for dom in candidate_domains:
+        _add_host(dom)
+    for su in seed_urls:
+        parsed = urlparse(su)
+        if parsed.netloc:
+            _add_host(parsed.netloc)
+
+    slug = re.sub(r"[^a-z0-9]+", "", (canonical_brand or "").lower())
+    if not bases and slug:
+        _add_host(f"www.{slug}.co.uk")
+        _add_host(f"www.{slug}.com")
+
+    bases = bases[:2]
+    results: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    def _add_candidate(scrape_type: str, url: str, verified: bool) -> None:
+        clean_u = url.rstrip("/")
+        if not clean_u or clean_u in seen_urls:
+            return
+        seen_urls.add(clean_u)
+        results.append(
+            {"scrape_type": scrape_type, "url": clean_u, "verified": bool(verified)}
+        )
+
+    own_client = None
+    active_http = http_client
+    if active_http is None:
+        own_client = httpx.Client(
+            timeout=timeout_s,
+            follow_redirects=True,
+            headers={"User-Agent": USER_AGENT},
+        )
+        active_http = own_client
+
+    probes_used = 0
+    max_probes = 6
+    try:
+        # 1) Probe native Shopify collection JSON feeds first (preferred zero-browser path)
+        unreachable_bases: set[str] = set()
+        for base in bases:
+            found_shopify_for_base = False
+            for col in ("mens-sale", "sale"):
+                if probes_used >= max_probes:
+                    break
+                probes_used += 1
+                json_url = f"{base}/collections/{col}/products.json?limit=1"
+                collection_url = f"{base}/collections/{col}"
+                try:
+                    resp = active_http.get(json_url)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, dict) and isinstance(data.get("products"), list):
+                            _add_candidate("shopify_or_crawl", collection_url, True)
+                            found_shopify_for_base = True
+                            break
+                except (httpx.ConnectError, httpx.TimeoutException):
+                    unreachable_bases.add(base)
+                    break
+                except Exception:
+                    continue
+            if found_shopify_for_base and len(results) >= 1:
+                break
+
+        # 2) Probe known / standard UK sale collection URLs via HEAD (falling back to GET on 405)
+        html_candidates: list[str] = []
+        for u in seed_urls:
+            if u not in html_candidates:
+                html_candidates.append(u)
+        if not results:
+            for base in bases:
+                if base in unreachable_bases:
+                    continue
+                for path in ("/collections/mens-sale", "/collections/sale", "/mens/sale"):
+                    cand = f"{base}{path}"
+                    if cand not in html_candidates:
+                        html_candidates.append(cand)
+
+        for cand_url in html_candidates:
+            if len(results) >= 3 or probes_used >= max_probes:
+                break
+            if cand_url.rstrip("/") in seen_urls:
+                continue
+            cand_parsed = urlparse(cand_url)
+            cand_base = f"{cand_parsed.scheme}://{cand_parsed.netloc}" if cand_parsed.netloc else ""
+            if cand_base in unreachable_bases:
+                continue
+            probes_used += 1
+            try:
+                resp = active_http.head(cand_url)
+                if resp.status_code == 405:
+                    resp = active_http.get(cand_url)
+                final_url = str(getattr(resp, "url", cand_url) or cand_url)
+                body_text = getattr(resp, "text", "") or ""
+                try:
+                    _check_block(resp.status_code, body_text, None)
+                    blocked = False
+                except SourceBlocked:
+                    blocked = True
+                if 200 <= resp.status_code < 400 and not blocked:
+                    _add_candidate("crawl4ai", final_url, True)
+            except (httpx.ConnectError, httpx.TimeoutException):
+                if cand_base:
+                    unreachable_bases.add(cand_base)
+                continue
+            except Exception:
+                continue
+
+        # 3) Always provide unverified suggestions if nothing verified and seed URLs exist
+        for su in seed_urls:
+            if len(results) >= 3:
+                break
+            if su.rstrip("/") not in seen_urls:
+                is_shopify_guess = "/collections/" in su
+                _add_candidate(
+                    "shopify_or_crawl" if is_shopify_guess else "crawl4ai",
+                    su,
+                    False,
+                )
+    finally:
+        if own_client is not None:
+            try:
+                own_client.close()
+            except Exception:
+                pass
+
+    results.sort(key=lambda item: (0 if item["verified"] else 1, 0 if item["scrape_type"] == "shopify_or_crawl" else 1))
+    return results[:3]
+
+
+def resolve_brand_and_subrange(
+    user_input: str,
+    *,
+    affinity: str = "love",
+    probe_urls: bool = True,
+    api_key: Optional[str] = None,
+    client: Any = None,
+    timeout_ms: int = 12_000,
+    http_client: Any = None,
+) -> dict[str, Any]:
+    """Resolve plain-English brand / sub-range input into canonical metadata and UK sale feed URLs.
+
+    Uses Gemini Flash-Lite (12s timeout) when available, falling back cleanly to deterministic
+    UK menswear catalog rules offline. Sends ONLY ``user_input`` to Gemini (no personal profile data).
+    """
+    clean_input = re.sub(r"\s+", " ", (user_input or "").strip())
+    clean_aff = (affinity or "love").strip().lower()
+    if clean_aff not in _BRAND_AFFINITY_BOOST_MAP:
+        clean_aff = "love"
+    suggested_boost = _BRAND_AFFINITY_BOOST_MAP[clean_aff]
+
+    fallback = _fallback_resolve_brand_and_subrange(clean_input)
+    resolved_brand = fallback["canonical_brand"]
+    resolved_sub_range = fallback["sub_range"]
+    resolved_tier = fallback["tier"]
+    resolved_rationale = fallback["rationale"]
+    candidate_domains: list[str] = list(fallback["candidate_domains"])
+    seed_urls: list[str] = list(fallback["seed_urls"])
+
+    key = _resolve_api_key(api_key)
+    if clean_input and not is_gemini_in_cooldown() and (client is not None or key):
+        from google import genai
+        from google.genai import types
+
+        prompt = (
+            "You normalize plain-English UK menswear brand or sub-range requests into structured JSON.\n"
+            "Rules:\n"
+            "- canonical_brand: official parent brand name (e.g. 'M&S' for Marks & Spencer, 'Uniqlo', 'Nike', 'Percival', 'Wax London').\n"
+            "- sub_range: exact official sub-range/diffusion line ONLY if the user named one (e.g. 'Autograph', 'AIRism', 'ACG'), otherwise empty string ''.\n"
+            "- tier: one of 'high_end_high_street', 'high_street', 'sportswear', 'specialist_sport', 'value_staple', 'budget_trend'.\n"
+            "- rationale: exactly 1 concise sentence summarizing the brand/range aesthetic, fabrics, and fit style.\n"
+            "- candidate_domains: 1 to 2 official UK storefront domains (hostnames only, e.g. ['waxlondon.com']).\n\n"
+            f"User input: {json.dumps(clean_input, ensure_ascii=False)}"
+        )
+
+        local_client = None
+        active_client = client
+        if active_client is None:
+            local_client = genai.Client(
+                api_key=key,
+                http_options=types.HttpOptions(timeout=max(10_000, int(timeout_ms))),
+            )
+            active_client = local_client
+        try:
+            payload, _ = _call_gemini_structured(
+                [prompt],
+                api_key=key,
+                client=active_client,
+                preferred_model=DEFAULT_GEMINI_LITE_MODEL,
+                response_schema=_GeminiBrandResolveSchema,
+                skip_transient_retry=True,
+            )
+            if isinstance(payload, dict):
+                gem_brand = str(payload.get("canonical_brand") or "").strip()
+                gem_sub = str(payload.get("sub_range") or "").strip()
+                gem_tier = str(payload.get("tier") or "").strip()
+                gem_rat = str(payload.get("rationale") or "").strip()
+                gem_doms = payload.get("candidate_domains") or []
+
+                # Normalize Gemini brand/sub-range through deterministic aliases
+                re_norm = _fallback_resolve_brand_and_subrange(
+                    f"{gem_brand} {gem_sub}".strip() if gem_brand else clean_input
+                )
+                if re_norm["canonical_brand"]:
+                    resolved_brand = re_norm["canonical_brand"]
+                elif gem_brand:
+                    resolved_brand = gem_brand
+
+                if gem_sub:
+                    resolved_sub_range = re_norm["sub_range"] or gem_sub
+                elif not fallback["sub_range"]:
+                    resolved_sub_range = ""
+
+                if gem_tier:
+                    resolved_tier = _normalize_brand_tier(gem_tier)
+                if gem_rat:
+                    resolved_rationale = gem_rat[:280]
+                if isinstance(gem_doms, list):
+                    for d in gem_doms:
+                        ds = str(d or "").strip().lower()
+                        if ds and ds not in candidate_domains:
+                            candidate_domains.append(ds)
+        except Exception as exc:
+            if _is_rate_limit_error(exc):
+                record_gemini_cooldown()
+            log.debug("Gemini brand/sub-range resolution failed; using deterministic fallback: %s", exc)
+        finally:
+            if local_client is not None and hasattr(local_client, "close"):
+                try:
+                    local_client.close()
+                except Exception:
+                    pass
+
+    candidate_sale_urls: list[dict[str, Any]] = []
+    if probe_urls and resolved_brand:
+        candidate_sale_urls = _probe_candidate_sale_urls(
+            resolved_brand,
+            resolved_sub_range,
+            candidate_domains,
+            seed_urls=seed_urls,
+            timeout_s=4.0,
+            http_client=http_client,
+        )
+
+    return {
+        "canonical_brand": resolved_brand,
+        "sub_range": resolved_sub_range,
+        "tier": resolved_tier,
+        "suggested_boost": float(suggested_boost),
+        "rationale": resolved_rationale,
+        "candidate_sale_urls": candidate_sale_urls,
+    }
 
 
 if __name__ == "__main__":

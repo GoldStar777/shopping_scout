@@ -10,6 +10,7 @@ All loading is local; nothing here touches the network.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Literal, Optional, TypeVar
 from urllib.parse import urlparse
@@ -168,6 +169,7 @@ class BrandAffinity(_Strict):
     brand: str = Field(min_length=1)
     sub_range: Optional[str] = None
     sentiment: AffinitySentiment
+    boost: Optional[float] = None
     notes: Optional[str] = None
 
     @field_validator("sub_range", "notes", mode="before")
@@ -176,6 +178,20 @@ class BrandAffinity(_Strict):
         if isinstance(v, str) and not v.strip():
             return None
         return v
+
+    @field_validator("boost", mode="before")
+    @classmethod
+    def _coerce_boost(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str) and not v.strip():
+            return None
+        if isinstance(v, bool):
+            raise ValueError("boost must be a numeric value")
+        val = float(v)
+        if not math.isfinite(val) or val < -30.0 or val > 30.0:
+            raise ValueError("boost must be between -30.0 and 30.0")
+        return round(val, 2)
 
 
 class ProfileConfig(_Strict):

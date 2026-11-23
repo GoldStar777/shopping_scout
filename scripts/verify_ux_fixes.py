@@ -67,6 +67,7 @@ from app.ai_inspector import (  # noqa: E402
     reset_gemini_model_cache,
     reset_inspector_cache,
     reset_local_vlm_cache,
+    resolve_brand_and_subrange,
     resolve_brand_size_guide,
     warmup_local_vlm,
 )
@@ -5185,6 +5186,176 @@ def _():
                 assert "Passed (overpriced)" in r_keep.text
 
     return "Feed hygiene (Owned/Wishlist/Passed), Pass & Teach rules, Rocchio -0.35, HTMX dismiss & match_reason pills OK"
+
+
+# ------------------------------------------------------------------ Check 18
+@check("Brands & Sources Studio UI, LLM brand resolver, /api/brands/add & rule deletion")
+def _():
+    import html as html_lib
+
+    prev_key = os.environ.pop("GEMINI_API_KEY", None)
+    try:
+        # (a) resolve_brand_and_subrange normalizes brand + sub-range names cleanly and probes feeds
+        r_ms = resolve_brand_and_subrange("M&S Autograph", affinity="love", probe_urls=False)
+        assert r_ms["canonical_brand"] == "M&S", r_ms
+        assert r_ms["sub_range"] == "Autograph", r_ms
+        assert r_ms["tier"] == "high_end_high_street", r_ms
+        assert r_ms["suggested_boost"] == 12.0, r_ms
+        assert len(r_ms["rationale"]) > 15, r_ms
+
+        r_uni = resolve_brand_and_subrange("uniqlo airism", affinity="like", probe_urls=False)
+        assert r_uni["canonical_brand"] == "Uniqlo", r_uni
+        assert r_uni["sub_range"] == "AIRism", r_uni
+        assert r_uni["tier"] == "value_staple", r_uni
+        assert r_uni["suggested_boost"] == 6.0, r_uni
+
+        r_perc = resolve_brand_and_subrange("Percival", affinity="love", probe_urls=False)
+        assert r_perc["canonical_brand"] == "Percival", r_perc
+        assert r_perc["sub_range"] == "", r_perc
+        assert r_perc["tier"] == "high_end_high_street", r_perc
+
+        r_acg = resolve_brand_and_subrange("Nike ACG", affinity="love", probe_urls=False)
+        assert r_acg["canonical_brand"] == "Nike", r_acg
+        assert r_acg["sub_range"] == "ACG", r_acg
+        assert r_acg["tier"] == "specialist_sport", r_acg
+
+        def _mock_transport(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url == "https://waxlondon.com/collections/mens-sale/products.json?limit=1":
+                return httpx.Response(200, json={"products": [{"id": 101, "title": "Whiting Overshirt"}]})
+            return httpx.Response(404, text="Not found")
+
+        with httpx.Client(transport=httpx.MockTransport(_mock_transport), timeout=4.0) as mock_http:
+            r_wax = resolve_brand_and_subrange(
+                "Wax London", affinity="love", probe_urls=True, http_client=mock_http
+            )
+        assert r_wax["canonical_brand"] == "Wax London", r_wax
+        assert r_wax["sub_range"] == "", r_wax
+        assert r_wax["tier"] == "high_end_high_street", r_wax
+        assert r_wax["suggested_boost"] == 12.0, r_wax
+        assert any(
+            c["scrape_type"] == "shopify_or_crawl"
+            and c["url"] == "https://waxlondon.com/collections/mens-sale"
+            and c["verified"] is True
+            for c in r_wax["candidate_sale_urls"]
+        ), r_wax["candidate_sale_urls"]
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = _copy_workspace_to_temp(Path(td))
+            eng = init_db(paths["db_path"])
+            try:
+                cfg_init = load_all_configs(paths["config_dir"])
+                with Session(eng) as s:
+                    wax_prod = Product(
+                        url="https://waxlondon.com/products/whiting-overshirt-navy",
+                        source_name="Wax London Mens Sale",
+                        brand="Wax London",
+                        title="Whiting Overshirt Navy",
+                        category="outerwear",
+                        gender="mens",
+                        fabric="100% Cotton",
+                        sizes_available=["M", "L"],
+                        current_price=65.0,
+                        rrp=130.0,
+                        currency="GBP",
+                        in_stock=True,
+                        tags=[],
+                    )
+                    s.add(wax_prod)
+                    temp_rule = LearnedPreferenceRule(
+                        rule_type="avoid_trait",
+                        target_value="overshirt",
+                        source_text="avoid overshirts for this test",
+                        weight=-14.0,
+                    )
+                    s.add(temp_rule)
+                    s.flush()
+                    score_product(
+                        wax_prod,
+                        session=s,
+                        profile=cfg_init.profile,
+                        discounts_cfg=cfg_init.discounts,
+                        sources_cfg=cfg_init.sources,
+                        learned_rules=[temp_rule],
+                        persist=True,
+                    )
+                    wax_id = wax_prod.id
+                    rule_id = temp_rule.id
+                    g_initial = float(wax_prod.goodness_score)
+                    s.commit()
+            finally:
+                eng.dispose()
+
+            with _ScopedAppWorkspace(paths):
+                with TestClient(app) as client:
+                    # (b) POST /api/brands/add updates profile.yaml and immediately re-scores products
+                    r_add = client.post(
+                        "/api/brands/add",
+                        json={"user_input": "Wax London", "affinity": "love", "add_source": False},
+                    )
+                    assert r_add.status_code == 200, r_add.text
+                    add_data = r_add.json()
+                    assert add_data["ok"] is True
+                    assert add_data["affinity"]["brand"] == "Wax London"
+                    assert add_data["affinity"]["boost"] == 12.0
+
+                    prof_after_add = load_all_configs(paths["config_dir"]).profile
+                    wax_rule = next(
+                        (a for a in prof_after_add.brand_affinities if a.brand == "Wax London"),
+                        None,
+                    )
+                    assert wax_rule is not None and wax_rule.sentiment == "love" and wax_rule.boost == 12.0
+
+                    with Session(app.state.engine) as s:
+                        wax_now = s.get(Product, wax_id)
+                        g_after_brand = float(wax_now.goodness_score)
+                        assert g_after_brand >= g_initial + 10.0, (g_initial, g_after_brand)
+                        assert any("Loved Brand: Wax London" in t for t in (wax_now.tags or [])), wax_now.tags
+
+                    # (d) GET /sources renders all four studio sections + top nav Brands & Sources link
+                    studio_resp = client.get("/sources")
+                    assert studio_resp.status_code == 200
+                    studio_html = html_lib.unescape(studio_resp.text)
+                    assert 'href="/sources"' in studio_html
+                    assert "Brands & Sources" in studio_html
+                    assert "Add Brand or Sub-Range" in studio_html
+                    assert "Your Preferred & Surfaced Brands" in studio_html
+                    assert "Why Each Brand Is Shown" in studio_html
+                    assert "Scraped Websites & Feed Health" in studio_html
+                    assert "Active Pass & Teach Rules" in studio_html
+                    assert "Wax London" in studio_html
+                    assert "Pinned Love (+12)" in studio_html
+                    assert "avoid overshirts for this test" in studio_html
+                    assert "Shopify JSON" in studio_html
+                    assert "SPA Browser" in studio_html
+
+                    # Also confirm top nav across other tabs points to Brands & Sources
+                    deals_html = html_lib.unescape(client.get("/deals").text)
+                    assert 'href="/sources"' in deals_html and "Brands & Sources" in deals_html
+
+                    # (c) DELETE /api/learned-rules/{rule_id} removes learned rule and re-scores
+                    r_del_rule = client.delete(f"/api/learned-rules/{rule_id}")
+                    assert r_del_rule.status_code == 200, r_del_rule.text
+                    assert r_del_rule.json()["deleted_id"] == rule_id
+                    with Session(app.state.engine) as s:
+                        assert s.get(LearnedPreferenceRule, rule_id) is None
+                        wax_after_rule_del = s.get(Product, wax_id)
+                        g_after_rule_del = float(wax_after_rule_del.goodness_score)
+                        assert g_after_rule_del >= g_after_brand + 10.0, (g_after_brand, g_after_rule_del)
+
+                    # Also verify DELETE /api/brands/affinity cleanly removes affinity and re-scores
+                    r_del_aff = client.delete("/api/brands/affinity", params={"brand": "Wax London"})
+                    assert r_del_aff.status_code == 200, r_del_aff.text
+                    prof_after_del = load_all_configs(paths["config_dir"]).profile
+                    assert not any(a.brand == "Wax London" for a in prof_after_del.brand_affinities)
+                    with Session(app.state.engine) as s:
+                        wax_after_aff_del = s.get(Product, wax_id)
+                        assert float(wax_after_aff_del.goodness_score) <= g_after_rule_del - 10.0
+    finally:
+        if prev_key is not None:
+            os.environ["GEMINI_API_KEY"] = prev_key
+
+    return "resolve_brand_and_subrange, POST /api/brands/add, DELETE /api/brands/affinity, DELETE /api/learned-rules/{id} & GET /sources Studio OK"
 
 
 if __name__ == "__main__":
