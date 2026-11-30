@@ -7,12 +7,12 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/aaditya/Desktop/Aaditya/aadi's_projects/shopping_scout/.venv/bin/python</string>
-    <string>/Users/aaditya/Desktop/Aaditya/aadi's_projects/shopping_scout/scripts/daily_scrape.py</string>
+    <string>/path/to/wardrobe-scout/.venv/bin/python</string>
+    <string>/path/to/wardrobe-scout/scripts/daily_scrape.py</string>
   </array>
 
   <key>WorkingDirectory</key>
-  <string>/Users/aaditya/Desktop/Aaditya/aadi's_projects/shopping_scout</string>
+  <string>/path/to/wardrobe-scout</string>
 
   <key>EnvironmentVariables</key>
   <dict>

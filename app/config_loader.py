@@ -10,7 +10,9 @@ All loading is local; nothing here touches the network.
 
 from __future__ import annotations
 
+import logging
 import math
+import shutil
 from pathlib import Path
 from typing import Any, Literal, Optional, TypeVar
 from urllib.parse import urlparse
@@ -26,8 +28,15 @@ from pydantic import (
     model_validator,
 )
 
+log = logging.getLogger(__name__)
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = PROJECT_ROOT / "config"
+_CONFIG_EXAMPLE_MAP: dict[str, str] = {
+    "profile.yaml": "profile.example.yaml",
+    "sources.yaml": "sources.example.yaml",
+    "discounts.yaml": "discounts.example.yaml",
+}
 
 # Shared vocabularies (also used by fit_engine.py)
 GarmentCategory = Literal[
@@ -334,6 +343,42 @@ class AppConfig(BaseModel):
 M = TypeVar("M", bound=BaseModel)
 
 
+def ensure_config_file(path: Path) -> Path:
+    """Copy a ``*.example.yaml`` template into ``path`` on first boot if missing.
+
+    Existing files are never overwritten. If no matching example template exists
+    beside ``path``, ``path`` is returned unchanged so callers raise ``ConfigError``.
+    """
+    if path.is_file():
+        return path
+    example_name = _CONFIG_EXAMPLE_MAP.get(path.name)
+    if not example_name:
+        return path
+    example_path = path.parent / example_name
+    if not example_path.is_file():
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(example_path, path)
+    log.info("Bootstrapped missing config %s from %s", path.name, example_path.name)
+    return path
+
+
+def bootstrap_configs(config_dir: Path | None = None) -> list[Path]:
+    """Ensure ``profile.yaml``, ``sources.yaml``, and ``discounts.yaml`` exist.
+
+    Returns a list of newly created config paths.
+    """
+    d = Path(config_dir) if config_dir else CONFIG_DIR
+    created: list[Path] = []
+    for filename in _CONFIG_EXAMPLE_MAP:
+        target = d / filename
+        if not target.is_file():
+            ensure_config_file(target)
+            if target.is_file():
+                created.append(target)
+    return created
+
+
 def _read_yaml(path: Path) -> Any:
     if not path.is_file():
         raise ConfigError(f"Config file not found: {path}")
@@ -348,6 +393,7 @@ def _read_yaml(path: Path) -> Any:
 
 
 def _load(path: Path, model: type[M]) -> M:
+    ensure_config_file(path)
     data = _read_yaml(path)
     try:
         return model.model_validate(data)

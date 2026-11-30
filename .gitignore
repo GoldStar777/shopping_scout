@@ -1,13 +1,37 @@
 # Local-only user data (privacy: never commit)
 data/
+data/*.db
+data/*.db-*
+data/*.sqlite*
+data/anchor_images/*
+data/wishlist_images/*
 *.db
+*.db-*
+*.sqlite
 *.sqlite3
+*.sqlite-*
 
-# Environments & secrets
+# Backups
+backups/
+backups/*
+
+# Environments & secrets (keep .env.example tracked)
 .venv/
 venv/
 .env
 .env.*
+!.env.example
+
+# Personal runtime configs (bootstrapped from config/*.example.yaml)
+config/profile.yaml
+config/sources.yaml
+config/discounts.yaml
+
+# Generated macOS launchd plists with user-specific paths
+# (keep generic /path/to/wardrobe-scout templates tracked)
+*.plist
+!scripts/com.wardrobescout.app.plist
+!scripts/com.wardrobescout.scraper.plist
 
 # Python
 __pycache__/

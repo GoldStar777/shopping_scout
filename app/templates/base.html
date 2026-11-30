@@ -50,7 +50,7 @@
           {% endfor %}
         </nav>
 
-        <!-- VfM Pill + Sync & Rescore -->
+        <!-- VfM Pill + Guide + Sync & Rescore -->
         <div class="flex items-center gap-2">
           <div
             id="nav-vfm-weights"
@@ -64,6 +64,20 @@
             <strong class="font-semibold ws-ink-primary">D {{ "%.0f"|format(weights.w_deal * 100) }}%</strong>
             <span class="ws-ink-muted">({{ weights.n_updates }})</span>
           </div>
+
+          <button
+            type="button"
+            id="open-guide-modal-btn"
+            class="ws-btn ws-btn-secondary ws-btn-sm"
+            aria-haspopup="dialog"
+            aria-controls="guide-modal"
+            aria-expanded="false"
+            onclick="openGuideModal()"
+            title="Quick tour of the 4 core tabs"
+          >
+            <span aria-hidden="true">?</span>
+            <span>Guide</span>
+          </button>
 
           <form
             hx-post="/api/sync"
@@ -105,6 +119,91 @@
   <!-- Global Dupe Drawer / Modal Root -->
   <div id="dupe-modal-root"></div>
 
+  <!-- Quick Guide Modal -->
+  <div
+    id="guide-modal"
+    class="ws-modal-backdrop ws-guide-backdrop ws-hidden"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="guide-modal-title"
+    onclick="if (event.target === this) closeGuideModal();"
+  >
+    <div class="ws-float ws-guide-dialog">
+      <div class="ws-guide-header">
+        <div>
+          <h2 id="guide-modal-title" class="ws-heading-20">Quick Guide to Wardrobe Scout</h2>
+          <p class="ws-text-13 ws-ink-secondary mt-1">
+            All photos, fit rules, and price logs stay locally on this Mac. Start with the four core tabs below.
+          </p>
+        </div>
+        <button
+          type="button"
+          id="close-guide-modal-btn"
+          onclick="closeGuideModal()"
+          class="ws-btn ws-btn-ghost ws-btn-sm"
+          aria-label="Close guide modal"
+        >
+          ✕
+        </button>
+      </div>
+
+      <div class="ws-guide-grid">
+        <a href="/wardrobe" class="ws-panel ws-guide-step">
+          <div class="ws-guide-step-head">
+            <span class="ws-text-16 font-semibold ws-ink-primary">My Wardrobe</span>
+            <span class="ws-pill ws-pill-grail ws-tabular">Step 1</span>
+          </div>
+          <p class="ws-text-13 ws-ink-secondary">
+            Upload photos of garments you already own to anchor local Marqo-FashionSigLIP taste matching, fit tolerances, and fabric notes.
+          </p>
+        </a>
+
+        <a href="/deals" class="ws-panel ws-guide-step">
+          <div class="ws-guide-step-head">
+            <span class="ws-text-16 font-semibold ws-ink-primary">Daily Deals</span>
+            <span class="ws-pill ws-pill-unicorn ws-tabular">Step 2</span>
+          </div>
+          <p class="ws-text-13 ws-ink-secondary">
+            Browse scraped UK menswear ranked by Goodness (G), Deal Value (D), and learned VfM. Save, mark Owned, find Dupes, or Pass with a reason to teach your feed.
+          </p>
+        </a>
+
+        <a href="/wishlist" class="ws-panel ws-guide-step">
+          <div class="ws-guide-step-head">
+            <span class="ws-text-16 font-semibold ws-ink-primary">Wishlist</span>
+            <span class="ws-pill ws-pill-steal ws-tabular">Step 3</span>
+          </div>
+          <p class="ws-text-13 ws-ink-secondary">
+            Paste retail URLs or save deals to watch 90-day price sparklines, set target drop alerts, and move items into My Wardrobe once bought.
+          </p>
+        </a>
+
+        <a href="/sources" class="ws-panel ws-guide-step">
+          <div class="ws-guide-step-head">
+            <span class="ws-text-16 font-semibold ws-ink-primary">Brands &amp; Sources</span>
+            <span class="ws-pill ws-pill-neutral ws-tabular">Step 4</span>
+          </div>
+          <p class="ws-text-13 ws-ink-secondary">
+            Toggle whitelisted UK stores, boost or penalize favourite brands and sub-ranges, run single-store scrapes, and manage active Pass &amp; Teach rules.
+          </p>
+        </a>
+      </div>
+
+      <div class="ws-guide-footer">
+        <p class="ws-text-12 ws-ink-muted">
+          Use Scout &amp; Dupes for one-off link checks, and Profile &amp; Rules to edit your YAML configs anytime.
+        </p>
+        <button
+          type="button"
+          onclick="closeGuideModal()"
+          class="ws-btn ws-btn-primary ws-btn-sm"
+        >
+          Got it
+        </button>
+      </div>
+    </div>
+  </div>
+
   <footer class="ws-footer mt-12 py-4">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-2 ws-text-12 ws-ink-muted">
       <span>Wardrobe Scout — Local SQLite and Marqo-FashionSigLIP (Port 8420)</span>
@@ -117,8 +216,29 @@
       const root = document.getElementById("dupe-modal-root");
       if (root) root.innerHTML = "";
     }
+    function openGuideModal() {
+      const modal = document.getElementById("guide-modal");
+      const openBtn = document.getElementById("open-guide-modal-btn");
+      const closeBtn = document.getElementById("close-guide-modal-btn");
+      if (modal) modal.classList.remove("ws-hidden");
+      if (openBtn) openBtn.setAttribute("aria-expanded", "true");
+      if (closeBtn) closeBtn.focus();
+    }
+    function closeGuideModal() {
+      const modal = document.getElementById("guide-modal");
+      const openBtn = document.getElementById("open-guide-modal-btn");
+      const wasOpen = modal && !modal.classList.contains("ws-hidden");
+      if (modal) modal.classList.add("ws-hidden");
+      if (openBtn) {
+        openBtn.setAttribute("aria-expanded", "false");
+        if (wasOpen) openBtn.focus();
+      }
+    }
     document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape") closeDupeModal();
+      if (e.key === "Escape") {
+        closeDupeModal();
+        closeGuideModal();
+      }
     });
     // Allow 422 validation feedback HTML fragments to swap cleanly
     document.body.addEventListener("htmx:beforeSwap", function (evt) {

@@ -314,47 +314,60 @@ def _():
                 assert "Brand &amp; Sub-Range Preferences" in page.text
                 assert "Autograph" in page.text and "GoodMove" in page.text
 
+                prof_before = load_all_configs(paths["config_dir"]).profile
+                existing_keys = {
+                    (a.brand.lower(), (a.sub_range or "").lower())
+                    for a in prof_before.brand_affinities
+                }
+                add_brand = "boohooMAN" if ("boohooman", "") not in existing_keys else "TestFastFashion"
+                updated_brand = next(
+                    b
+                    for b in ("Reiss", "Wax London", "Percival", "TestTailor")
+                    if (b.lower(), "") not in existing_keys and b.lower() != add_brand.lower()
+                )
+                new_idx = len(prof_before.brand_affinities)
+
                 # Add new brand-level dislike rule
                 r_add = client.post(
                     "/api/config/brand-affinities/add",
                     data={
-                        "brand": "boohooMAN",
+                        "brand": add_brand,
                         "sub_range": "",
                         "sentiment": "dislike",
                         "notes": "Synthetic fabrics",
                     },
                 )
                 assert r_add.status_code == 200
-                assert "boohooMAN" in r_add.text
+                assert add_brand in r_add.text
                 assert 'hx-swap-oob="true"' in r_add.text
 
                 # Duplicate rule rejected with 422
                 r_dup = client.post(
                     "/api/config/brand-affinities/add",
-                    data={"brand": "boohooMAN", "sub_range": "", "sentiment": "like"},
+                    data={"brand": add_brand, "sub_range": "", "sentiment": "like"},
                 )
                 assert r_dup.status_code == 422
 
-                # Update the newly added rule (index 3)
+                # Update the newly added rule (new_idx)
                 r_upd = client.post(
-                    "/api/config/brand-affinities/3/update",
+                    f"/api/config/brand-affinities/{new_idx}/update",
                     data={
-                        "brand": "Reiss",
+                        "brand": updated_brand,
                         "sub_range": "",
                         "sentiment": "love",
                         "notes": "Smart tailoring",
                     },
                 )
                 assert r_upd.status_code == 200
-                assert "Reiss" in r_upd.text
+                assert updated_brand in r_upd.text
                 prof_after = load_all_configs(paths["config_dir"]).profile
-                assert any(a.brand == "Reiss" and a.sentiment == "love" for a in prof_after.brand_affinities)
+                assert any(a.brand == updated_brand and a.sentiment == "love" for a in prof_after.brand_affinities)
 
-                # Delete rule at index 3
-                r_del = client.post("/api/config/brand-affinities/3/delete")
+                # Delete rule at new_idx
+                r_del = client.post(f"/api/config/brand-affinities/{new_idx}/delete")
                 assert r_del.status_code == 200
                 prof_final = load_all_configs(paths["config_dir"]).profile
-                assert not any(a.brand == "Reiss" for a in prof_final.brand_affinities)
+                assert not any(a.brand == updated_brand for a in prof_final.brand_affinities)
 
     return "Profile Brand & Sub-Range HTMX add/duplicate-422/update/delete + OOB YAML verified"
 

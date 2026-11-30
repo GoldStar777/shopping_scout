@@ -1,0 +1,97 @@
+user:
+  name: Owner
+  height_cm: 178.0
+  weight_kg: 76.0
+  waist_inches:
+  - 32.0
+  - 34.0
+  inseam_inches:
+  - 30.0
+  - 32.0
+  shoe_size_uk:
+  - 8.5
+  - 9.0
+  - 9.5
+  shoe_size_eu:
+  - 42.5
+  - 43.0
+  - 44.0
+  build_notes: Regular athletic build; prefers comfortable thigh room in tailored trousers and breathable natural or technical fabrics.
+benchmark_garments:
+- name: Merino Quarter-Zip Knit
+  brand: M&S Autograph
+  category: knitwear_top
+  size_label: M
+  fit_feedback: ideal
+  visual_anchor: false
+- name: Straight-Fit Chino Trousers
+  brand: Uniqlo
+  category: chinos
+  size_label: 32x30
+  fit_feedback: ideal
+  visual_anchor: false
+- name: Everyday Court Trainers
+  brand: Adidas
+  category: footwear
+  size_label: UK 9 / EU 43
+  fit_feedback: ideal
+  visual_anchor: false
+style_preferences:
+  archetypes:
+  - structured smart-casual
+  - quiet luxury high street
+  - technical & heritage sportswear
+  palette:
+    core:
+    - navy
+    - black
+    - white
+    - cream
+    - ecru
+    - charcoal
+    - grey
+    accent:
+    - deep burgundy
+    - slate blue
+    - olive
+    - espresso
+  preferred_details:
+  - half-zip
+  - quarter-zip
+  - funnel neck
+  - overshirt
+  - straight-leg
+  - pleated
+  soft_boost_keywords:
+  - merino
+  - linen
+  - interlock
+  - airism
+  - 4-way stretch
+  - straight fit
+  - relaxed fit
+  - woven
+  soft_flag_keywords:
+  - heavy fleece
+  - skinny fit
+  - super slim
+  - large graphic
+  - 100% acrylic
+brand_affinities:
+- brand: M&S
+  sub_range: Autograph
+  sentiment: like
+  boost: 6.0
+  notes: Elevated smart-casual tailoring, merino knitwear, and everyday staples.
+- brand: M&S
+  sub_range: GoodMove
+  sentiment: like
+  notes: Breathable technical activewear.
+- brand: Next
+  sub_range: Self
+  sentiment: like
+  notes: Minimalist everyday essentials.
+- brand: Uniqlo
+  sentiment: like
+  boost: 6.0
+  notes: Functional wardrobe staples and lightweight breathable basics.

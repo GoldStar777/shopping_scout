@@ -1,152 +1,139 @@
 # Wardrobe Scout
 
-A **100% locally hosted**, open-source personal shopping, fit deduction, and price-intelligence web app built in Python for macOS.
+**A 100% locally hosted menswear shopping, fit deduction, and price-intelligence workbench for macOS.**
 
-It scrapes your whitelisted retail stores, logs every price observation locally to track true 90-day historical lows, embeds your favourite owned garments locally with `Marqo/marqo-fashionSigLIP`, and scores deals along two independent axes — **Goodness (`G`)** and **Deal Value (`D`)** — learning your personal Value-for-Money (`VfM`) trade-off from every click.
+Wardrobe Scout scrapes whitelisted UK menswear stores, logs every price snapshot locally to track true 90-day historical lows, embeds photos of clothes you already own with `Marqo-FashionSigLIP`, and scores every listing along two independent axes — **Goodness (`G`)** and **Deal Value (`D`)** — learning your personal Value-for-Money (`VfM`) taste over time.
 
----
-
-## Privacy & Design Principles
-
-- **100% Local Data:** Body measurements, owned wardrobe photos (`data/anchor_images/`), feedback history, and SQLite databases (`data/wardrobe.db`, `data/embedding_cache.sqlite`) never leave your machine. `data/` and `.env` are gitignored.
-- **Soft Flagging Over Hard Bans:** Items are never silently hidden based on fabric (e.g., fleece) or price. Contextual badges such as `Warm / Loungewear Only`, `Breathable / Sweat-Safe`, `Thigh-Friendly Cut`, `Check Thigh Room`, and `Off-Season Steal` are attached instead.
-- **Zero-Cost Native Stack:** Python 3.11+, FastAPI, Uvicorn, Jinja2 + HTMX + Tailwind CSS (CDN), SQLAlchemy + SQLite, Crawl4AI + Playwright + `httpx`, `open_clip_torch` (`Marqo/marqo-fashionSigLIP`), and `scikit-learn`.
+Built for **Apple Silicon Macs (M1/M2/M3/M4 recommended)** with native Metal (`MPS`) acceleration and optional MLX local vision models, and fully supported on **Intel Macs** (CPU mode).
 
 ---
 
-## Quick Start
+## Key Features
 
-### 1. Clone & Create Virtual Environment (Python 3.11+)
+- **Local Visual Taste Matching (`Marqo-FashionSigLIP`):** Embeds your wardrobe photos and scraped product images completely offline (`MPS` on Apple Silicon, `CPU` on Intel) to rank visual compatibility and find cheaper visual dupes.
+- **3-Tier Hybrid Vision AI:** Automatically inspects uploaded garment photos or pasted URLs using an optional free-tier **Gemini Flash-Lite** API key (`GEMINI_API_KEY`), falling back seamlessly to an offline local **MLX VLM (`Qwen2.5-VL-3B-Instruct-4bit`)** on Apple Silicon and deterministic `Marqo-FashionSigLIP` classification.
+- **Automated UK Menswear Scraping & 90-Day Price Tracking:** Fetches live listings via Shopify `.json` feeds and `Crawl4AI` / Playwright across 16 starter UK stores, deduplicating `PriceHistory` snapshots, marking out-of-stock or delisted items automatically, and stacking student discounts (`UNiDAYS`, `Student Beans`).
+- **Fit Deduction & Soft Context Badges:** Learns chest, waist, inseam, thigh-room, and collar tolerances from your owned garments and brand size charts. Never silently deletes items—attaches soft tags like `Breathable / Sweat-Safe`, `Thigh-Friendly Cut`, `Warm / Loungewear Only`, and `At 90-Day Low`.
+- **Pass & Teach Feedback Loop:** Dismissing a deal lets you tap a quick reason or write plain English (e.g., *"no brushback fleece"* or *"avoid oversized boxy fits"*), immediately updating learned rules and Rocchio taste vectors.
+- **100% Private by Design:** Your measurements, owned garment photos (`data/anchor_images/`), wishlist images, feedback history, SQLite databases (`data/wardrobe.db`), `.env`, and personal `config/*.yaml` stay on your Mac and are gitignored.
+
+---
+
+## Quickstart (macOS — 3 Commands)
+
+Requires macOS and **Python 3.11+** (if needed: `brew install python@3.12`).
 
 ```bash
-git clone <your-repo-url> wardrobe-scout
+git clone https://github.com/GoldStar777/shopping_scout.git wardrobe-scout
 cd wardrobe-scout
-
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
+./scripts/install.sh
 ```
 
-Install headless Chromium for `Crawl4AI` / `Playwright` (used when scraping non-Shopify storefronts):
+What `./scripts/install.sh` does for you:
+1. Creates `.venv` and installs `requirements.txt` plus Playwright Chromium for non-Shopify stores.
+2. Bootstraps `.env` from `.env.example` and starter YAML configs (`config/profile.yaml`, `config/sources.yaml`, `config/discounts.yaml`) from `config/*.example.yaml` (never overwriting existing files).
+3. Initializes the local SQLite database (`data/wardrobe.db`).
+4. Installs and starts the background macOS LaunchAgent (`com.wardrobescout.app`) on `http://127.0.0.1:8420`, plus an optional daily `07:30` scraper (`com.wardrobescout.scraper`).
+5. Builds **`~/Applications/Wardrobe Scout.app`** so you can launch it from Spotlight or drag it directly into your macOS Dock.
 
-```bash
-.venv/bin/playwright install chromium
-```
+> **Prefer manual scraping only?** Pass `--no-daily-scrape` to skip loading the 07:30 AM background scraper:
+> ```bash
+> ./scripts/install.sh --no-daily-scrape
+> ```
 
-### 2. Customize Your YAML Configs (`config/`)
-
-All personal rules live in three Pydantic-validated YAML files:
-
-- **`config/profile.yaml`** — Your body measurements (`height_cm`, `weight_kg`, `waist_inches`, `inseam_inches`, `shoe_size_uk`, `shoe_size_eu`, `build_notes`), your `benchmark_garments` (owned items with size label and fit feedback so `app/fit_engine.py` can deduce chest/thigh/inseam tolerances without a tape measure), and `style_preferences` (palette, preferred collar/silhouette details, `soft_boost_keywords`, `soft_flag_keywords`).
-- **`config/sources.yaml`** — Whitelisted store URLs (`shopify`, `shopify_or_crawl`, or `crawl4ai`), `cross_gender_rules` (e.g. permitting women's footwear/outerwear only in EU 42–43 / M–L), and `blocked_domains`.
-- **`config/discounts.yaml`** — Active student portals (`UNiDAYS`, `Student Beans`) and brand-specific discount rules (`discount_pct`, `portal`, `applies_to_sale`).
-
-You can edit these files directly or update them anytime in the **Profile & Rules** tab of the web app.
-
-### 3. Add Your Own Anchor Wardrobe Photos (Optional)
-
-Drop real photos (`.png`, `.jpg`, `.webp`) of your favourite owned garments into `data/anchor_images/` — or upload them directly in the **My Wardrobe** tab. Wardrobe Scout embeds them locally with `Marqo/marqo-fashionSigLIP` (using Apple Silicon `mps` when available, otherwise `cpu`) to anchor your taste centroid.
-
-### 4. Run Ingestion, Scoring & Launch the Web App
-
-```bash
-# Optional: run initial store scrape + scoring
-.venv/bin/python -m app.ingestor
-
-# Start the web workbench on http://127.0.0.1:8420
-.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8420
-```
-
-Open **[http://127.0.0.1:8420](http://127.0.0.1:8420)** in Safari or Chrome.
+Once complete, open **[http://127.0.0.1:8420](http://127.0.0.1:8420)** in Safari or Chrome (or double-click `~/Applications/Wardrobe Scout.app`).
 
 ---
 
-## Web App Tabs (`http://127.0.0.1:8420`)
+## Optional Free `GEMINI_API_KEY` Setup
 
-1. **Daily Deals** — Filterable feed (`All`, `Unicorns`, `Grails`, `Steals`, `Off-Season`) sorted by personalized `VfM` utility, `Goodness (G)`, `Deal (D)`, or effective price. Shows Sticker vs. Effective Student Price, hoverable G/D score breakdowns, soft context badges, and one-click HTMX actions:
-   - ❤️ **Save to Wishlist**
-   - 👕 **Mark Owned**
-   - 🔍 **Find Cheaper Dupe** (opens a drawer calling `find_visual_dupes`)
-   - 👎 **Pass** (`fleece`, `too_slim`, `too_loud`, `overpriced`, `other`)
-2. **My Wardrobe** — Shows your `benchmark_garments`, deduced fit tolerances & flags from `app/fit_engine.py`, and an image upload form into `data/anchor_images/` to re-embed and update your taste centroid.
-3. **My Wishlist** — Displays saved items with inline SVG price-history sparklines from `PriceHistory`, 90-day historical low comparisons, target price alert inputs, and stock/size availability.
-4. **Scout & Dupes** — Paste any product URL or upload a garment photo on demand to inspect Goodness/Deal scores, check domain trust/blocklists, apply eligible student codes, and discover cheaper visual alternatives across whitelisted stores.
-5. **Profile & Rules** — Inspect learned Value-for-Money weights (`w_goodness`, `w_deal`, `n_updates`) and edit `config/profile.yaml`, `config/sources.yaml`, and `config/discounts.yaml` with live Pydantic validation.
+Wardrobe Scout works completely offline out of the box. Adding a free Google AI Studio key unlocks faster cloud Vision AI for photo auto-fill and plain-English Pass & Teach parsing (no user body stats or owned-item history are ever sent to external APIs).
 
-Use the top-bar **Sync & Rescore** button at any time to re-embed anchors, update your Rocchio taste centroid, and rescore all tracked deals (check **Scrape** beside it to also fetch fresh store listings).
+1. Create a free API key at [Google AI Studio](https://aistudio.google.com/apikey).
+2. Open `.env` in your repository root and paste your key:
+   ```dotenv
+   GEMINI_API_KEY=your_free_api_key_here
+   WARDROBE_PORT=8420
+   ```
+3. Restart the background web service so it picks up the updated `.env`:
+   ```bash
+   launchctl kickstart -k gui/$(id -u)/com.wardrobescout.app
+   ```
+
+**Apple Silicon Local VLM Warmup (Optional):** To pre-download the offline Tier-3 Vision model (`mlx-community/Qwen2.5-VL-3B-Instruct-4bit`) for fully offline AI inspection:
+```bash
+.venv/bin/python -m app.ai_inspector --warmup-vlm
+```
 
 ---
 
-## Run Automatically at macOS Login (`launchd`) & Pin to Dock
+## Everyday Usage Guide
 
-1. Copy the `launchd` service template and replace `/path/to/wardrobe-scout` with your repo path:
+Click the **`? Guide`** button in the top navigation bar at any time for an in-app tour of the 4 core tabs:
+
+1. **My Wardrobe (`/wardrobe`)** — Drag and drop photos of your favourite owned clothes into `data/anchor_images/` via the Smart Auto-Fill uploader, set 1–5 Fit & Love ratings, and jot down fabric or fit notes (e.g., *"great thigh room"*, *"cool breathable merino"*). Wardrobe Scout deduces your personal measurement tolerances automatically.
+2. **Daily Deals (`/deals`)** — Browse scraped menswear filtered by `Unicorns`, `Grails`, `Steals`, and `All`, sorted by learned `VfM`. Hover scores for full `G` / `D` breakdowns, inspect `"Why This Matched"` reasons, or click **Save**, **Owned**, **Dupes**, or **Pass** to teach the engine.
+3. **My Wishlist (`/wishlist`)** — Paste any retail product URL or upload a photo to track items you are eyeing. View 90-day price history sparklines, set target price drop alerts, find cheaper visual dupes, or click **Bought → Move to Wardrobe** when you buy something.
+4. **Brands & Sources (`/sources`)** — Toggle whitelisted UK stores on or off, add brands/sub-ranges with AI affinity detection (`love`, `like`, `dislike`), run single-source scrapes, and inspect or delete active Pass & Teach rules.
+
+Two additional utility tabs live in the top bar:
+- **Scout & Dupes (`/scout`)** — Check any one-off retail URL or photo before buying to see its Goodness/Deal score, student discount eligibility, and cheaper alternatives.
+- **Profile & Rules (`/profile`)** — View learned `VfM` weights and edit `config/profile.yaml`, `config/sources.yaml`, and `config/discounts.yaml` directly with live Pydantic validation.
+
+---
+
+## Backup, Restore, Update & Uninstall
+
+| Task | Command | Notes |
+| :--- | :--- | :--- |
+| **Create Backup** | `./scripts/backup.sh` | Saves a WAL-safe `.tar.gz` snapshot under `backups/` (`data/wardrobe.db`, `inspector_cache.sqlite`, `anchor_images/`, `wishlist_images/`, `config/*.yaml`, `.env`). |
+| **Restore Backup** | `./scripts/backup.sh --restore backups/<archive>.tar.gz` | Prompts for confirmation, safely clears stale SQLite WAL/SHM sidecars, restores files, and restarts the service. |
+| **Update App** | `./scripts/update.sh` | Runs `backup.sh` first, pulls updates (`git pull --ff-only`), upgrades `.venv` packages if `requirements.txt` changed, runs safe DB migrations, and restarts via `launchctl`. |
+| **Uninstall (Keep Data)** | `./scripts/uninstall.sh` | Unloads and removes `LaunchAgents` and `~/Applications/Wardrobe Scout.app` while keeping `data/`, `config/`, `backups/`, and `.env` intact. |
+| **Full Purge Uninstall** | `./scripts/uninstall.sh --purge-data` | Also deletes `data/`, runtime `config/*.yaml`, `.env`, and `.venv/` after confirmation. |
+
+### Manual `launchctl` Controls
 
 ```bash
-REPO_DIR="$(pwd)"
-sed "s|/path/to/wardrobe-scout|$REPO_DIR|g" \
-  scripts/com.wardrobescout.app.plist \
-  > ~/Library/LaunchAgents/com.wardrobescout.app.plist
-```
-
-2. Validate and load the service:
-
-```bash
-plutil -lint ~/Library/LaunchAgents/com.wardrobescout.app.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wardrobescout.app.plist
-```
-
-To restart or stop it later:
-
-```bash
+# Restart the web app
 launchctl kickstart -k gui/$(id -u)/com.wardrobescout.app
-# Or to unload:
-launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.wardrobescout.app.plist
-```
 
-3. **Pin to macOS Dock as a Browser App:**
-   - Open **Safari** → visit `http://127.0.0.1:8420` → **File → Add to Dock…** (or in Chrome: **⋮ → Cast, save, and share → Install page as app…**).
+# Trigger a manual scrape + embed + rescore right now
+.venv/bin/python scripts/daily_scrape.py
 
----
-
-## Verification
-
-Run the milestone verification suite to confirm configs, fit deduction, ingestion, vision embeddings, scoring, and all web routes:
-
-```bash
-.venv/bin/python scripts/verify_milestone1.py
-.venv/bin/python scripts/verify_milestone3.py
-.venv/bin/python scripts/verify_milestone4.py
+# Check background logs
+tail -n 50 /tmp/com.wardrobescout.app.err.log
 ```
 
 ---
 
-## Project Structure
+## Project Layout
 
 ```text
 wardrobe-scout/
-├── AGENT_RULES.md
-├── ARCHITECTURE.md
-├── TASKS.md
-├── requirements.txt
+├── .env.example                 # Template for optional GEMINI_API_KEY & WARDROBE_PORT
 ├── config/
-│   ├── profile.yaml
-│   ├── sources.yaml
-│   └── discounts.yaml
-├── data/                       # gitignored local storage
-│   ├── wardrobe.db
-│   ├── embedding_cache.sqlite
-│   └── anchor_images/
+│   ├── profile.example.yaml     # Starter menswear measurements, benchmarks & affinities
+│   ├── sources.example.yaml     # Starter UK menswear store feeds & cross-gender rules
+│   └── discounts.example.yaml   # Starter UNiDAYS / Student Beans discount rules
+├── data/                        # Gitignored local storage (wardrobe.db, anchor_images/, wishlist_images/)
+├── backups/                     # Gitignored timestamped .tar.gz snapshots
 ├── app/
-│   ├── main.py                 # FastAPI + HTMX routes (port 8420)
-│   ├── config_loader.py        # Pydantic YAML validation
-│   ├── database.py             # SQLAlchemy models & SQLite session
-│   ├── fit_engine.py           # Benchmark garment fit deduction
-│   ├── ingestor.py             # Shopify JSON + Crawl4AI scraper
-│   ├── vision_engine.py        # Marqo-FashionSigLIP embeddings & dupe search
-│   ├── scoring_engine.py       # Dual-axis G/D scoring, Rocchio & VfM learner
-│   └── templates/              # Jinja2 + HTMX + Tailwind CSS views
+│   ├── main.py                  # FastAPI + HTMX routes (default port 8420)
+│   ├── config_loader.py         # Pydantic schemas + automatic *.example.yaml bootstrap
+│   ├── database.py              # SQLAlchemy models & SQLite migrations
+│   ├── fit_engine.py            # Benchmark garment fit deduction & brand size guides
+│   ├── ingestor.py              # Shopify JSON + Crawl4AI async scraper & 90-day price history
+│   ├── vision_engine.py         # Marqo-FashionSigLIP embeddings & visual dupe search
+│   ├── ai_inspector.py          # 3-Tier Vision AI (Gemini Flash-Lite, MLX VLM, FashionSigLIP)
+│   ├── scoring_engine.py        # Dual-axis G/D scoring, Rocchio updates & VfM learner
+│   ├── static/css/              # Savile Navy editorial design tokens
+│   └── templates/               # Jinja2 + HTMX views
 └── scripts/
-    ├── com.wardrobescout.app.plist
-    └── verify_milestone*.py
+    ├── install.sh               # One-command macOS setup, LaunchAgents & Dock app
+    ├── backup.sh                # SQLite-safe backup & --restore utility
+    ├── update.sh                # Backup-first git pull + dependency & schema updater
+    ├── uninstall.sh             # Clean LaunchAgent & Dock launcher removal
+    ├── daily_scrape.py          # Scheduled 07:30 AM scrape + embed + rescore runner
+    └── verify_*.py              # Automated verification test suites
 ```

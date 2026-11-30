@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import uuid
 from contextlib import asynccontextmanager
@@ -5025,4 +5026,5 @@ async def api_scrape_source_now(
 if __name__ == "__main__":  # pragma: no cover
     import uvicorn
 
-    uvicorn.run("app.main:app", host="127.0.0.1", port=8420, reload=False)
+    port = int(os.environ.get("WARDROBE_PORT", "8420"))
+    uvicorn.run("app.main:app", host="127.0.0.1", port=port, reload=False)

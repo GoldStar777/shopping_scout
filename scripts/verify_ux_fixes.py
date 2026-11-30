@@ -4013,6 +4013,17 @@ def _():
                     a_row.in_stock = idx < 5
                     a_row.sizes_available = ["xs", "s", "m"] if idx < 5 else []
 
+                for coat_title in (
+                    "Men's Hooded Lightweight Coat - Black",
+                    "Men's Hooded Lightweight Coat - Grey",
+                ):
+                    coat_row = fs.scalars(
+                        select(Product).where(Product.title == coat_title).order_by(Product.id)
+                    ).first()
+                    assert coat_row is not None, f"Missing expected fixture row: {coat_title}"
+                    coat_row.in_stock = True
+                    coat_row.sizes_available = ["S", "M", "L"]
+
                 fs.commit()
                 raw_in_stock_count = len(
                     fs.scalars(select(Product.id).where(Product.in_stock.is_(True))).all()
@@ -4745,20 +4756,30 @@ def _():
             eng.dispose()
 
         # (d) Verify launchd scraper plist configuration (repo template + installed LaunchAgent)
-        for plist_path in (
-            ROOT / "scripts" / "com.wardrobescout.scraper.plist",
-            Path.home() / "Library" / "LaunchAgents" / "com.wardrobescout.scraper.plist",
-        ):
-            assert plist_path.is_file(), f"Missing plist: {plist_path}"
-            with open(plist_path, "rb") as pf:
-                plist_data = plistlib.load(pf)
-            assert plist_data["Label"] == "com.wardrobescout.scraper"
-            assert plist_data["RunAtLoad"] is False
-            assert plist_data["StartCalendarInterval"] == {"Hour": 7, "Minute": 30}
-            assert plist_data["StandardOutPath"] == "/tmp/wardrobescout.scraper.out.log"
-            assert plist_data["StandardErrorPath"] == "/tmp/wardrobescout.scraper.err.log"
-            assert str(ROOT / ".venv" / "bin" / "python") in plist_data["ProgramArguments"]
-            assert str(ROOT / "scripts" / "daily_scrape.py") in plist_data["ProgramArguments"]
+        repo_scraper_plist = ROOT / "scripts" / "com.wardrobescout.scraper.plist"
+        assert repo_scraper_plist.is_file(), f"Missing plist: {repo_scraper_plist}"
+        with open(repo_scraper_plist, "rb") as pf:
+            repo_plist_data = plistlib.load(pf)
+        assert repo_plist_data["Label"] == "com.wardrobescout.scraper"
+        assert repo_plist_data["RunAtLoad"] is False
+        assert repo_plist_data["StartCalendarInterval"] == {"Hour": 7, "Minute": 30}
+        assert repo_plist_data["StandardOutPath"] == "/tmp/wardrobescout.scraper.out.log"
+        assert repo_plist_data["StandardErrorPath"] == "/tmp/wardrobescout.scraper.err.log"
+        assert "/path/to/wardrobe-scout/.venv/bin/python" in repo_plist_data["ProgramArguments"]
+        assert "/path/to/wardrobe-scout/scripts/daily_scrape.py" in repo_plist_data["ProgramArguments"]
+        assert repo_plist_data["WorkingDirectory"] == "/path/to/wardrobe-scout"
+        home_needle = "/" + "Users" + "/"
+        assert home_needle not in repo_scraper_plist.read_text(encoding="utf-8")
+
+        live_scraper_plist = Path.home() / "Library" / "LaunchAgents" / "com.wardrobescout.scraper.plist"
+        if live_scraper_plist.is_file():
+            with open(live_scraper_plist, "rb") as pf:
+                live_plist_data = plistlib.load(pf)
+            assert live_plist_data["Label"] == "com.wardrobescout.scraper"
+            assert live_plist_data["RunAtLoad"] is False
+            assert live_plist_data["StartCalendarInterval"] == {"Hour": 7, "Minute": 30}
+            assert str(ROOT / ".venv" / "bin" / "python") in live_plist_data["ProgramArguments"]
+            assert str(ROOT / "scripts" / "daily_scrape.py") in live_plist_data["ProgramArguments"]
 
     return "Product.last_seen preservation, OOS reconciliation, 12h PriceHistory dedupe & daily scraper plist OK"
 
@@ -5500,6 +5521,179 @@ def _():
                         assert 'id="wishlist-count-badge"' in html_text, "/wishlist missing #wishlist-count-badge"
 
     return "/deals, /wardrobe, /wishlist, /sources, /profile & /scout Design System rollout OK"
+
+
+# ------------------------------------------------------------------ Check 21
+@check("Public repo hygiene: .gitignore, *.example.yaml auto-bootstrap, lifecycle scripts, README.md & ? Guide modal")
+def _():
+    import subprocess
+
+    # 1. Verify .gitignore ignores sensitive/local files while preserving templates
+    ignored_samples = [
+        ".env",
+        "data/wardrobe.db",
+        "data/inspector_cache.sqlite",
+        "data/anchor_images/a.png",
+        "data/wishlist_images/w.png",
+        "backups/wardrobescout-backup-20261130-120000.tar.gz",
+        "scripts/local.plist",
+        "config/profile.yaml",
+        "config/sources.yaml",
+        "config/discounts.yaml",
+    ]
+    for rel in ignored_samples:
+        res = subprocess.run(
+            ["git", "check-ignore", "-q", rel],
+            cwd=str(ROOT),
+            check=False,
+        )
+        assert res.returncode == 0, f"Expected .gitignore to ignore {rel!r}"
+
+    tracked_templates = [
+        ".env.example",
+        "config/profile.example.yaml",
+        "config/sources.example.yaml",
+        "config/discounts.example.yaml",
+        "scripts/com.wardrobescout.app.plist",
+        "scripts/com.wardrobescout.scraper.plist",
+    ]
+    for rel in tracked_templates:
+        res = subprocess.run(
+            ["git", "check-ignore", "-q", rel],
+            cwd=str(ROOT),
+            check=False,
+        )
+        assert res.returncode != 0, f"Template {rel!r} must NOT be gitignored"
+
+    # 2. Verify git ls-files contains zero personal data/configs or local home paths
+    ls_proc = subprocess.run(
+        ["git", "ls-files"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    tracked_files = [line.strip() for line in ls_proc.stdout.splitlines() if line.strip()]
+    forbidden_tracked = {
+        ".env",
+        "config/profile.yaml",
+        "config/sources.yaml",
+        "config/discounts.yaml",
+    }
+    for tf in tracked_files:
+        assert tf not in forbidden_tracked, f"Personal/runtime file is still git-tracked: {tf}"
+        assert not tf.startswith("data/"), f"Local data file is git-tracked: {tf}"
+        assert not tf.startswith("backups/"), f"Backup file is git-tracked: {tf}"
+
+    user_path_needle = "/Us" + "ers/"
+    home_path_needle = "/ho" + "me/"
+    for tf in tracked_files:
+        fp = ROOT / tf
+        if not fp.is_file():
+            continue
+        if fp.suffix in {".md", ".sh", ".plist", ".yaml", ".example"} or tf == ".env.example":
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+            assert user_path_needle not in txt, f"Tracked file {tf} leaks {user_path_needle}"
+            assert home_path_needle not in txt, f"Tracked file {tf} leaks {home_path_needle}"
+
+    # 3. Verify .env.example and *.example.yaml auto-bootstrap without overwriting
+    env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "GEMINI_API_KEY=" in env_example
+    assert "WARDROBE_PORT=8420" in env_example
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_dir = Path(td) / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        for ex_name in ("profile.example.yaml", "sources.example.yaml", "discounts.example.yaml"):
+            shutil.copy2(ROOT / "config" / ex_name, cfg_dir / ex_name)
+
+        boot_cfg = load_all_configs(cfg_dir)
+        assert (cfg_dir / "profile.yaml").is_file()
+        assert (cfg_dir / "sources.yaml").is_file()
+        assert (cfg_dir / "discounts.yaml").is_file()
+        fp = deduce_fit_profile(boot_cfg.profile)
+        assert not fp.conflicts, f"Starter profile.example.yaml produced fit conflicts: {fp.conflicts}"
+
+        # Ensure existing runtime config is never overwritten on subsequent loads
+        raw_prof = (cfg_dir / "profile.yaml").read_text(encoding="utf-8")
+        assert "name: Owner" in raw_prof
+        (cfg_dir / "profile.yaml").write_text(
+            raw_prof.replace("name: Owner", "name: CustomTester", 1),
+            encoding="utf-8",
+        )
+        reloaded = load_all_configs(cfg_dir)
+        assert reloaded.profile.user.name == "CustomTester"
+
+    # 4. Verify all 4 macOS lifecycle scripts exist, are executable, pass bash -n, and have required flags
+    script_specs = {
+        "install.sh": ("--no-daily-scrape", "127.0.0.1", "Wardrobe Scout.app", "init_db"),
+        "backup.sh": ("--restore", "wardrobescout-backup-", "inspector_cache.sqlite"),
+        "update.sh": ("backup.sh", "git pull --ff-only", "init_db", "launchctl kickstart -k"),
+        "uninstall.sh": ("--purge-data", "com.wardrobescout.app.plist", "com.wardrobescout.scraper.plist", "Wardrobe Scout.app"),
+    }
+    for fname, tokens in script_specs.items():
+        sp = ROOT / "scripts" / fname
+        assert sp.is_file(), f"Missing lifecycle script: {sp}"
+        assert os.access(sp, os.X_OK), f"Lifecycle script is not executable: {sp}"
+        syn = subprocess.run(["bash", "-n", str(sp)], capture_output=True, text=True, check=False)
+        assert syn.returncode == 0, f"bash -n failed on {fname}: {syn.stderr}"
+        text = sp.read_text(encoding="utf-8")
+        for tok in tokens:
+            assert tok in text, f"{fname} missing {tok!r}"
+
+    # 5. Verify README.md completeness
+    readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+    for token in (
+        "Apple Silicon",
+        "Intel",
+        "Marqo-FashionSigLIP",
+        "Gemini",
+        "MLX",
+        "90-day",
+        "Pass & Teach",
+        "./scripts/install.sh",
+        "GEMINI_API_KEY",
+        "./scripts/backup.sh",
+        "--restore",
+        "./scripts/update.sh",
+        "./scripts/uninstall.sh",
+        "--purge-data",
+    ):
+        assert token in readme_text, f"README.md missing {token!r}"
+
+    # 6. Verify ? Guide modal in /deals obeys DESIGN_SYSTEM.md
+    banned_fonts_re = re.compile(r"\b(Inter|Roboto|Arial|Space Grotesk)\b", re.I)
+    legacy_gradient_re = re.compile(
+        r"(bg-gradient-|linear-gradient|radial-gradient|<linearGradient|background-clip\s*:\s*text)",
+        re.I,
+    )
+    dark_utility_re = re.compile(r'(?:^|[\s"\'])dark:')
+
+    with tempfile.TemporaryDirectory() as td:
+        paths = _copy_workspace_to_temp(Path(td))
+        with _ScopedAppWorkspace(paths):
+            with TestClient(app) as client:
+                resp = client.get("/deals")
+                assert resp.status_code == 200
+                html_text = resp.text
+                for expected in (
+                    'id="open-guide-modal-btn"',
+                    'id="guide-modal"',
+                    "ws-float",
+                    'role="dialog"',
+                    'aria-modal="true"',
+                    "My Wardrobe",
+                    "Daily Deals",
+                    "Wishlist",
+                    "Brands &amp; Sources",
+                ):
+                    assert expected in html_text, f"/deals missing {expected!r}"
+                assert banned_fonts_re.search(html_text) is None
+                assert legacy_gradient_re.search(html_text) is None
+                assert "prefers-color-scheme: dark" not in html_text.lower()
+                assert dark_utility_re.search(html_text) is None
+
+    return "Git hygiene, *.example.yaml bootstrap, 4 bash scripts, README.md & ? Guide modal OK"
 
 
 if __name__ == "__main__":
