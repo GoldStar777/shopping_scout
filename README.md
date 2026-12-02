@@ -24,7 +24,7 @@ Built for **Apple Silicon Macs (M1/M2/M3/M4 recommended)** with native Metal (`M
 Requires macOS and **Python 3.11+** (if needed: `brew install python@3.12`).
 
 ```bash
-git clone https://github.com/GoldStar777/shopping_scout.git wardrobe-scout
+git clone https://github.com/aadi-deshmukh/shopping_scout.git wardrobe-scout
 cd wardrobe-scout
 ./scripts/install.sh
 ```
